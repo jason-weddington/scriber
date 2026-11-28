@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.16.1 - 2026-11-28
+#### Bug Fixes
+- Add Whisper::with_gpu_device to select a GPU device index on load - (403852e) - vortac-dispatch
+#### Documentation
+- document Whisper::with_gpu_device and whisper.rs test scope - (7fdb8c0) - Jason Weddington
+
+- - -
+
 ## v0.16.0 - 2026-11-28
 #### Features
 - Expose opt-in vulkan Cargo feature on scriber-engine forwarding whisper-rs/vulkan - (1c230ac) - vortac-dispatch
