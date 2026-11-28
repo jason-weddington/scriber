@@ -22,7 +22,11 @@ pub(crate) const LANGUAGE: &str = "en";
 /// whisper.cpp, on Metal on macOS and on the CPU by default on Linux (or on
 /// Vulkan on Linux when built with the opt-in `vulkan` feature); the model
 /// loads once (warm-up or first use) and stays until `unload`.
-pub struct Whisper(Source, LoadOnce<WhisperContext>);
+pub struct Whisper {
+    source: Source,
+    context: LoadOnce<WhisperContext>,
+    gpu_device: Option<i32>,
+}
 
 /// Where [`Whisper`] looks for its model.
 enum Source {
@@ -78,7 +82,30 @@ impl Whisper {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         whisper_rs::install_logging_hooks();
-        Self(Source::Fixed(path), LoadOnce::default())
+        Self {
+            source: Source::Fixed(path),
+            context: LoadOnce::default(),
+            gpu_device: None,
+        }
+    }
+
+    /// A transcriber for the ggml model at `path` that selects the zero-based
+    /// GPU device index `gpu_device` (passed through to whisper-rs in ggml's
+    /// registry order when the model loads). Loads nothing during
+    /// construction: the warm-up or the first transcription loads the model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if `gpu_device` is negative.
+    pub fn with_gpu_device(path: PathBuf, gpu_device: i32) -> Result<Self, PortError> {
+        if gpu_device < 0 {
+            return Err(PortError(format!(
+                "GPU device index must be non-negative, got {gpu_device}"
+            )));
+        }
+        let mut whisper = Self::new(path);
+        whisper.gpu_device = Some(gpu_device);
+        Ok(whisper)
     }
 
     /// A transcriber for the model in `data_dir`, found through
@@ -92,12 +119,16 @@ impl Whisper {
     #[must_use]
     pub fn in_data_dir(data_dir: PathBuf) -> Self {
         whisper_rs::install_logging_hooks();
-        Self(Source::DataDir(data_dir), LoadOnce::default())
+        Self {
+            source: Source::DataDir(data_dir),
+            context: LoadOnce::default(),
+            gpu_device: None,
+        }
     }
 
     fn load(&self) -> Result<WhisperContext, PortError> {
-        let params = WhisperContextParameters::default();
-        WhisperContext::new_with_params(self.0.resolve(), params).map_err(fail)
+        let params = context_params(self.gpu_device);
+        WhisperContext::new_with_params(self.source.resolve(), params).map_err(fail)
     }
 
     /// Transcribes `samples` with the same parameters as
@@ -112,7 +143,7 @@ impl Whisper {
         samples: &[f32],
         prompt: Option<&str>,
     ) -> Result<Vec<DetailedPhrase>, PortError> {
-        self.1.with(&mut || self.load(), &mut |m| {
+        self.context.with(&mut || self.load(), &mut |m| {
             decode_detailed(m, samples, prompt)
         })
     }
@@ -120,22 +151,32 @@ impl Whisper {
 
 impl Transcriber for Whisper {
     fn missing_model(&self) -> Option<String> {
-        let path = self.0.resolve();
+        let path = self.source.resolve();
         (!path.is_file()).then(|| path.display().to_string())
     }
 
     fn warm(&self) -> Result<(), PortError> {
-        self.1.with(&mut || self.load(), &mut |_| Ok(()))
+        self.context.with(&mut || self.load(), &mut |_| Ok(()))
     }
 
     fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
-        self.1
+        self.context
             .with(&mut || self.load(), &mut |m| decode(m, samples, prompt))
     }
 
     fn unload(&self) -> bool {
-        self.1.close()
+        self.context.close()
     }
+}
+
+/// Context parameters for loading a Whisper model: upstream defaults when no
+/// GPU device index was configured, or GPU enabled with the explicit index.
+fn context_params(gpu_device: Option<i32>) -> WhisperContextParameters<'static> {
+    let mut params = WhisperContextParameters::default();
+    if let Some(id) = gpu_device {
+        let _params = params.use_gpu(true).gpu_device(id);
+    }
+    params
 }
 
 /// The parameters of every decode: beam search (beam 5), English,
@@ -239,4 +280,99 @@ pub fn vad_spans(
     Ok(segments
         .map(|s| (f64::from(s.start) / 100.0, f64::from(s.end) / 100.0))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use scriber_core::ports::{PortError, Transcriber};
+    use tempfile::TempDir;
+    use whisper_rs::WhisperContextParameters;
+
+    use super::{Whisper, context_params};
+
+    #[test]
+    fn with_gpu_device_rejects_negative_indices() {
+        for device in [-1, i32::MIN] {
+            let err =
+                Whisper::with_gpu_device(PathBuf::from("/nonexistent/model.bin"), device).err();
+            assert!(
+                err.as_ref().is_some_and(|PortError(msg)| !msg.is_empty()),
+                "Whisper::with_gpu_device must reject negative index {device} with a non-empty PortError"
+            );
+        }
+    }
+
+    #[test]
+    fn with_gpu_device_stores_explicit_index() -> Result<(), PortError> {
+        for device in [0, 2, i32::MAX] {
+            let whisper =
+                Whisper::with_gpu_device(PathBuf::from("/nonexistent/model.bin"), device)?;
+            assert_eq!(
+                whisper.gpu_device,
+                Some(device),
+                "Whisper::with_gpu_device must store the explicit GPU device index {device}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_gpu_device_resolves_fixed_model_path() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        for device in [0, 2] {
+            let path = dir.path().join(format!("missing-model-{device}.bin"));
+            let whisper = Whisper::with_gpu_device(path.clone(), device)?;
+            assert_eq!(
+                whisper.missing_model(),
+                Some(path.display().to_string()),
+                "Transcriber::missing_model on Whisper::with_gpu_device(..., {device}) must resolve the supplied fixed model path"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_constructors_leave_gpu_device_unset() {
+        let fixed = Whisper::new(PathBuf::from("/nonexistent/model.bin"));
+        assert_eq!(
+            fixed.gpu_device, None,
+            "Whisper::new must leave gpu_device unset"
+        );
+        let in_dir = Whisper::in_data_dir(PathBuf::from("/nonexistent/data"));
+        assert_eq!(
+            in_dir.gpu_device, None,
+            "Whisper::in_data_dir must leave gpu_device unset"
+        );
+    }
+
+    #[test]
+    fn context_params_none_preserves_upstream_defaults() {
+        let expected = WhisperContextParameters::default();
+        let actual = context_params(None);
+        assert_eq!(
+            actual.use_gpu, expected.use_gpu,
+            "context_params(None) must preserve WhisperContextParameters::default().use_gpu"
+        );
+        assert_eq!(
+            actual.gpu_device, expected.gpu_device,
+            "context_params(None) must preserve WhisperContextParameters::default().gpu_device"
+        );
+    }
+
+    #[test]
+    fn context_params_some_enables_gpu_and_sets_device() {
+        for device in [0, 2] {
+            let params = context_params(Some(device));
+            assert!(
+                params.use_gpu,
+                "context_params(Some({device})) must enable use_gpu"
+            );
+            assert_eq!(
+                params.gpu_device, device,
+                "context_params(Some({device})) must set gpu_device to {device}"
+            );
+        }
+    }
 }
