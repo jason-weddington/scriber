@@ -48,6 +48,21 @@ use crate::transcript::{is_silent, join, kept_text, trim_trailing_silence};
 use crate::vocabulary;
 use serde::Serialize;
 
+/// Who owns preparing, loading and releasing the speech model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelLifecycle {
+    /// The session prepares the speech model automatically: downloading when
+    /// missing, warming at launch and after download, and lazily loading on
+    /// segment transcription if needed.
+    #[default]
+    Eager,
+    /// The embedding application owns speech model residency: launch queues no
+    /// download or warm-up, successful download stays cold, starting or
+    /// retrying speech requires an already-loaded model, and segments never
+    /// lazily reload a released context.
+    Managed,
+}
+
 /// Why an action was refused. The session is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DictationError {
@@ -63,6 +78,10 @@ pub enum DictationError {
     /// says which.
     #[error("{0}")]
     ModelMissing(String),
+    /// The speech model is installed but not currently loaded into memory
+    /// (in [`ModelLifecycle::Managed`] mode).
+    #[error("The speech model is not loaded.")]
+    ModelNotLoaded,
     /// A model download was asked for while the model is installed or
     /// already downloading.
     #[error("The speech model is already installed or downloading.")]
@@ -134,6 +153,7 @@ enum Work {
         index: u32,
         samples: Vec<f32>,
         prompt: Option<String>,
+        loaded_only: bool,
     },
     /// Encode library entry `id`'s audio.wav as audio.m4a.
     Encode { id: String },
@@ -161,13 +181,27 @@ enum Mark {
 }
 
 impl Job {
-    fn segment(session: u64, index: u32, samples: Vec<f32>, prompt: Option<String>) -> Self {
+    fn segment(
+        session: u64,
+        index: u32,
+        samples: Vec<f32>,
+        prompt: Option<String>,
+        loaded_only: bool,
+    ) -> Self {
         Self(Work::Segment {
             session,
             index,
             samples,
             prompt,
+            loaded_only,
         })
+    }
+
+    /// Whether this job uses the speech model (`Warm` or `Segment`), for
+    /// tracking outstanding speech work across lifecycle operations.
+    #[must_use]
+    pub fn uses_speech_model(&self) -> bool {
+        matches!(self.0, Work::Warm | Work::Segment { .. })
     }
 
     fn mark(&self) -> Mark {
@@ -232,12 +266,20 @@ impl Job {
             }
             Work::Segment { samples, .. } if is_silent(samples) => Ok(None),
             Work::Segment {
-                samples, prompt, ..
+                samples,
+                prompt,
+                loaded_only,
+                ..
             } => {
                 let heard_audio = trim_trailing_silence(samples);
-                ports
-                    .transcriber
-                    .transcribe(heard_audio, prompt.as_deref())
+                let phrases = if *loaded_only {
+                    ports
+                        .transcriber
+                        .transcribe_loaded(heard_audio, prompt.as_deref())
+                } else {
+                    ports.transcriber.transcribe(heard_audio, prompt.as_deref())
+                };
+                phrases
                     .map(|phrases| kept_text(heard_audio, &phrases).map(cleanup::Reply::new))
                     .map_err(|e| e.to_string())
             }
@@ -535,6 +577,8 @@ pub struct Dictation {
     /// What the download fetches: the model, except in tests; `None` when
     /// the model is a local file ([`Self::launch_local`]).
     source: Option<Source>,
+    /// Who owns preparing, loading and releasing the speech model.
+    lifecycle: ModelLifecycle,
     /// While the cleanup model works on the transcript: Whisper's
     /// transcript and the glossary terms sent with it.
     cleaning: Option<(String, Vec<String>, Vec<AppTerm>)>,
@@ -664,6 +708,88 @@ impl Dictation {
         this
     }
 
+    /// Managed-lifecycle launch with a download `source`: recovers once from
+    /// disk and retains `source` for explicit [`Action::DownloadModel`],
+    /// queuing neither a download nor a warm-up.
+    #[must_use]
+    pub fn launch_managed_from(source: Source, ports: &Ports<'_>) -> Self {
+        Self {
+            source: Some(source),
+            lifecycle: ModelLifecycle::Managed,
+            ..Self::recover(ports)
+        }
+    }
+
+    /// Managed-lifecycle launch for a local model file with no download
+    /// source: recovers once from disk and queues no warm-up.
+    #[must_use]
+    pub fn launch_managed_local(ports: &Ports<'_>) -> Self {
+        Self {
+            lifecycle: ModelLifecycle::Managed,
+            ..Self::recover(ports)
+        }
+    }
+
+    /// The speech model lifecycle mode of this session.
+    #[must_use]
+    pub fn lifecycle(&self) -> ModelLifecycle {
+        self.lifecycle
+    }
+
+    /// Whether the session currently owns or expects speech-model activity
+    /// (recording, paused, transcribing or downloading the model).
+    #[must_use]
+    pub fn speech_model_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Recording | Phase::Paused | Phase::Transcribing
+        ) || matches!(self.fetch, Fetch::Running(_))
+    }
+
+    /// Checks whether the speech model file is installed and not currently
+    /// downloading.
+    ///
+    /// A running fetch is refused even if the destination file is already
+    /// visible on disk.
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::ModelMissing`] with [`DOWNLOADING`] while a fetch is
+    /// running, [`download_failed`] after a failed fetch while the file is
+    /// missing, or [`model_missing`] otherwise.
+    pub fn ensure_model_installed(&self, ports: &Ports<'_>) -> Result<(), DictationError> {
+        let failed = match &self.fetch {
+            Fetch::Running(_) => {
+                return Err(DictationError::ModelMissing(DOWNLOADING.to_string()));
+            }
+            Fetch::Failed(reason) => Some(reason.as_str()),
+            Fetch::Idle => None,
+        };
+        if let Some(path) = ports.transcriber.missing_model() {
+            let why = match failed {
+                Some(reason) => download_failed(reason),
+                None => model_missing(&path),
+            };
+            return Err(DictationError::ModelMissing(why));
+        }
+        Ok(())
+    }
+
+    /// Checks whether the speech model is ready for managed speech admission:
+    /// no running fetch, file installed on disk, and model context resident
+    /// in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::ModelMissing`] or [`DictationError::ModelNotLoaded`].
+    pub fn ensure_managed_speech_ready(&self, ports: &Ports<'_>) -> Result<(), DictationError> {
+        self.ensure_model_installed(ports)?;
+        if !ports.transcriber.is_loaded() {
+            return Err(DictationError::ModelNotLoaded);
+        }
+        Ok(())
+    }
+
     /// The state found on disk: finished with the last session's kept
     /// transcript; failed with the segments of a session that never finished
     /// (a crash, a quit mid-transcription) waiting for Retry; or idle. It
@@ -761,6 +887,24 @@ impl Dictation {
         self.snapshot(ports)
     }
 
+    /// Checks whether a model download may start now, returning its source
+    /// without mutating the session.
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::LocalModel`] when there is no download source;
+    /// [`DictationError::NoDownload`] when the model is already installed or a
+    /// download is already running.
+    pub fn download_source_ready(&self, ports: &Ports<'_>) -> Result<&Source, DictationError> {
+        let Some(source) = &self.source else {
+            return Err(DictationError::LocalModel);
+        };
+        if ports.transcriber.missing_model().is_none() || matches!(self.fetch, Fetch::Running(_)) {
+            return Err(DictationError::NoDownload);
+        }
+        Ok(source)
+    }
+
     /// Download model: starts the model's download again, in any phase.
     ///
     /// # Errors
@@ -768,12 +912,7 @@ impl Dictation {
     /// The model is a local file with no download source; the model is
     /// installed or already downloading.
     pub fn download_model(&mut self, ports: &Ports<'_>) -> Result<Job, DictationError> {
-        let Some(source) = self.source.clone() else {
-            return Err(DictationError::LocalModel);
-        };
-        if ports.transcriber.missing_model().is_none() || matches!(self.fetch, Fetch::Running(_)) {
-            return Err(DictationError::NoDownload);
-        }
+        let source = self.download_source_ready(ports)?.clone();
         self.fetch = Fetch::Running(0);
         Ok(Job(Work::Download(source)))
     }
@@ -892,7 +1031,9 @@ impl Dictation {
         ports: &Ports<'_>,
     ) -> Result<(), DictationError> {
         self.allow(action, &[from])?;
-        if ports.transcriber.missing_model().is_some() {
+        if self.lifecycle == ModelLifecycle::Managed {
+            self.ensure_managed_speech_ready(ports)?;
+        } else if ports.transcriber.missing_model().is_some() {
             let why = self.model_error(ports).unwrap_or(DOWNLOADING.to_string());
             return Err(DictationError::ModelMissing(why));
         }
@@ -1028,7 +1169,13 @@ impl Dictation {
             self.notice = Some(format!("Could not keep this part's audio for Retry: {e}."));
         }
         let _: Option<Slot> = self.slots.insert(index, Slot::Pending);
-        Job::segment(self.session, index, samples, self.prompt.clone())
+        Job::segment(
+            self.session,
+            index,
+            samples,
+            self.prompt.clone(),
+            self.lifecycle == ModelLifecycle::Managed,
+        )
     }
 
     /// The recorder closed segments at a silence: each becomes a pending
@@ -1087,11 +1234,16 @@ impl Dictation {
     ///
     /// # Errors
     ///
-    /// Illegal unless failed.
+    /// Illegal unless failed; in [`ModelLifecycle::Managed`] mode, the model
+    /// is downloading, missing or not loaded.
     pub fn retry(&mut self, ports: &Ports<'_>) -> Result<Vec<Job>, DictationError> {
         self.allow(Action::Retry, &[Phase::Failed])?;
+        if self.lifecycle == ModelLifecycle::Managed {
+            self.ensure_managed_speech_ready(ports)?;
+        }
         self.notice = None;
         self.error = None;
+        let loaded_only = self.lifecycle == ModelLifecycle::Managed;
         let mut jobs = Vec::new();
         for (index, slot) in &mut self.slots {
             if !matches!(slot, Slot::Failed(_)) {
@@ -1106,6 +1258,7 @@ impl Dictation {
                         *index,
                         samples,
                         self.prompt.clone(),
+                        loaded_only,
                     ));
                 }
                 Err(e) => *slot = Slot::Failed(format!("its audio could not be read: {e}")),
@@ -1190,8 +1343,10 @@ impl Dictation {
         self.finish(text, &record, ports);
     }
 
-    /// The download finished: the model is in place and warms up, or the
-    /// download failed and the window offers it again.
+    /// The download finished: the model is in place (and warms up in
+    /// [`ModelLifecycle::Eager`] mode, or stays cold in
+    /// [`ModelLifecycle::Managed`] mode), or the download failed and the
+    /// window offers it again.
     fn downloaded(&mut self, result: Result<Option<cleanup::Reply>, String>, ports: &Ports<'_>) {
         if !matches!(self.fetch, Fetch::Running(_)) {
             return;
@@ -1200,7 +1355,9 @@ impl Dictation {
         match result {
             Ok(_) => {
                 self.fetch = Fetch::Idle;
-                self.queue(vec![Job(Work::Warm)], ports);
+                if self.lifecycle == ModelLifecycle::Eager {
+                    self.queue(vec![Job(Work::Warm)], ports);
+                }
             }
             Err(reason) => self.fetch = Fetch::Failed(reason),
         }

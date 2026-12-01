@@ -91,31 +91,24 @@ impl Recorder for FakeRecorder {
 
 /// A transcriber that answers from `phrases` first, then from `answers` as
 /// one phrase spanning the audio ("segment N" when both are empty), and
-/// records every call's sample count and prompt, and every warm-up.
+/// records every call's sample count and prompt, warm-ups, initializer loads,
+/// loaded-only calls, residency, reversible releases and terminal close.
 #[derive(Default)]
 pub(crate) struct FakeTranscriber {
     pub(crate) missing: RefCell<Option<String>>,
     pub(crate) answers: RefCell<VecDeque<Result<String, String>>>,
     pub(crate) phrases: RefCell<VecDeque<Vec<Phrase>>>,
     pub(crate) calls: RefCell<Vec<(usize, Option<String>)>>,
+    pub(crate) loaded_calls: RefCell<Vec<(usize, Option<String>)>>,
     pub(crate) warms: Cell<u32>,
+    pub(crate) loads: Cell<u32>,
+    pub(crate) loaded: Cell<bool>,
+    pub(crate) closed: Cell<bool>,
     pub(crate) warm_error: RefCell<Option<String>>,
 }
 
-impl Transcriber for FakeTranscriber {
-    fn missing_model(&self) -> Option<String> {
-        self.missing.borrow().clone()
-    }
-
-    fn warm(&self) -> Result<(), PortError> {
-        self.warms.set(self.warms.get().saturating_add(1));
-        match self.warm_error.borrow().clone() {
-            Some(e) => Err(PortError(e)),
-            None => Ok(()),
-        }
-    }
-
-    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+impl FakeTranscriber {
+    fn decode(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
         let n = self.calls.borrow().len();
         self.calls
             .borrow_mut()
@@ -136,9 +129,67 @@ impl Transcriber for FakeTranscriber {
             })
             .map_err(PortError)
     }
+}
+
+impl Transcriber for FakeTranscriber {
+    fn missing_model(&self) -> Option<String> {
+        self.missing.borrow().clone()
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.get()
+    }
+
+    fn warm(&self) -> Result<(), PortError> {
+        self.warms.set(self.warms.get().saturating_add(1));
+        if self.closed.get() {
+            return Err(PortError::from(scriber_core::sync::Closed));
+        }
+        if let Some(e) = self.warm_error.borrow().clone() {
+            return Err(PortError(e));
+        }
+        if !self.loaded.get() {
+            self.loads.set(self.loads.get().saturating_add(1));
+            self.loaded.set(true);
+        }
+        Ok(())
+    }
+
+    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+        if self.closed.get() {
+            return Err(PortError::from(scriber_core::sync::Closed));
+        }
+        if !self.loaded.get() {
+            self.loads.set(self.loads.get().saturating_add(1));
+            self.loaded.set(true);
+        }
+        self.decode(samples, prompt)
+    }
+
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        prompt: Option<&str>,
+    ) -> Result<Vec<Phrase>, PortError> {
+        if self.closed.get() {
+            return Err(PortError::from(scriber_core::sync::Closed));
+        }
+        if !self.loaded.get() {
+            return Err(PortError::from(scriber_core::sync::NotLoaded));
+        }
+        self.loaded_calls
+            .borrow_mut()
+            .push((samples.len(), prompt.map(str::to_string)));
+        self.decode(samples, prompt)
+    }
+
+    fn release(&self) -> bool {
+        self.loaded.replace(false)
+    }
 
     fn unload(&self) -> bool {
-        false
+        self.closed.set(true);
+        self.loaded.replace(false)
     }
 }
 

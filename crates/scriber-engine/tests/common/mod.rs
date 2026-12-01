@@ -125,25 +125,80 @@ impl Recorder for FakeRecorder {
     }
 }
 
+/// One resident fake model context whose destruction can be observed and gated
+/// with bounded waits.
+pub(crate) struct FakeContext {
+    drop_entered: Option<Arc<Mutex<Sender<()>>>>,
+    drop_gate: Option<Arc<Mutex<Receiver<()>>>>,
+    destructions: Arc<AtomicU32>,
+}
+
+impl Drop for FakeContext {
+    fn drop(&mut self) {
+        if let Some(entered) = &self.drop_entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
+        if let Some(gate) = &self.drop_gate {
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
+        let _prev = self.destructions.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// A transcriber that answers from a queue ("hello world" when it is empty),
 /// optionally waiting for a message on `gate` before each answer. Its model
 /// is missing while `model` names a file that does not exist. Its "model"
-/// is a [`LoadOnce`], so `unload` behaves like the real adapter's: it waits
-/// for a transcription in progress, and nothing runs afterwards.
+/// is a [`LoadOnce`], so `release` and `unload` behave like the real adapter's:
+/// `release` frees reversibly and `unload` closes terminally after waiting for
+/// in-flight work and destruction.
 #[derive(Clone, Default)]
 pub(crate) struct FakeTranscriber {
     pub(crate) model: Option<PathBuf>,
     pub(crate) answers: Arc<Mutex<VecDeque<Result<String, String>>>>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     pub(crate) warms: Arc<AtomicU32>,
+    /// Context initializations executed by the loader.
+    pub(crate) loads: Arc<AtomicU32>,
+    /// Scripted load failures; `Ok(())` initializes, `Err(msg)` fails the load.
+    pub(crate) load_results: Arc<Mutex<VecDeque<Result<(), String>>>>,
     pub(crate) dropped: DropFlag,
-    pub(crate) once: Arc<LoadOnce<()>>,
+    pub(crate) once: Arc<LoadOnce<FakeContext>>,
+    /// Models freed by `release`.
+    pub(crate) releases: Arc<AtomicU32>,
     /// Models freed by `unload`.
     pub(crate) unloads: Arc<AtomicU32>,
-    /// Calls to `warm` or `transcribe`, refused or not.
+    /// Contexts whose `Drop` completed.
+    pub(crate) destructions: Arc<AtomicU32>,
+    /// Calls to `warm`, `transcribe` or `transcribe_loaded`, refused or not.
     pub(crate) asks: Arc<AtomicU32>,
+    /// Calls to `transcribe`.
+    pub(crate) eager_decodes: Arc<AtomicU32>,
+    /// Calls to `transcribe_loaded`.
+    pub(crate) loaded_decodes: Arc<AtomicU32>,
     /// Told when a transcription has the model, before its gate.
     pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
+    /// Told when the context initializer starts, before `load_gate`.
+    pub(crate) load_entered: Option<Arc<Mutex<Sender<()>>>>,
+    /// Waits for a message (bounded by `PATIENCE`) inside the initializer.
+    pub(crate) load_gate: Option<Arc<Mutex<Receiver<()>>>>,
+    /// Told when `release` starts, before `release_gate` and before residency changes.
+    pub(crate) release_entered: Option<Arc<Mutex<Sender<()>>>>,
+    /// Waits for a message (bounded by `PATIENCE`) inside `release` before freeing.
+    pub(crate) release_gate: Option<Arc<Mutex<Receiver<()>>>>,
+    /// Told when context `Drop` begins, before `drop_gate`.
+    pub(crate) drop_entered: Option<Arc<Mutex<Sender<()>>>>,
+    /// Waits for a message (bounded by `PATIENCE`) inside context `Drop`.
+    pub(crate) drop_gate: Option<Arc<Mutex<Receiver<()>>>>,
+    /// Test-local unwind probes.
+    pub(crate) panic_on_load: Arc<AtomicBool>,
+    pub(crate) panic_on_decode: Arc<AtomicBool>,
+    pub(crate) panic_on_release: Arc<AtomicBool>,
 }
 
 impl FakeTranscriber {
@@ -178,6 +233,112 @@ impl FakeTranscriber {
         };
         (entering, rx)
     }
+
+    /// Gates context initialization, reporting entry on the returned receiver
+    /// and continuing when a message is sent on the returned sender.
+    pub(crate) fn gated_load(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            load_entered: Some(Arc::new(Mutex::new(entered_tx))),
+            load_gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
+    }
+
+    /// Gates `release()` before residency changes, reporting entry on the
+    /// returned receiver and continuing on the returned sender.
+    pub(crate) fn gated_release(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            release_entered: Some(Arc::new(Mutex::new(entered_tx))),
+            release_gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
+    }
+
+    /// Gates context destruction inside `Drop`, reporting entry on the
+    /// returned receiver and continuing on the returned sender.
+    pub(crate) fn gated_drop(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            drop_entered: Some(Arc::new(Mutex::new(entered_tx))),
+            drop_gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
+    }
+
+    fn init(&self) -> Result<FakeContext, PortError> {
+        let _prev = self.loads.fetch_add(1, Ordering::SeqCst);
+        if let Some(entered) = &self.load_entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
+        if let Some(gate) = &self.load_gate {
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
+        assert!(
+            !self.panic_on_load.swap(false, Ordering::SeqCst),
+            "test-local load unwind"
+        );
+        if let Some(Err(err)) = self
+            .load_results
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+        {
+            return Err(PortError(err));
+        }
+        Ok(FakeContext {
+            drop_entered: self.drop_entered.clone(),
+            drop_gate: self.drop_gate.clone(),
+            destructions: Arc::clone(&self.destructions),
+        })
+    }
+
+    fn decode(&self, samples: &[f32]) -> Result<Vec<Phrase>, PortError> {
+        if let Some(entered) = &self.entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
+        if let Some(gate) = &self.gate {
+            // A closed gate (the test ended) lets the answer through.
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
+        assert!(
+            !self.panic_on_decode.swap(false, Ordering::SeqCst),
+            "test-local decode unwind"
+        );
+        let next = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        next.unwrap_or_else(|| Ok("hello world".to_string()))
+            .map(|text| {
+                vec![Phrase {
+                    text,
+                    start: 0,
+                    end: samples.len(),
+                }]
+            })
+            .map_err(PortError)
+    }
 }
 
 impl Transcriber for FakeTranscriber {
@@ -186,9 +347,13 @@ impl Transcriber for FakeTranscriber {
         (!path.is_file()).then(|| path.display().to_string())
     }
 
+    fn is_loaded(&self) -> bool {
+        self.once.is_loaded()
+    }
+
     fn warm(&self) -> Result<(), PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
-        self.once.with(&mut || Ok(()), &mut |()| {
+        self.once.with(&mut || self.init(), &mut |_| {
             let _before = self.warms.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
@@ -196,32 +361,43 @@ impl Transcriber for FakeTranscriber {
 
     fn transcribe(&self, samples: &[f32], _prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
-        self.once.with(&mut || Ok(()), &mut |()| {
-            if let Some(entered) = &self.entered {
-                let _sent = entered
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .send(());
-            }
-            if let Some(gate) = &self.gate {
-                // A closed gate (the test ended) lets the answer through.
-                let _opened = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
-            }
-            let next = self
-                .answers
+        let _eager = self.eager_decodes.fetch_add(1, Ordering::SeqCst);
+        self.once
+            .with(&mut || self.init(), &mut |_| self.decode(samples))
+    }
+
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        _prompt: Option<&str>,
+    ) -> Result<Vec<Phrase>, PortError> {
+        let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
+        let _loaded = self.loaded_decodes.fetch_add(1, Ordering::SeqCst);
+        self.once.with_loaded(&mut |_| self.decode(samples))
+    }
+
+    fn release(&self) -> bool {
+        if let Some(entered) = &self.release_entered {
+            let _sent = entered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .pop_front();
-            next.unwrap_or_else(|| Ok("hello world".to_string()))
-                .map(|text| {
-                    vec![Phrase {
-                        text,
-                        start: 0,
-                        end: samples.len(),
-                    }]
-                })
-                .map_err(PortError)
-        })
+                .send(());
+        }
+        if let Some(gate) = &self.release_gate {
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
+        assert!(
+            !self.panic_on_release.swap(false, Ordering::SeqCst),
+            "test-local release unwind"
+        );
+        let freed = self.once.release();
+        if freed {
+            let _before = self.releases.fetch_add(1, Ordering::SeqCst);
+        }
+        freed
     }
 
     fn unload(&self) -> bool {

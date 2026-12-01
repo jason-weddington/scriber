@@ -12,7 +12,8 @@ mod tests {
     use std::sync::Mutex;
 
     use scriber_core::dictation::{
-        DOWNLOADING, Dictation, DictationError, download_failed, model_missing, work,
+        DOWNLOADING, Dictation, DictationError, ModelLifecycle, download_failed, model_missing,
+        work,
     };
     use scriber_core::download::{MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source};
     use scriber_core::model::{Action, Download, Phase};
@@ -94,11 +95,95 @@ mod tests {
         );
     }
 
+    fn assert_managed_launch(
+        is_missing: bool,
+        is_download: bool,
+        blocks: &[&[u8]],
+        custom: &Source,
+    ) {
+        let mw = if is_missing {
+            missing(blocks)
+        } else {
+            World::default()
+        };
+        mw.files.put_segment(0, vec![0; 44]);
+        let mp = mw.ports();
+        let mut md = if is_download {
+            Dictation::launch_managed_from(custom.clone(), &mp)
+        } else {
+            Dictation::launch_managed_local(&mp)
+        };
+        assert_eq!(
+            md.lifecycle(),
+            ModelLifecycle::Managed,
+            "missing={is_missing} download={is_download}: managed lifecycle"
+        );
+        assert_eq!(
+            md.snapshot(&mp),
+            Dictation::recover(&mp).snapshot(&mp),
+            "missing={is_missing} download={is_download}: recovers once like recover"
+        );
+        assert!(
+            mw.queue.jobs.borrow().is_empty(),
+            "missing={is_missing} download={is_download}: queues zero startup jobs"
+        );
+        assert_eq!(
+            mw.transcriber.warms.get(),
+            0,
+            "missing={is_missing} download={is_download}: no startup warm"
+        );
+        assert_eq!(
+            mw.transcriber.loads.get(),
+            0,
+            "missing={is_missing} download={is_download}: no initializer call"
+        );
+        assert!(
+            mw.downloader.urls.borrow().is_empty(),
+            "missing={is_missing} download={is_download}: no startup download"
+        );
+        if !is_download {
+            assert_eq!(
+                md.apply(Action::DownloadModel, "", &mp),
+                Err(DictationError::LocalModel),
+                "missing={is_missing}: local managed has no download source"
+            );
+        } else if !is_missing {
+            assert_eq!(
+                md.apply(Action::DownloadModel, "", &mp),
+                Err(DictationError::NoDownload),
+                "present download managed refuses redundant download"
+            );
+        } else {
+            let s = md.apply(Action::DownloadModel, "", &mp).unwrap();
+            assert_eq!(
+                s.download,
+                Some(Download {
+                    received_bytes: 0,
+                    total_bytes: custom.bytes,
+                }),
+                "retains actual custom source byte count"
+            );
+            let dl = mw.queue.jobs.borrow_mut().remove(0);
+            let _out = mw.run(&dl);
+            assert_eq!(
+                *mw.downloader.urls.borrow(),
+                std::slice::from_ref(&custom.url),
+                "retains actual custom source URL"
+            );
+        }
+    }
+
     #[test]
     fn launch_queues_the_warm_up_and_otherwise_recovers_like_recover() {
+        assert_eq!(
+            ModelLifecycle::default(),
+            ModelLifecycle::Eager,
+            "Eager is the default lifecycle"
+        );
         let w = World::default();
         let p = w.ports();
         let d = Dictation::launch(&p);
+        assert_eq!(d.lifecycle(), ModelLifecycle::Eager, "eager lifecycle");
         assert_eq!(
             d.snapshot(&p),
             Dictation::recover(&p).snapshot(&p),
@@ -113,6 +198,17 @@ mod tests {
             "and transcribes nothing"
         );
         assert!(w.downloader.urls.borrow().is_empty(), "nothing downloaded");
+
+        let blocks: &[&[u8]] = &[b"managed-bytes"];
+        let custom = Source {
+            url: "https://mirror.example.test/custom.bin".to_string(),
+            ..source(blocks)
+        };
+        for is_missing in [false, true] {
+            for is_download in [false, true] {
+                assert_managed_launch(is_missing, is_download, blocks, &custom);
+            }
+        }
     }
 
     #[test]
@@ -241,6 +337,64 @@ mod tests {
         assert_eq!(w.transcriber.warms.get(), 1, "then warmed up");
         d.new_session(&p).unwrap();
         assert_eq!(d.record(&p), Ok(()), "and Record works");
+
+        // In managed mode, an explicit verified download installs the file,
+        // sets fetch back to Idle, queues no warm and never initializes or
+        // evicts residency.
+        let mw = missing(blocks);
+        let mp = mw.ports();
+        let mut md = Dictation::launch_managed_from(source(blocks), &mp);
+        assert!(mw.queue.jobs.borrow().is_empty(), "managed launch is cold");
+        let _started = md.apply(Action::DownloadModel, "", &mp).unwrap();
+        let mjob = mw.queue.jobs.borrow_mut().remove(0);
+        let moutcome = mw.run(&mjob);
+        assert_eq!(
+            file(&mw, MODEL).as_deref(),
+            Some(b"hello world".as_slice()),
+            "managed model is renamed into place"
+        );
+        assert_eq!(file(&mw, PARTIAL), None, "managed partial file is gone");
+        *mw.transcriber.missing.borrow_mut() = None;
+        let ms = md.complete(moutcome, &mp);
+        assert_eq!(
+            (ms.model_error, ms.download, ms.notice),
+            (None, None, None),
+            "managed download returns to Idle cleanly"
+        );
+        assert!(
+            mw.queue.jobs.borrow().is_empty(),
+            "managed downloaded queues zero warm jobs"
+        );
+        assert_eq!(mw.transcriber.warms.get(), 0, "no warm in managed mode");
+        assert_eq!(
+            mw.transcriber.loads.get(),
+            0,
+            "no initializer in managed mode"
+        );
+        assert!(
+            !mw.transcriber.loaded.get(),
+            "model stays cold after managed download"
+        );
+
+        // If a context is already resident when a managed download finishes,
+        // completion does not evict it.
+        let mw2 = missing(blocks);
+        mw2.transcriber.loaded.set(true);
+        let mp2 = mw2.ports();
+        let mut md2 = Dictation::launch_managed_from(source(blocks), &mp2);
+        let _started2 = md2.apply(Action::DownloadModel, "", &mp2).unwrap();
+        let mjob2 = mw2.queue.jobs.borrow_mut().remove(0);
+        let moutcome2 = mw2.run(&mjob2);
+        *mw2.transcriber.missing.borrow_mut() = None;
+        let _ms2 = md2.complete(moutcome2, &mp2);
+        assert!(
+            mw2.transcriber.loaded.get(),
+            "managed download completion does not evict an already-resident context"
+        );
+        assert!(
+            mw2.queue.jobs.borrow().is_empty(),
+            "still no warm job queued"
+        );
     }
 
     #[test]

@@ -21,7 +21,9 @@ pub(crate) const LANGUAGE: &str = "en";
 
 /// whisper.cpp, on Metal on macOS and on the CPU by default on Linux (or on
 /// Vulkan on Linux when built with the opt-in `vulkan` feature); the model
-/// loads once (warm-up or first use) and stays until `unload`.
+/// loads on demand (warm-up, explicit load, or eager transcription), can be
+/// released reversibly with `release` and loaded again, and is freed
+/// terminally with `unload`.
 pub struct Whisper {
     source: Source,
     context: LoadOnce<WhisperContext>,
@@ -155,6 +157,10 @@ impl Transcriber for Whisper {
         (!path.is_file()).then(|| path.display().to_string())
     }
 
+    fn is_loaded(&self) -> bool {
+        self.context.is_loaded()
+    }
+
     fn warm(&self) -> Result<(), PortError> {
         self.context.with(&mut || self.load(), &mut |_| Ok(()))
     }
@@ -162,6 +168,19 @@ impl Transcriber for Whisper {
     fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
         self.context
             .with(&mut || self.load(), &mut |m| decode(m, samples, prompt))
+    }
+
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        prompt: Option<&str>,
+    ) -> Result<Vec<Phrase>, PortError> {
+        self.context
+            .with_loaded(&mut |m| decode(m, samples, prompt))
+    }
+
+    fn release(&self) -> bool {
+        self.context.release()
     }
 
     fn unload(&self) -> bool {
@@ -374,5 +393,67 @@ mod tests {
                 "context_params(Some({device})) must set gpu_device to {device}"
             );
         }
+    }
+
+    #[test]
+    fn unloaded_and_closed_adapter_lifecycle_without_hardware()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let whisper = Whisper::in_data_dir(dir.path().to_path_buf());
+
+        assert_eq!(
+            whisper.missing_model(),
+            Some(model_path.display().to_string()),
+            "missing_model reports absent file in data dir"
+        );
+        assert!(!whisper.is_loaded(), "fresh whisper adapter is not loaded");
+        assert!(
+            !whisper.release(),
+            "release on an unloaded adapter returns false"
+        );
+        assert_eq!(
+            whisper.transcribe_loaded(&[0.5; 16], None),
+            Err(PortError::from(scriber_core::sync::NotLoaded)),
+            "transcribe_loaded refuses an unloaded adapter without attempting to load"
+        );
+
+        std::fs::create_dir_all(model_path.parent().ok_or("model parent")?)?;
+        std::fs::write(&model_path, b"not-a-ggml")?;
+        assert_eq!(
+            whisper.missing_model(),
+            None,
+            "missing_model reports present file without touching context"
+        );
+        assert!(
+            !whisper.is_loaded(),
+            "presence probe does not load the context"
+        );
+
+        assert!(
+            !whisper.unload(),
+            "unload on an unloaded adapter returns false and closes it"
+        );
+        assert!(!whisper.is_loaded(), "closed adapter stays unloaded");
+        assert!(
+            !whisper.release(),
+            "release on a closed adapter returns false"
+        );
+        assert_eq!(
+            whisper.transcribe_loaded(&[0.5; 16], None),
+            Err(PortError::from(scriber_core::sync::Closed)),
+            "transcribe_loaded reports Closed after unload"
+        );
+        assert_eq!(
+            whisper.warm(),
+            Err(PortError::from(scriber_core::sync::Closed)),
+            "warm reports Closed after unload"
+        );
+        assert_eq!(
+            whisper.transcribe(&[0.5; 16], None),
+            Err(PortError::from(scriber_core::sync::Closed)),
+            "transcribe reports Closed after unload"
+        );
+        Ok(())
     }
 }

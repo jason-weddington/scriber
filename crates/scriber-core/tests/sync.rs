@@ -3,14 +3,14 @@
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
     use scriber_core::ports::PortError;
-    use scriber_core::sync::{Closed, LoadOnce, lock};
+    use scriber_core::sync::{Closed, LoadOnce, NotLoaded, lock};
 
     type Got = Result<u32, PortError>;
 
@@ -212,6 +212,8 @@ mod tests {
 
     #[test]
     fn callers_waiting_for_the_value_are_refused_once_closing() {
+        // Case 1: a caller queued on the mutex behind in-flight work is refused
+        // without running either its loader or its work.
         let once = Arc::new(LoadOnce::<u32>::default());
         let (release, a) = held(&once);
         let counts = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
@@ -242,5 +244,364 @@ mod tests {
             Ok(true),
             "the value was freed"
         );
+
+        // Case 2: a caller queued behind a gated loader that fails (leaving the
+        // cell empty) is still refused once close marks the cell closed, and
+        // its own loader probe stays untouched.
+        let empty = Arc::new(LoadOnce::<u32>::default());
+        let (in_load_tx, in_load_rx) = mpsc::channel();
+        let (go_load_tx, go_load_rx) = mpsc::channel::<()>();
+        let failing_loader = {
+            let empty = Arc::clone(&empty);
+            thread::spawn(move || {
+                empty.with(
+                    &mut || -> Got {
+                        in_load_tx.send(()).unwrap();
+                        go_load_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Err(PortError("backend init failed".to_string()))
+                    },
+                    &mut |v: &mut u32| -> Got { Ok(*v) },
+                )
+            })
+        };
+        in_load_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let probe_loads = Arc::new(AtomicU32::new(0));
+        let probe_works = Arc::new(AtomicU32::new(0));
+        let queued = {
+            let (empty, probe_loads, probe_works) = (
+                Arc::clone(&empty),
+                Arc::clone(&probe_loads),
+                Arc::clone(&probe_works),
+            );
+            thread::spawn(move || {
+                empty.with(
+                    &mut || -> Got {
+                        let _n = probe_loads.fetch_add(1, Ordering::SeqCst);
+                        Ok(9)
+                    },
+                    &mut |v: &mut u32| -> Got {
+                        let _n = probe_works.fetch_add(1, Ordering::SeqCst);
+                        Ok(*v)
+                    },
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        let wait_empty_closed = closing(&empty);
+        thread::sleep(Duration::from_millis(50));
+        go_load_tx.send(()).unwrap();
+        assert_eq!(
+            failing_loader.join().unwrap(),
+            Err(PortError("backend init failed".to_string())),
+            "in-flight failing loader finishes with its error"
+        );
+        assert_eq!(
+            queued.join().unwrap(),
+            Err(shut()),
+            "queued waiter sees Closed even though cell stayed empty"
+        );
+        assert_eq!(
+            probe_loads.load(Ordering::SeqCst),
+            0,
+            "loader probe stays untouched once close marks the cell closed"
+        );
+        assert_eq!(
+            probe_works.load(Ordering::SeqCst),
+            0,
+            "work probe stays untouched once close marks the cell closed"
+        );
+        assert_eq!(
+            wait_empty_closed.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "nothing was installed to free"
+        );
+    }
+
+    #[test]
+    fn not_loaded_is_a_port_error_and_with_loaded_distinguishes_empty_from_closed() {
+        let not_loaded = PortError::from(NotLoaded);
+        assert_eq!(
+            not_loaded,
+            PortError("the speech model is not loaded".to_string()),
+            "NotLoaded sentence"
+        );
+
+        let once = LoadOnce::<u32>::default();
+        let works = AtomicU32::new(0);
+        assert_eq!(
+            once.with_loaded(&mut |v: &mut u32| -> Got {
+                let _n = works.fetch_add(1, Ordering::SeqCst);
+                Ok(*v)
+            }),
+            Err(not_loaded.clone()),
+            "open empty cell returns NotLoaded without running work"
+        );
+        assert_eq!(works.load(Ordering::SeqCst), 0, "work did not run");
+
+        // Load once, then with_loaded uses and mutates the resident value.
+        assert_eq!(
+            once.with(&mut || -> Got { Ok(10) }, &mut |v: &mut u32| -> Got {
+                Ok(*v)
+            }),
+            Ok(10),
+            "loaded"
+        );
+        assert_eq!(
+            once.with_loaded(&mut |v: &mut u32| -> Got {
+                *v += 5;
+                Ok(*v)
+            }),
+            Ok(15),
+            "with_loaded runs on resident value"
+        );
+        assert_eq!(
+            once.with_loaded(&mut |_: &mut u32| -> Got { Err(PortError("decode failed".into())) }),
+            Err(PortError("decode failed".into())),
+            "work error propagates"
+        );
+        assert!(once.is_loaded(), "work error leaves value resident");
+
+        // Releasing returns to open empty -> NotLoaded again.
+        assert!(once.release(), "release frees loaded value");
+        assert_eq!(
+            once.with_loaded(&mut |v: &mut u32| -> Got { Ok(*v) }),
+            Err(not_loaded),
+            "released cell returns NotLoaded"
+        );
+
+        // Closing an empty cell returns Closed (not NotLoaded).
+        assert!(!once.close(), "closing an empty cell frees nothing");
+        assert_eq!(
+            once.with_loaded(&mut |v: &mut u32| -> Got { Ok(*v) }),
+            Err(shut()),
+            "closed empty cell reports Closed rather than NotLoaded"
+        );
+    }
+
+    #[test]
+    fn is_loaded_reports_residency_without_blocking_on_value_mutex() {
+        let once = Arc::new(LoadOnce::<u32>::default());
+        assert!(!once.is_loaded(), "starts unloaded");
+
+        // While initial loader holds the mutex, is_loaded() answers false without blocking.
+        let (in_load_tx, in_load_rx) = mpsc::channel();
+        let (go_load_tx, go_load_rx) = mpsc::channel::<()>();
+        let loader = {
+            let once = Arc::clone(&once);
+            thread::spawn(move || {
+                once.with(
+                    &mut || -> Got {
+                        in_load_tx.send(()).unwrap();
+                        go_load_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(42)
+                    },
+                    &mut |v: &mut u32| -> Got { Ok(*v) },
+                )
+            })
+        };
+        in_load_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !once.is_loaded(),
+            "is_loaded answers false while initial load holds the mutex"
+        );
+        go_load_tx.send(()).unwrap();
+        assert_eq!(loader.join().unwrap(), Ok(42), "initial load finished");
+        assert!(once.is_loaded(), "is_loaded is true once installed");
+
+        // While work holds the mutex, is_loaded() answers true without blocking.
+        let (release, worker) = held(&once);
+        assert!(
+            once.is_loaded(),
+            "is_loaded answers true while another thread holds the value mutex"
+        );
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(42), "work finished");
+    }
+
+    #[test]
+    fn release_is_reversible_and_duplicate_release_returns_false() {
+        let once = LoadOnce::<Arc<()>>::default();
+        assert!(!once.release(), "release on empty cell returns false");
+        assert!(!once.is_loaded(), "still unloaded");
+
+        let loads = AtomicU32::new(0);
+        let first = Arc::new(());
+        let first_clone = Arc::clone(&first);
+        once.with(
+            &mut || -> Result<Arc<()>, PortError> {
+                let _n = loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&first_clone))
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        drop(first_clone);
+        assert!(once.is_loaded(), "loaded first time");
+        assert_eq!(Arc::strong_count(&first), 2, "first value held");
+
+        assert!(once.release(), "first release frees value");
+        assert!(!once.is_loaded(), "unloaded after release");
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "first value dropped before release returned"
+        );
+        assert!(!once.release(), "duplicate release returns false");
+
+        let second = Arc::new(());
+        let second_clone = Arc::clone(&second);
+        once.with(
+            &mut || -> Result<Arc<()>, PortError> {
+                let _n = loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&second_clone))
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        drop(second_clone);
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "reloaded after release");
+        assert!(once.is_loaded(), "loaded second time");
+        assert_eq!(Arc::strong_count(&second), 2, "second value held");
+
+        assert!(once.close(), "close frees reloaded value");
+        assert!(!once.is_loaded(), "unloaded after close");
+        assert_eq!(
+            Arc::strong_count(&second),
+            1,
+            "second value dropped before close returned"
+        );
+        assert!(!once.release(), "release after close returns false");
+    }
+
+    struct GatedDrop {
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for GatedDrop {
+        fn drop(&mut self) {
+            let _sent = self.entered.send(());
+            let _opened = self.gate.recv_timeout(Duration::from_secs(5));
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn load_gated(
+        once: &LoadOnce<GatedDrop>,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, Arc<AtomicBool>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut val = Some(GatedDrop {
+            entered: entered_tx,
+            gate: gate_rx,
+            dropped: Arc::clone(&dropped),
+        });
+        once.with(
+            &mut || -> Result<GatedDrop, PortError> { Ok(val.take().unwrap()) },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        (entered_rx, gate_tx, dropped)
+    }
+
+    #[test]
+    fn concurrent_close_calls_wait_for_destruction_to_complete() {
+        let once = Arc::new(LoadOnce::<GatedDrop>::default());
+        let (drop_entered, drop_gate, dropped) = load_gated(&once);
+
+        let (c1_tx, c1_rx) = mpsc::channel();
+        let t1 = {
+            let once = Arc::clone(&once);
+            thread::spawn(move || c1_tx.send(once.close()).unwrap())
+        };
+        drop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !once.is_loaded(),
+            "residency clears under mutex before destruction finishes"
+        );
+
+        let (c2_tx, c2_rx) = mpsc::channel();
+        let t2 = {
+            let once = Arc::clone(&once);
+            thread::spawn(move || c2_tx.send(once.close()).unwrap())
+        };
+        assert!(
+            c1_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "first close waits for destruction"
+        );
+        assert!(
+            c2_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "concurrent second close also waits for destruction"
+        );
+        assert!(!dropped.load(Ordering::SeqCst), "not yet destroyed");
+
+        drop_gate.send(()).unwrap();
+        let r1 = c1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r2 = c2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "destruction completed before both close calls returned"
+        );
+        assert_eq!((r1, r2), (true, false), "first freed, second saw empty");
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn close_racing_release_waits_for_release_destruction_to_complete() {
+        let once = Arc::new(LoadOnce::<GatedDrop>::default());
+        let (drop_entered, drop_gate, dropped) = load_gated(&once);
+
+        let (rel_tx, rel_rx) = mpsc::channel();
+        let releaser = {
+            let once = Arc::clone(&once);
+            thread::spawn(move || rel_tx.send(once.release()).unwrap())
+        };
+        drop_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (close_tx, close_rx) = mpsc::channel();
+        let closer = {
+            let once = Arc::clone(&once);
+            thread::spawn(move || close_tx.send(once.close()).unwrap())
+        };
+        assert!(
+            close_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "close waits for release destruction before returning"
+        );
+        assert!(!dropped.load(Ordering::SeqCst), "not yet destroyed");
+
+        drop_gate.send(()).unwrap();
+        assert_eq!(
+            rel_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "release freed the value"
+        );
+        assert_eq!(
+            close_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "close returns after destruction completes"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "destruction completed before close returned"
+        );
+        releaser.join().unwrap();
+        closer.join().unwrap();
+
+        // Cell is now terminally closed.
+        let mut loaded_again = false;
+        let err = once
+            .with(
+                &mut || -> Result<GatedDrop, PortError> {
+                    loaded_again = true;
+                    Err(PortError("unreachable".into()))
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err, shut(), "closed after racing release");
+        assert!(!loaded_again, "loader never invoked after close");
     }
 }

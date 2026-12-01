@@ -26,6 +26,12 @@ impl From<crate::sync::Closed> for PortError {
     }
 }
 
+impl From<crate::sync::NotLoaded> for PortError {
+    fn from(_: crate::sync::NotLoaded) -> Self {
+        Self("the speech model is not loaded".to_string())
+    }
+}
+
 /// One stretch of the transcriber's reply. `start` and `end` are sample
 /// offsets (16 kHz) into the exact audio the transcriber was given, with `end`
 /// exclusive.
@@ -105,33 +111,75 @@ pub trait Recorder {
 }
 
 /// Speech to text.
+///
+/// Adapters must keep presence probing ([`Self::missing_model`]) and residency
+/// inspection ([`Self::is_loaded`]) independent of the backend context mutex
+/// so callers holding the session lock (including state callbacks during an
+/// active decode) can inspect model status without blocking on transcription
+/// or model loads.
 pub trait Transcriber {
     /// Where the model should be, when it is not installed there.
+    ///
+    /// Adapters must probe file presence without taking the backend context
+    /// mutex (filesystem I/O is permitted).
     fn missing_model(&self) -> Option<String>;
 
-    /// Loads the model, if it is not loaded yet, so the first transcription
-    /// does not wait for it. A transcription asked for while this runs waits
-    /// for it rather than loading the model again.
+    /// Whether the speech model context is currently resident in memory.
+    ///
+    /// Adapters must read residency without taking the backend context mutex
+    /// (for example, from an atomic maintained alongside context installation,
+    /// release and close).
+    fn is_loaded(&self) -> bool;
+
+    /// Loads the model if it is not resident yet, reusing the single loaded
+    /// context across concurrent and subsequent callers. A failed load leaves
+    /// the model unloaded so a later call can retry.
     ///
     /// # Errors
     ///
-    /// The model cannot be loaded.
+    /// The model cannot be loaded, or the transcriber has been terminally
+    /// unloaded ([`Self::unload`]).
     fn warm(&self) -> Result<(), PortError>;
 
     /// The text spoken in `samples` (16 kHz mono), steered by `prompt`, as
-    /// phrases in order. Each phrase's text is exactly what the model
-    /// produced, leading spaces included.
+    /// phrases in order, loading the model on demand if it is not yet
+    /// resident. Each phrase's text is exactly what the model produced,
+    /// leading spaces included.
     ///
     /// # Errors
     ///
-    /// The model cannot be loaded or the transcription fails.
+    /// The model cannot be loaded, the transcriber has been terminally
+    /// unloaded, or the transcription fails.
     fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError>;
 
-    /// Frees the loaded model, first waiting for a load or transcription
-    /// already in progress to finish (calls still waiting for the model are
-    /// refused, not run). Afterwards `warm` and `transcribe` fail with a
-    /// [`PortError`] and never load the model again. Returns whether a loaded
-    /// model was freed (a second call returns false).
+    /// The text spoken in `samples` (16 kHz mono), steered by `prompt`, using
+    /// only an already-resident model context without lazily loading one.
+    ///
+    /// # Errors
+    ///
+    /// The model is not currently loaded ([`crate::sync::NotLoaded`]), the
+    /// transcriber has been terminally unloaded ([`crate::sync::Closed`]), or
+    /// the transcription fails.
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        prompt: Option<&str>,
+    ) -> Result<Vec<Phrase>, PortError>;
+
+    /// Reversibly frees the resident model context after any in-flight load or
+    /// transcription finishes, completing context destruction before returning.
+    /// Unlike [`Self::unload`], a later [`Self::warm`] or [`Self::transcribe`]
+    /// may load the model again. Returns whether a loaded model was freed
+    /// (false when already unloaded or terminally closed).
+    fn release(&self) -> bool;
+
+    /// Terminally frees the loaded model, first waiting for a load,
+    /// transcription or reversible release already in progress to finish
+    /// (calls still waiting for the context mutex are refused, not run) and
+    /// completing context destruction before returning. Afterwards
+    /// [`Self::warm`], [`Self::transcribe`] and [`Self::transcribe_loaded`]
+    /// fail with a [`PortError`] and never load the model again. Returns
+    /// whether a loaded model was freed (a second call returns false).
     fn unload(&self) -> bool;
 }
 

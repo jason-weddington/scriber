@@ -16,6 +16,7 @@ mod tests {
 
     use scriber_core::library::{entry_path, list};
     use scriber_core::ports::Files as _;
+    use scriber_core::ports::Transcriber as _;
     use scriber_core::store::{LEARNED, LEARNING_LOG, MICROPHONE_LOG, STARTED, TRANSCRIPT};
 
     use scriber_core::cleanup::PROMPT;
@@ -4849,5 +4850,427 @@ mod tests {
         assert_eq!(learned_file(&w), None);
         assert_eq!(s.learned, Vec::<String>::new());
         assert_eq!(w.files.read("vocabulary.txt").unwrap(), b"Rust\n");
+    }
+
+    fn make_managed_at(
+        target: Phase,
+        src: &scriber_core::download::Source,
+    ) -> (World, Dictation, Vec<Job>) {
+        let w = World::default();
+        w.transcriber.loaded.set(true);
+        let p = w.ports();
+        let mut d = Dictation::launch_managed_from(src.clone(), &p);
+        assert_eq!(
+            d.lifecycle(),
+            scriber_core::dictation::ModelLifecycle::Managed,
+            "managed mode"
+        );
+        if target == Phase::Idle {
+            return (w, d, vec![]);
+        }
+        d.new_session(&p).unwrap();
+        if target == Phase::Ready {
+            return (w, d, vec![]);
+        }
+        d.record(&p).unwrap();
+        if target == Phase::Recording {
+            return (w, d, vec![]);
+        }
+        let job = d.pause(&p).unwrap().unwrap();
+        if target == Phase::Paused {
+            return (w, d, vec![job]);
+        }
+        if target == Phase::Failed {
+            w.transcriber
+                .answers
+                .borrow_mut()
+                .push_back(Err("decode error".to_string()));
+        }
+        assert!(d.done(&p).unwrap().is_none(), "nothing recording");
+        if target == Phase::Transcribing {
+            return (w, d, vec![job]);
+        }
+        let _s = d.complete(w.run(&job), &p);
+        assert_eq!(d.snapshot(&p).phase, target, "reached target phase");
+        (w, d, vec![])
+    }
+
+    #[test]
+    fn managed_record_resume_and_retry_check_phase_before_model_readiness() {
+        use scriber_core::download::Source;
+
+        assert_eq!(
+            DictationError::ModelNotLoaded.to_string(),
+            "The speech model is not loaded.",
+            "ModelNotLoaded sentence"
+        );
+        let src = Source {
+            url: "https://example.test/m.bin".to_string(),
+            bytes: 4,
+            sha256: "0".repeat(64),
+        };
+        let path = "/models/managed.bin";
+
+        for (action, legal_phase) in [
+            (Action::Record, Phase::Ready),
+            (Action::Resume, Phase::Paused),
+            (Action::Retry, Phase::Failed),
+        ] {
+            for phase in PHASES {
+                if phase == legal_phase {
+                    continue;
+                }
+                let (w, mut d, _) = make_managed_at(phase, &src);
+                *w.transcriber.missing.borrow_mut() = Some(path.to_string());
+                w.transcriber.loaded.set(false);
+                let p = w.ports();
+                let before = d.snapshot(&p);
+                let err = d.apply(action, "", &p).unwrap_err();
+                assert_eq!(
+                    err,
+                    DictationError::Illegal { action, phase },
+                    "{action:?} in illegal phase {phase:?} checks phase before model readiness"
+                );
+                assert_eq!(d.snapshot(&p), before, "illegal refusal mutates nothing");
+            }
+        }
+
+        // Eager Retry preserves existing behavior (allowed even if model unloaded/missing).
+        let w = World::default();
+        let (mut eager_failed, _) = at(&w, Phase::Failed);
+        w.transcriber.loaded.set(false);
+        *w.transcriber.missing.borrow_mut() = Some(path.to_string());
+        let p = w.ports();
+        let eager_jobs = eager_failed.retry(&p).unwrap();
+        assert_eq!(
+            eager_jobs.len(),
+            1,
+            "eager Retry still produces segment job"
+        );
+    }
+
+    fn assert_managed_readiness_for_action(
+        action: Action,
+        legal_phase: Phase,
+        src: &scriber_core::download::Source,
+        path: &str,
+    ) {
+        use scriber_core::dictation::{DOWNLOADING, download_failed};
+
+        // Running fetch wins even if destination file is already visible and loaded.
+        let (w, mut d, _) = make_managed_at(legal_phase, src);
+        *w.transcriber.missing.borrow_mut() = Some(path.to_string());
+        let p = w.ports();
+        let _dl_snap = d.apply(Action::DownloadModel, "", &p).unwrap();
+        let dl_job = w.queue.jobs.borrow_mut().pop().unwrap();
+        *w.transcriber.missing.borrow_mut() = None;
+        w.transcriber.loaded.set(true);
+        let before = d.snapshot(&p);
+        let starts_before = w.recorder.calls.borrow().len();
+        assert_eq!(
+            d.apply(action, "", &p),
+            Err(DictationError::ModelMissing(DOWNLOADING.to_string())),
+            "{action:?}: running fetch refuses even when destination exists and loaded"
+        );
+        assert_eq!(d.snapshot(&p), before, "{action:?}: session unchanged");
+        assert_eq!(
+            w.recorder.calls.borrow().len(),
+            starts_before,
+            "{action:?}: recorder untouched"
+        );
+
+        // Failed fetch + missing file -> ModelMissing(download_failed(reason)).
+        *w.downloader.refuse.borrow_mut() = Some("offline".to_string());
+        *w.transcriber.missing.borrow_mut() = Some(path.to_string());
+        let _failed_dl = d.complete(w.run(&dl_job), &p);
+        let before_failed = d.snapshot(&p);
+        assert_eq!(
+            d.apply(action, "", &p),
+            Err(DictationError::ModelMissing(download_failed("offline"))),
+            "{action:?}: missing file after failed fetch reports download_failed"
+        );
+        assert_eq!(
+            d.snapshot(&p),
+            before_failed,
+            "{action:?}: session unchanged"
+        );
+        assert_eq!(
+            w.recorder.calls.borrow().len(),
+            starts_before,
+            "{action:?}: recorder untouched"
+        );
+
+        // Idle fetch + missing file -> ModelMissing(model_missing(path)).
+        let (w2, mut d2, _) = make_managed_at(legal_phase, src);
+        *w2.transcriber.missing.borrow_mut() = Some(path.to_string());
+        w2.transcriber.loaded.set(true);
+        let p2 = w2.ports();
+        let before2 = d2.snapshot(&p2);
+        let starts2 = w2.recorder.calls.borrow().len();
+        assert_eq!(
+            d2.apply(action, "", &p2),
+            Err(DictationError::ModelMissing(model_missing(path))),
+            "{action:?}: missing file while fetch Idle reports model_missing"
+        );
+        assert_eq!(d2.snapshot(&p2), before2, "{action:?}: session unchanged");
+        assert_eq!(
+            w2.recorder.calls.borrow().len(),
+            starts2,
+            "{action:?}: recorder untouched"
+        );
+
+        // Installed file + cold residency -> ModelNotLoaded.
+        *w2.transcriber.missing.borrow_mut() = None;
+        w2.transcriber.loaded.set(false);
+        let before_cold = d2.snapshot(&p2);
+        assert_eq!(
+            d2.apply(action, "", &p2),
+            Err(DictationError::ModelNotLoaded),
+            "{action:?}: installed cold model returns ModelNotLoaded"
+        );
+        assert_eq!(
+            d2.snapshot(&p2),
+            before_cold,
+            "{action:?}: cold refusal mutates nothing"
+        );
+        assert_eq!(
+            w2.recorder.calls.borrow().len(),
+            starts2,
+            "{action:?}: recorder untouched on cold refusal"
+        );
+
+        // Installed file + loaded residency -> admitted!
+        w2.transcriber.loaded.set(true);
+        let admitted = d2.apply(action, "", &p2).unwrap();
+        let want_phase = match action {
+            Action::Record | Action::Resume => Phase::Recording,
+            Action::Retry => Phase::Transcribing,
+            Action::New
+            | Action::Pause
+            | Action::Done
+            | Action::Discard
+            | Action::Copy
+            | Action::Accept
+            | Action::DownloadModel
+            | Action::UndoLearn => Phase::Idle,
+        };
+        assert_eq!(
+            admitted.phase, want_phase,
+            "{action:?}: admitted once installed and loaded"
+        );
+    }
+
+    #[test]
+    fn managed_record_resume_and_retry_refusal_matrix_and_positive_admission() {
+        use scriber_core::download::Source;
+
+        let src = Source {
+            url: "https://example.test/m.bin".to_string(),
+            bytes: 4,
+            sha256: "0".repeat(64),
+        };
+        for (action, legal_phase) in [
+            (Action::Record, Phase::Ready),
+            (Action::Resume, Phase::Paused),
+            (Action::Retry, Phase::Failed),
+        ] {
+            assert_managed_readiness_for_action(action, legal_phase, &src, "/models/managed.bin");
+        }
+    }
+
+    #[test]
+    fn managed_segments_use_transcribe_loaded_never_lazy_load() {
+        let w = World::default();
+        let p = w.ports();
+        let mut d = Dictation::launch_managed_local(&p);
+        w.transcriber.loaded.set(true);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let capture_job = d.pause(&p).unwrap().unwrap();
+        assert!(
+            capture_job.uses_speech_model(),
+            "capture segment uses speech model"
+        );
+
+        // Release context before Job::run: nonsilent managed segment must NOT lazily load.
+        assert!(w.transcriber.release(), "released context");
+        let loads_before = w.transcriber.loads.get();
+        let outcome = w.run(&capture_job);
+        assert_eq!(
+            w.transcriber.loads.get(),
+            loads_before,
+            "managed capture segment never invokes lazy loader"
+        );
+        assert!(
+            w.transcriber.calls.borrow().is_empty(),
+            "transcribe did not run"
+        );
+        let _none = d.done(&p).unwrap();
+        let failed = d.complete(outcome, &p);
+        assert_eq!(failed.phase, Phase::Failed, "segment failure fails session");
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("the speech model is not loaded")),
+            "error names unloaded model: {:?}",
+            failed.error
+        );
+
+        // Reload to admit Retry, then release before running the retry job.
+        w.transcriber.loaded.set(true);
+        let retry_jobs = d.retry(&p).unwrap();
+        assert_eq!(retry_jobs.len(), 1, "one retry job");
+        assert!(
+            retry_jobs[0].uses_speech_model(),
+            "retry segment uses speech model"
+        );
+        assert!(w.transcriber.release(), "released before retry job runs");
+        let retry_outcome = w.run(&retry_jobs[0]);
+        assert_eq!(
+            w.transcriber.loads.get(),
+            loads_before,
+            "managed retry segment never invokes lazy loader"
+        );
+        let failed_again = d.complete(retry_outcome, &p);
+        assert_eq!(failed_again.phase, Phase::Failed, "failed again");
+
+        // Reload and run retry while loaded: transcribe_loaded succeeds.
+        w.transcriber.loaded.set(true);
+        let retry_jobs2 = d.retry(&p).unwrap();
+        let ok_outcome = w.run(&retry_jobs2[0]);
+        assert_eq!(
+            w.transcriber.loaded_calls.borrow().len(),
+            1,
+            "transcribe_loaded executed once"
+        );
+        assert_eq!(
+            w.transcriber.loads.get(),
+            loads_before,
+            "no lazy loader invoked"
+        );
+        let finished = d.complete(ok_outcome, &p);
+        assert_eq!(finished.phase, Phase::Finished, "finished on loaded retry");
+        assert_eq!(finished.text, "segment 0", "transcribed text");
+    }
+
+    #[test]
+    fn managed_silence_skips_transcriber_and_eager_segments_still_lazy_load() {
+        let w = World::default();
+        let p = w.ports();
+        let mut d = Dictation::launch_managed_local(&p);
+        w.transcriber.loaded.set(true);
+        w.recorder
+            .captures
+            .borrow_mut()
+            .push_back(Ok(Captured::new(vec![0.0; 16_000], 1, 16_000)));
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let silent_job = d.done(&p).unwrap().unwrap();
+        assert!(w.transcriber.release(), "released before silent segment");
+        let silent_done = d.complete(w.run(&silent_job), &p);
+        assert_eq!(
+            silent_done.phase,
+            Phase::Finished,
+            "silent managed segment finishes without needing a loaded model"
+        );
+        assert_eq!(
+            silent_done.notice.as_deref(),
+            Some(NOTHING_HEARD),
+            "nothing heard"
+        );
+        assert!(
+            w.transcriber.loaded_calls.borrow().is_empty(),
+            "transcriber was not called for silence"
+        );
+
+        let ew = World::default();
+        let ep = ew.ports();
+        let mut ed = Dictation::launch_local(&ep);
+        ew.queue.jobs.borrow_mut().clear();
+        assert!(!ew.transcriber.is_loaded(), "unloaded before eager segment");
+        ed.new_session(&ep).unwrap();
+        ed.record(&ep).unwrap();
+        let eager_job = ed.done(&ep).unwrap().unwrap();
+        let eager_done = ed.complete(ew.run(&eager_job), &ep);
+        assert_eq!(eager_done.phase, Phase::Finished, "eager segment succeeded");
+        assert_eq!(ew.transcriber.loads.get(), 1, "eager segment lazily loaded");
+        assert!(
+            ew.transcriber.loaded_calls.borrow().is_empty(),
+            "eager segment used transcribe, not transcribe_loaded"
+        );
+    }
+
+    #[test]
+    fn speech_model_busy_and_job_classification_cover_all_states_and_work_kinds() {
+        use scriber_core::download::Source;
+
+        // Busy classification across all 7 phases when not downloading.
+        for phase in PHASES {
+            let w = World::default();
+            let (d, _) = at(&w, phase);
+            let want_busy = matches!(
+                phase,
+                Phase::Recording | Phase::Paused | Phase::Transcribing
+            );
+            assert_eq!(
+                d.speech_model_busy(),
+                want_busy,
+                "phase {phase:?}: speech_model_busy"
+            );
+        }
+
+        // Busy when downloading even in Idle.
+        let w = World::default();
+        *w.transcriber.missing.borrow_mut() = Some("/m.bin".to_string());
+        let p = w.ports();
+        let dl_session = Dictation::launch_from(Source::default(), &p);
+        assert!(
+            dl_session.speech_model_busy(),
+            "running fetch marks session busy even in Idle"
+        );
+        let download_job = w.queue.jobs.borrow_mut().remove(0);
+        assert!(
+            !download_job.uses_speech_model(),
+            "Download job does not use speech model"
+        );
+
+        // Warm job uses speech model.
+        let w2 = World::default();
+        let _warm_session = Dictation::launch_local(&w2.ports());
+        let warm_job = w2.queue.jobs.borrow_mut().remove(0);
+        assert!(warm_job.uses_speech_model(), "Warm job uses speech model");
+
+        // Cleanup, Encode and Summary jobs do NOT use speech model.
+        let w3 = World::default();
+        w3.files
+            .write(SETTINGS, br#"{"cleanup":true,"summaries":true}"#)
+            .unwrap();
+        let p3 = w3.library_cleaner_ports();
+        let mut d3 = Dictation::launch_managed_local(&p3);
+        w3.transcriber.loaded.set(true);
+        d3.new_session(&p3).unwrap();
+        d3.record(&p3).unwrap();
+        let seg_job = d3.done(&p3).unwrap().unwrap();
+        assert!(seg_job.uses_speech_model(), "Segment job uses speech model");
+        let _cleaning = d3.complete(w3.run(&seg_job), &p3);
+        let cleanup_job = w3.queue.jobs.borrow_mut().remove(0);
+        assert!(
+            !cleanup_job.uses_speech_model(),
+            "Cleanup job does not use speech model"
+        );
+        let _finished = d3.complete(w3.run_with(&cleanup_job, &p3), &p3);
+        let library_jobs: Vec<_> = w3.queue.jobs.borrow_mut().drain(..).collect();
+        assert_eq!(
+            library_jobs.len(),
+            2,
+            "Encode and Summary jobs queued on archive"
+        );
+        for job in &library_jobs {
+            assert!(
+                !job.uses_speech_model(),
+                "Encode and Summary jobs do not use speech model"
+            );
+        }
     }
 }

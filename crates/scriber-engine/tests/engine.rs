@@ -12,12 +12,13 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use scriber_core::dictation::{DOWNLOADING, download_failed, model_missing};
     use scriber_core::ports::Lexicon as _;
     use scriber_engine::{
         Action, Clipboard, DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL, DictationError, Download,
         Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
-        ModelSource, Phase, PortError, Recorder, Settings, ShutdownReport, Source, StreamRecorder,
-        WordList, level_sink,
+        ModelLifecycle, ModelSource, ModelStatus, Phase, PortError, Recorder, Settings,
+        ShutdownReport, Source, StreamRecorder, WordList, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -77,17 +78,31 @@ mod tests {
         assert_eq!(
             [
                 EngineError::Refused(DictationError::NoDownload).to_string(),
+                EngineError::Refused(DictationError::LocalModel).to_string(),
+                EngineError::Refused(DictationError::ModelNotLoaded).to_string(),
+                EngineError::Refused(DictationError::ModelMissing(DOWNLOADING.into())).to_string(),
+                EngineError::Refused(DictationError::ModelMissing(model_missing("/m.bin")))
+                    .to_string(),
+                EngineError::Refused(DictationError::ModelMissing(download_failed("offline")))
+                    .to_string(),
                 EngineError::Failed("it broke".into()).to_string(),
                 EngineError::Timeout.to_string(),
                 EngineError::NotStopped.to_string(),
                 EngineError::ShutDown.to_string(),
+                EngineError::ModelBusy.to_string(),
             ],
             [
                 "The speech model is already installed or downloading.",
+                "The speech model is a local file, so there is nothing to download.",
+                "The speech model is not loaded.",
+                "The speech model is still downloading.",
+                "The speech model is missing from /m.bin.",
+                "Could not download the speech model: offline.",
                 "it broke",
                 "The transcript was not ready in time.",
                 "There is no stopped session to wait for.",
                 "The engine has shut down.",
+                "The speech model is busy.",
             ],
             "sentences"
         );
@@ -270,6 +285,11 @@ mod tests {
     fn a_missing_model_downloads_at_launch_and_warms_up() {
         let dir = TempDir::new().unwrap();
         let (fakes, c) = downloading(&dir);
+        assert_eq!(
+            c.model_lifecycle,
+            ModelLifecycle::Eager,
+            "EngineConfig::new defaults to Eager model lifecycle"
+        );
         let (engine, rx) = fakes.open(c);
         let _progress = until(&rx, |s| {
             matches!(s.download, Some(Download { total_bytes: 4, .. }))
@@ -280,6 +300,17 @@ mod tests {
         let _warm = until(&rx, |_| true).unwrap();
         let s = engine.state();
         assert_eq!((s.download, s.model_error), (None, None), "installed");
+        let status = engine.model_status();
+        assert_eq!(
+            status,
+            ModelStatus {
+                missing_path: None,
+                loaded: true,
+                can_download: true,
+            },
+            "eager download leaves model installed, resident and download-capable"
+        );
+        assert!(status.is_installed(), "installed helper matches");
         assert_eq!(
             std::fs::read(dir.path().join("models/ggml-large-v3-turbo.bin")).unwrap(),
             b"abcd",
@@ -642,6 +673,15 @@ mod tests {
             fakes.transcriber.unloads.load(Ordering::SeqCst),
             1,
             "freed once"
+        );
+        assert_eq!(
+            fakes.transcriber.destructions.load(Ordering::SeqCst),
+            1,
+            "context destroyed before shutdown returned"
+        );
+        assert!(
+            !engine.model_status().loaded,
+            "model_status reports unloaded after shutdown"
         );
         let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
         shutting.join().unwrap();
@@ -2487,15 +2527,34 @@ mod tests {
 
     #[test]
     fn with_cleanup_on_the_model_is_warmed_and_renewed() {
-        let dir = TempDir::new().unwrap();
-        cleanup_on(&dir, "llama3:8b");
-        let fakes = Fakes::default();
-        let (engine, _rx) = fakes.open(warm_config(&dir, TICK));
-        let warm = call("warm", "llama3:8b");
-        let seen = calls_until(&fakes.warmer, |c| count(c, &warm) >= 3);
-        assert_eq!(seen.first(), Some(&warm), "warmed first");
-        assert!(seen.iter().all(|c| *c == warm), "no release: {seen:?}");
-        let _report = engine.shutdown();
+        for lifecycle in [ModelLifecycle::Eager, ModelLifecycle::Managed] {
+            let dir = TempDir::new().unwrap();
+            cleanup_on(&dir, "llama3:8b");
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                model_lifecycle: lifecycle,
+                ..warm_config(&dir, TICK)
+            });
+            let warm = call("warm", "llama3:8b");
+            let seen = calls_until(&fakes.warmer, |c| count(c, &warm) >= 3);
+            assert_eq!(seen.first(), Some(&warm), "{lifecycle:?}: warmed first");
+            assert!(
+                seen.iter().all(|c| *c == warm),
+                "{lifecycle:?}: no release: {seen:?}"
+            );
+            if lifecycle == ModelLifecycle::Managed {
+                assert_eq!(
+                    fakes.transcriber.loads.load(Ordering::SeqCst),
+                    0,
+                    "Managed mode warms Ollama cleanup without loading speech"
+                );
+                assert!(
+                    !engine.model_status().loaded,
+                    "speech stays unloaded while cleanup warmer runs"
+                );
+            }
+            let _report = engine.shutdown();
+        }
     }
 
     #[test]
@@ -3416,5 +3475,1178 @@ mod tests {
             files
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    fn managed_config(dir: &TempDir) -> EngineConfig {
+        EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            ..config(dir)
+        }
+    }
+
+    fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _sent = tx.send(f());
+        });
+        let value = rx
+            .recv_timeout(PATIENCE)
+            .expect("lifecycle operation did not hang");
+        handle.join().unwrap();
+        value
+    }
+
+    #[test]
+    fn native_open_managed_local_stays_cold_for_missing_and_present_files() {
+        let local_dir = TempDir::new().unwrap();
+        let local_file = local_dir.path().join("local-model.bin");
+        let engine_missing = Engine::open(
+            EngineConfig {
+                model: ModelSource::Local(local_file.clone()),
+                ..managed_config(&local_dir)
+            },
+            Arc::new(|_| {}),
+        );
+        let st = engine_missing.model_status();
+        assert_eq!(
+            st,
+            ModelStatus {
+                missing_path: Some(local_file.display().to_string()),
+                loaded: false,
+                can_download: false,
+            },
+            "managed local missing reports raw path and cannot download"
+        );
+        assert!(!st.is_installed(), "not installed");
+        assert_eq!(
+            engine_missing.download_model(),
+            Err(EngineError::Refused(DictationError::LocalModel)),
+            "local source refuses download"
+        );
+        assert_eq!(
+            engine_missing.load_model(),
+            Err(EngineError::Refused(DictationError::ModelMissing(
+                model_missing(&local_file.display().to_string())
+            ))),
+            "load_model refuses missing local file"
+        );
+        let _r1 = engine_missing.shutdown();
+
+        std::fs::write(&local_file, b"not-a-real-ggml").unwrap();
+        let engine_present = Engine::open(
+            EngineConfig {
+                model: ModelSource::Local(local_file.clone()),
+                ..managed_config(&local_dir)
+            },
+            Arc::new(|_| {}),
+        );
+        let st_present = engine_present.model_status();
+        assert_eq!(
+            st_present,
+            ModelStatus {
+                missing_path: None,
+                loaded: false,
+                can_download: false,
+            },
+            "managed local present stays cold without trying to parse dummy file"
+        );
+        assert!(st_present.is_installed(), "installed");
+        let _r2 = engine_present.shutdown();
+    }
+
+    fn spawn_http_model_probe() -> (
+        u16,
+        Arc<AtomicU32>,
+        Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let stop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let hits = Arc::clone(&hits);
+            let stop_probe = Arc::clone(&stop_probe);
+            thread::spawn(move || {
+                while !stop_probe.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _prev = hits.fetch_add(1, Ordering::SeqCst);
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                                line.clear();
+                            }
+                            let _w = reader.get_mut().write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        (port, hits, stop_probe, probe)
+    }
+
+    #[test]
+    fn native_open_managed_download_stays_cold_and_downloads_explicitly_over_local_http() {
+        let dl_dir = TempDir::new().unwrap();
+        let (port, hits, stop_probe, probe) = spawn_http_model_probe();
+        let src = Source {
+            url: format!("http://127.0.0.1:{port}/model.bin"),
+            bytes: 4,
+            sha256: ABCD.into(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let engine_dl = Engine::open(
+            EngineConfig {
+                model: ModelSource::Download(src.clone()),
+                ..managed_config(&dl_dir)
+            },
+            events(Mutex::new(tx)),
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "managed download open never hits HTTP automatically"
+        );
+        let expected_path = dl_dir.path().join("models/ggml-large-v3-turbo.bin");
+        assert_eq!(
+            engine_dl.model_status(),
+            ModelStatus {
+                missing_path: Some(expected_path.display().to_string()),
+                loaded: false,
+                can_download: true,
+            },
+            "missing download-capable model reported before download"
+        );
+        assert_eq!(
+            engine_dl.settings().model_folder,
+            default_model(&dl_dir),
+            "settings available immediately while cold"
+        );
+
+        let _started = engine_dl.download_model().unwrap();
+        let _done = until(&rx, |s| s.download.is_none()).unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "explicit download_model fetched once from local HTTP probe"
+        );
+        assert_eq!(
+            std::fs::read(&expected_path).unwrap(),
+            b"abcd",
+            "model installed to disk"
+        );
+        let after_dl = engine_dl.model_status();
+        assert_eq!(
+            after_dl,
+            ModelStatus {
+                missing_path: None,
+                loaded: false,
+                can_download: true,
+            },
+            "explicit managed download stays cold and keeps can_download == true"
+        );
+        assert!(after_dl.is_installed(), "installed after download");
+        assert_eq!(
+            engine_dl.download_model(),
+            Err(EngineError::Refused(DictationError::NoDownload)),
+            "cannot re-download once installed"
+        );
+        let _r1 = engine_dl.shutdown();
+
+        let engine_reopen = Engine::open(
+            EngineConfig {
+                model: ModelSource::Download(src),
+                ..managed_config(&dl_dir)
+            },
+            Arc::new(|_| {}),
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "reopening managed download with present file makes no HTTP request"
+        );
+        assert_eq!(
+            engine_reopen.model_status(),
+            ModelStatus {
+                missing_path: None,
+                loaded: false,
+                can_download: true,
+            },
+            "present managed download stays cold with can_download == true"
+        );
+        let _r2 = engine_reopen.shutdown();
+        stop_probe.store(true, Ordering::SeqCst);
+        probe.join().unwrap();
+    }
+
+    #[test]
+    fn managed_record_preserves_idle_and_finished_sessions_on_readiness_refusal() {
+        let dir = TempDir::new().unwrap();
+        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let fakes = Fakes::with(FakeTranscriber {
+            model: Some(model_file.clone()),
+            ..FakeTranscriber::default()
+        });
+        let (engine, rx) = fakes.open(managed_config(&dir));
+        let idle_before = engine.state();
+        assert_eq!(idle_before.phase, Phase::Idle, "starts Idle");
+        assert_eq!(
+            engine.record(),
+            Err(EngineError::Refused(DictationError::ModelMissing(
+                model_missing(&model_file.display().to_string())
+            ))),
+            "missing file refuses record"
+        );
+        assert_eq!(
+            engine.state(),
+            idle_before,
+            "Idle session preserved on missing refusal"
+        );
+        assert!(rx.try_recv().is_err(), "no event emitted on refusal");
+
+        std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
+        std::fs::write(&model_file, b"model").unwrap();
+        let idle_cold = engine.state();
+        assert_eq!(
+            engine.record(),
+            Err(EngineError::Refused(DictationError::ModelNotLoaded)),
+            "cold installed model refuses record with ModelNotLoaded"
+        );
+        assert_eq!(engine.state(), idle_cold, "Idle preserved on cold record");
+        assert_eq!(
+            engine.toggle(),
+            Err(EngineError::Refused(DictationError::ModelNotLoaded)),
+            "toggle from Idle refuses before New"
+        );
+        assert_eq!(engine.state(), idle_cold, "Idle preserved on cold toggle");
+
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE),
+            Ok("hello world".to_string()),
+            "managed transcription succeeds when loaded"
+        );
+        assert_eq!(
+            (
+                fakes.transcriber.loaded_decodes.load(Ordering::SeqCst),
+                fakes.transcriber.eager_decodes.load(Ordering::SeqCst),
+            ),
+            (1, 0),
+            "managed segment used transcribe_loaded, not eager transcribe"
+        );
+        assert_eq!(engine.unload_model(), Ok(true), "unloaded while Finished");
+        let finished_before = engine.state();
+        assert_eq!(finished_before.phase, Phase::Finished, "Finished");
+        assert_eq!(
+            engine.record(),
+            Err(EngineError::Refused(DictationError::ModelNotLoaded)),
+            "refused from Finished while cold"
+        );
+        assert_eq!(
+            engine.state(),
+            finished_before,
+            "Finished session preserved on cold refusal"
+        );
+        assert!(
+            dir.path().join("segments/transcript.txt").is_file(),
+            "transcript file on disk was not wiped by Action::New"
+        );
+        assert_eq!(
+            engine.toggle(),
+            Err(EngineError::Refused(DictationError::ModelNotLoaded)),
+            "toggle from Finished preserves session on cold refusal"
+        );
+        assert_eq!(
+            engine.state(),
+            finished_before,
+            "Finished still preserved after refused toggle"
+        );
+
+        engine.load_model().unwrap();
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            2,
+            "reloaded after release"
+        );
+        let _rec2 = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE),
+            Ok("hello world".to_string()),
+            "second session succeeds after load-release-load"
+        );
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn model_status_returns_from_event_state_while_gated_decode_holds_context_mutex() {
+        let dir = TempDir::new().unwrap();
+        let (transcriber, entered) = FakeTranscriber::default().entering();
+        let (transcriber, decode_gate) = transcriber.gated();
+        let fakes = Fakes::with(transcriber);
+
+        let engine_slot: Arc<std::sync::OnceLock<Engine>> = Arc::new(std::sync::OnceLock::new());
+        let observed: Arc<Mutex<Vec<(Phase, ModelStatus)>>> = Arc::default();
+        let events_cb: Arc<dyn Fn(Event) + Send + Sync> = {
+            let engine_slot = Arc::clone(&engine_slot);
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event| {
+                if let Event::State(snapshot) = event
+                    && let Some(engine) = engine_slot.get()
+                {
+                    let status = engine.model_status();
+                    observed.lock().unwrap().push((snapshot.phase, status));
+                }
+            })
+        };
+
+        let recorder = fakes.recorder.clone();
+        let transcriber_box = fakes.transcriber.clone();
+        let downloader = fakes.downloader.clone();
+        let encoder = fakes.encoder.clone();
+        let summarizer = fakes.summarizer.clone();
+        let cleaner = fakes.cleaner.clone();
+        let warmer = fakes.warmer.clone();
+        let engine = Engine::with_adapters(
+            managed_config(&dir),
+            move |_level| scriber_engine::Adapters {
+                recorder: Box::new(recorder),
+                transcriber: Box::new(transcriber_box),
+                downloader: Box::new(downloader),
+                clock: Box::new(crate::common::FakeClock),
+                encoder: Box::new(encoder),
+                summarizer: Box::new(summarizer),
+                cleaner: Box::new(cleaner),
+                warmer: Arc::new(warmer),
+            },
+            events_cb,
+        );
+        assert!(engine_slot.set(engine.clone()).is_ok(), "engine stored");
+
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        let _paused = engine.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+
+        let _done = engine.stop().unwrap();
+        let seen = observed.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|(phase, st)| *phase == Phase::Transcribing
+                && st.loaded
+                && st.is_installed()
+                && st.can_download),
+            "model_status returned from Event::State during gated decode: {seen:?}"
+        );
+
+        decode_gate.send(()).unwrap();
+        assert_eq!(
+            engine.wait(PATIENCE),
+            Ok("hello world".to_string()),
+            "decode finishes after unblocking"
+        );
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn overlapping_load_model_shares_one_context_initialization() {
+        let dir = TempDir::new().unwrap();
+        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
+        std::fs::write(&model_file, b"model").unwrap();
+        let (transcriber, load_entered, load_gate) = FakeTranscriber {
+            model: Some(model_file),
+            ..FakeTranscriber::default()
+        }
+        .gated_load();
+        let fakes = Fakes::with(transcriber);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+
+        let t1 = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.load_model())
+        };
+        load_entered.recv_timeout(PATIENCE).unwrap();
+        let t2 = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.load_model())
+        };
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !engine.model_status().loaded,
+            "not yet resident while initializer is gated"
+        );
+        load_gate.send(()).unwrap();
+        assert_eq!(t1.join().unwrap(), Ok(()), "first load succeeds");
+        assert_eq!(t2.join().unwrap(), Ok(()), "overlapping load succeeds");
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            1,
+            "overlapping load_model calls share a single context initialization"
+        );
+        assert!(engine.model_status().loaded, "resident after shared load");
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn load_model_retries_backend_failure_and_detects_file_disappearing_during_warm() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"model").unwrap();
+        let transcriber = FakeTranscriber {
+            model: Some(file),
+            ..FakeTranscriber::default()
+        };
+        transcriber
+            .load_results
+            .lock()
+            .unwrap()
+            .push_back(Err("metal init failed".to_string()));
+        let fakes = Fakes::with(transcriber);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        assert_eq!(
+            engine.load_model(),
+            Err(EngineError::Failed("metal init failed".to_string())),
+            "present-file backend error surfaces as EngineError::Failed"
+        );
+        assert!(!engine.model_status().loaded, "stays unloaded after fail");
+        assert_eq!(engine.load_model(), Ok(()), "retry succeeds");
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            2,
+            "initializer ran again on retry"
+        );
+        assert!(engine.model_status().loaded, "loaded after retry");
+        let _r1 = engine.shutdown();
+
+        let dir2 = TempDir::new().unwrap();
+        let file2 = dir2.path().join("models/ggml-large-v3-turbo.bin");
+        std::fs::create_dir_all(file2.parent().unwrap()).unwrap();
+        std::fs::write(&file2, b"model").unwrap();
+        let (transcriber2, entered2, gate2) = FakeTranscriber {
+            model: Some(file2.clone()),
+            ..FakeTranscriber::default()
+        }
+        .gated_load();
+        transcriber2
+            .load_results
+            .lock()
+            .unwrap()
+            .push_back(Err("cannot open deleted file".to_string()));
+        let fakes2 = Fakes::with(transcriber2);
+        let (engine2, _rx2) = fakes2.open(managed_config(&dir2));
+        let loader = {
+            let engine2 = engine2.clone();
+            thread::spawn(move || engine2.load_model())
+        };
+        entered2.recv_timeout(PATIENCE).unwrap();
+        std::fs::remove_file(&file2).unwrap();
+        gate2.send(()).unwrap();
+        assert_eq!(
+            loader.join().unwrap(),
+            Err(EngineError::Refused(DictationError::ModelMissing(
+                model_missing(&file2.display().to_string())
+            ))),
+            "file disappearing during warm returns Refused(ModelMissing)"
+        );
+        let _r2 = engine2.shutdown();
+    }
+
+    #[test]
+    fn load_model_refuses_active_download_even_when_destination_file_is_visible() {
+        let dir = TempDir::new().unwrap();
+        let (mut fakes, mut c) = downloading(&dir);
+        c.model_lifecycle = ModelLifecycle::Managed;
+        let (downloader, dl_gate) = fakes.downloader.clone().gated();
+        fakes.downloader = downloader;
+        let (engine, rx) = fakes.open(c);
+        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+
+        let _started = engine.download_model().unwrap();
+        reaches(&fakes.downloader.opens, 1);
+        std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
+        std::fs::write(&model_file, b"abcd").unwrap();
+        assert!(
+            engine.model_status().is_installed(),
+            "destination file is visible on disk"
+        );
+        assert_eq!(
+            engine.load_model(),
+            Err(EngineError::Refused(DictationError::ModelMissing(
+                DOWNLOADING.to_string()
+            ))),
+            "load_model refuses while fetch is running even when destination file exists"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "unload_model refuses while fetch is running"
+        );
+        dl_gate.send(()).unwrap();
+        let _done = until(&rx, |s| s.download.is_none()).unwrap();
+        assert_eq!(
+            engine.load_model(),
+            Ok(()),
+            "load_model succeeds after fetch completes"
+        );
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn active_load_blocks_eligible_download_while_preserving_local_and_no_download() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"abcd").unwrap();
+        let (transcriber, entered, gate) = FakeTranscriber {
+            model: Some(file.clone()),
+            ..FakeTranscriber::default()
+        }
+        .gated_load();
+        let fakes = Fakes {
+            transcriber,
+            downloader: FakeDownloader {
+                body: b"abcd".to_vec(),
+                ..FakeDownloader::default()
+            },
+            ..Fakes::default()
+        };
+        let mut c = managed_config(&dir);
+        c.model = ModelSource::Download(Source {
+            url: "fake://model".into(),
+            bytes: 4,
+            sha256: ABCD.into(),
+        });
+        let (engine, _rx) = fakes.open(c);
+        let loader = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.load_model())
+        };
+        entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.download_model(),
+            Err(EngineError::Refused(DictationError::NoDownload)),
+            "installed model during active load still returns NoDownload"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "unload_model refuses during active load"
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            engine.download_model(),
+            Err(EngineError::ModelBusy),
+            "eligible download during active load is blocked with ModelBusy"
+        );
+        assert_eq!(
+            fakes.downloader.opens.load(Ordering::SeqCst),
+            0,
+            "no download request started"
+        );
+        gate.send(()).unwrap();
+        assert_eq!(loader.join().unwrap(), Ok(()), "in-flight load finishes");
+        let _r1 = engine.shutdown();
+
+        let dir2 = TempDir::new().unwrap();
+        let file2 = dir2.path().join("local.bin");
+        std::fs::write(&file2, b"abcd").unwrap();
+        let (transcriber2, entered2, gate2) = FakeTranscriber {
+            model: Some(file2.clone()),
+            ..FakeTranscriber::default()
+        }
+        .gated_load();
+        let fakes2 = Fakes::with(transcriber2);
+        let mut c2 = managed_config(&dir2);
+        c2.model = ModelSource::Local(file2);
+        let (engine2, _rx2) = fakes2.open(c2);
+        let loader2 = {
+            let engine2 = engine2.clone();
+            thread::spawn(move || engine2.load_model())
+        };
+        entered2.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine2.download_model(),
+            Err(EngineError::Refused(DictationError::LocalModel)),
+            "local source during active load preserves LocalModel"
+        );
+        gate2.send(()).unwrap();
+        assert_eq!(loader2.join().unwrap(), Ok(()), "local load finishes");
+        let _r2 = engine2.shutdown();
+    }
+
+    #[test]
+    fn unload_model_refuses_recording_pause_transcribing_and_allows_non_speech_summary() {
+        let dir = TempDir::new().unwrap();
+        let (transcriber, entered) = FakeTranscriber::default().entering();
+        let (transcriber, decode_gate) = transcriber.gated();
+        let (summarizer, summary_gate) = FakeSummarizer::gated();
+        let fakes = Fakes {
+            transcriber,
+            summarizer,
+            ..Fakes::default()
+        };
+        let (engine, rx) = fakes.open(EngineConfig {
+            library: true,
+            ..managed_config(&dir)
+        });
+        assert_eq!(
+            engine.unload_model(),
+            Ok(false),
+            "unload on idle cold engine returns Ok(false)"
+        );
+        {
+            let e = engine.clone();
+            bounded(move || e.load_model()).unwrap();
+        }
+
+        let _rec = engine.record().unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while Recording"
+        );
+        assert_eq!(
+            engine.state().phase,
+            Phase::Recording,
+            "recording preserved"
+        );
+        assert!(engine.model_status().loaded, "model stayed loaded");
+
+        let _paused = engine.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while Paused with pending segment"
+        );
+        decode_gate.send(()).unwrap();
+        let _settled_part = until(&rx, |s| s.phase == Phase::Paused && s.pending == 0).unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while Paused even after all segments finished"
+        );
+
+        let _resumed = engine.resume().unwrap();
+        let _stopping = engine.stop().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while Transcribing"
+        );
+        decode_gate.send(()).unwrap();
+        assert_eq!(
+            engine.wait(PATIENCE),
+            Ok("hello world\n\nhello world".to_string()),
+            "preserved recording finished with both segments"
+        );
+
+        assert_eq!(
+            engine.unload_model(),
+            Ok(true),
+            "unload succeeds while non-speech library Summary job is running"
+        );
+        assert!(!engine.model_status().loaded, "model released");
+        {
+            let e = engine.clone();
+            assert_eq!(
+                bounded(move || e.unload_model()),
+                Ok(false),
+                "second unload returns Ok(false)"
+            );
+        }
+        drop(summary_gate);
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn unload_model_refuses_outstanding_obsolete_segment_after_discard_and_startup_warm() {
+        let dir = TempDir::new().unwrap();
+        let (transcriber, entered) = FakeTranscriber::default().entering();
+        let (transcriber, decode_gate) = transcriber.gated();
+        let fakes = Fakes::with(transcriber);
+        let (engine, rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        let _paused = engine.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        let discarded = engine.discard().unwrap();
+        assert_eq!(discarded.phase, Phase::Ready, "discarded to Ready");
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while obsolete Segment job from before Discard is still in flight"
+        );
+        decode_gate.send(()).unwrap();
+        let _late = until(&rx, |s| s.phase == Phase::Ready).unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Ok(true),
+            "unload succeeds once obsolete Segment job finishes"
+        );
+        let _r1 = engine.shutdown();
+
+        let dir2 = TempDir::new().unwrap();
+        let (transcriber2, warm_entered, warm_gate) = FakeTranscriber::default().gated_load();
+        let fakes2 = Fakes::with(transcriber2);
+        let (engine2, rx2) = fakes2.open(config(&dir2));
+        warm_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine2.unload_model(),
+            Err(EngineError::ModelBusy),
+            "refused while startup Warm job is running"
+        );
+        warm_gate.send(()).unwrap();
+        let _warm_done = until(&rx2, |_| true).unwrap();
+        assert_eq!(
+            engine2.unload_model(),
+            Ok(true),
+            "unload succeeds once Warm job completes"
+        );
+        let _r2 = engine2.shutdown();
+    }
+
+    #[test]
+    fn release_reservation_gates_speech_routes_before_residency_changes() {
+        let dir = TempDir::new().unwrap();
+        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
+        std::fs::write(&model_file, b"abcd").unwrap();
+        let (transcriber, rel_entered, rel_gate) = FakeTranscriber {
+            model: Some(model_file.clone()),
+            ..FakeTranscriber::default()
+        }
+        .gated_release();
+        let fakes = Fakes::with(transcriber);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+
+        let unloader = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.unload_model())
+        };
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            engine.model_status().loaded,
+            "residency has not changed yet at the release gate"
+        );
+
+        let before_idle = engine.state();
+        assert_eq!(
+            engine.record(),
+            Err(EngineError::ModelBusy),
+            "record() gated during release before New"
+        );
+        assert_eq!(engine.state(), before_idle, "Idle preserved");
+        assert_eq!(
+            engine.toggle(),
+            Err(EngineError::ModelBusy),
+            "toggle() from Idle gated during release before New"
+        );
+        assert_eq!(engine.state(), before_idle, "Idle still preserved");
+        assert_eq!(
+            engine.act(Action::Resume, ""),
+            Err(EngineError::ModelBusy),
+            "act(Resume) gated during release"
+        );
+
+        let ready = engine.act(Action::New, "").unwrap();
+        assert_eq!(ready.phase, Phase::Ready, "Ready");
+        assert_eq!(
+            engine.act(Action::Record, ""),
+            Err(EngineError::ModelBusy),
+            "act(Record) gated during release before recorder start"
+        );
+        assert_eq!(engine.state(), ready, "Ready preserved");
+        assert_eq!(
+            fakes.recorder.starts.load(Ordering::SeqCst),
+            0,
+            "microphone never started during release"
+        );
+
+        assert_eq!(
+            engine.act(Action::DownloadModel, ""),
+            Err(EngineError::Refused(DictationError::NoDownload)),
+            "installed DownloadModel preserves NoDownload during release"
+        );
+        std::fs::remove_file(&model_file).unwrap();
+        assert_eq!(
+            engine.act(Action::DownloadModel, ""),
+            Err(EngineError::ModelBusy),
+            "eligible DownloadModel gated with ModelBusy during release"
+        );
+        assert_eq!(
+            fakes.downloader.opens.load(Ordering::SeqCst),
+            0,
+            "no download started during release"
+        );
+
+        rel_gate.send(()).unwrap();
+        assert_eq!(unloader.join().unwrap(), Ok(true), "release completed");
+        let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn release_reservation_gates_retry_excludes_paused_and_queues_load_and_unload_waiters() {
+        let dir_fail = TempDir::new().unwrap();
+        write(&dir_fail, "segments/segment-0000.wav", b"RIFF");
+        let (tr_fail, fail_entered, fail_gate) = FakeTranscriber::default().gated_release();
+        let (eng_fail, _rx_fail) = Fakes::with(tr_fail).open(managed_config(&dir_fail));
+        assert_eq!(eng_fail.state().phase, Phase::Failed, "recovered Failed");
+        eng_fail.load_model().unwrap();
+        let fail_unloader = {
+            let eng_fail = eng_fail.clone();
+            thread::spawn(move || eng_fail.unload_model())
+        };
+        fail_entered.recv_timeout(PATIENCE).unwrap();
+        let before_fail = eng_fail.state();
+        assert_eq!(
+            eng_fail.act(Action::Retry, ""),
+            Err(EngineError::ModelBusy),
+            "act(Retry) gated during release"
+        );
+        assert_eq!(eng_fail.state(), before_fail, "Failed preserved");
+        fail_gate.send(()).unwrap();
+        assert_eq!(fail_unloader.join().unwrap(), Ok(true), "release finished");
+        let _r1 = eng_fail.shutdown();
+
+        let dir = TempDir::new().unwrap();
+        let (tr, rel_entered, rel_gate) = FakeTranscriber::default().gated_release();
+        let fakes = Fakes::with(tr);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+        let _r = engine.record().unwrap();
+        let _p = engine.pause().unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "Paused state cannot reserve release"
+        );
+        assert_eq!(
+            engine.press_pause().unwrap().phase,
+            Phase::Recording,
+            "press_pause resumes normally"
+        );
+        let _text = engine.stop_and_wait(PATIENCE).unwrap();
+
+        // Waiting load_model warms ONLY AFTER release finishes.
+        let (load_res_tx, load_res_rx) = mpsc::channel();
+        let rel2 = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.unload_model())
+        };
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        let loads_before = fakes.transcriber.loads.load(Ordering::SeqCst);
+        let waiter_load = {
+            let engine = engine.clone();
+            thread::spawn(move || load_res_tx.send(engine.load_model()).unwrap())
+        };
+        assert!(
+            load_res_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "waiting load_model blocks during reserved release"
+        );
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            loads_before,
+            "waiting load_model does not warm before release completes"
+        );
+        rel_gate.send(()).unwrap();
+        assert_eq!(rel2.join().unwrap(), Ok(true), "release finished");
+        assert_eq!(
+            load_res_rx.recv_timeout(PATIENCE),
+            Ok(Ok(())),
+            "waiting load_model warmed and succeeded after release"
+        );
+        waiter_load.join().unwrap();
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            loads_before + 1,
+            "warmed once after release"
+        );
+        assert!(engine.model_status().loaded, "loaded after waiting load");
+
+        // Waiting second unload_model returns Ok(false) absent an intervening load.
+        let (u2_tx, u2_rx) = mpsc::channel();
+        let rel3 = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.unload_model())
+        };
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        let waiter_unload = {
+            let engine = engine.clone();
+            thread::spawn(move || u2_tx.send(engine.unload_model()).unwrap())
+        };
+        assert!(
+            u2_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "second unload_model waits through reserved release"
+        );
+        rel_gate.send(()).unwrap();
+        assert_eq!(rel3.join().unwrap(), Ok(true), "first unload freed model");
+        // The waiting second unload now enters release() after the first finished.
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        rel_gate.send(()).unwrap();
+        assert_eq!(
+            u2_rx.recv_timeout(PATIENCE),
+            Ok(Ok(false)),
+            "waiting second unload returns Ok(false) once first release freed it"
+        );
+        waiter_unload.join().unwrap();
+        let _r2 = engine.shutdown();
+    }
+
+    #[test]
+    fn shutdown_wakes_lifecycle_waiters_without_warm_and_waits_for_destruction() {
+        let dir = TempDir::new().unwrap();
+        let (tr, rel_entered, rel_gate) = FakeTranscriber::default().gated_release();
+        let (tr, drop_entered, drop_gate) = tr.gated_drop();
+        let fakes = Fakes::with(tr);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+        let loads_before = fakes.transcriber.loads.load(Ordering::SeqCst);
+
+        let releaser = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.unload_model())
+        };
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+
+        let (load_tx, load_rx) = mpsc::channel();
+        let load_waiter = {
+            let engine = engine.clone();
+            thread::spawn(move || load_tx.send(engine.load_model()).unwrap())
+        };
+        let (unload_tx, unload_rx) = mpsc::channel();
+        let unload_waiter = {
+            let engine = engine.clone();
+            thread::spawn(move || unload_tx.send(engine.unload_model()).unwrap())
+        };
+        thread::sleep(Duration::from_millis(60));
+
+        let (shut_tx, shut_rx) = mpsc::channel();
+        let shutter = {
+            let engine = engine.clone();
+            thread::spawn(move || shut_tx.send(engine.shutdown()).unwrap())
+        };
+
+        assert_eq!(
+            load_rx.recv_timeout(PATIENCE),
+            Ok(Err(EngineError::ShutDown)),
+            "waiting load_model woken with ShutDown"
+        );
+        assert_eq!(
+            unload_rx.recv_timeout(PATIENCE),
+            Ok(Err(EngineError::ShutDown)),
+            "waiting unload_model woken with ShutDown"
+        );
+        load_waiter.join().unwrap();
+        unload_waiter.join().unwrap();
+        assert_eq!(
+            fakes.transcriber.loads.load(Ordering::SeqCst),
+            loads_before,
+            "shutdown woke load_model without warming"
+        );
+
+        // Shutdown immediately runs terminal close and blocks in context Drop
+        // while releaser is still paused at rel_gate.
+        drop_entered.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            shut_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "shutdown waits for resident context destruction"
+        );
+        assert_eq!(
+            fakes.transcriber.destructions.load(Ordering::SeqCst),
+            0,
+            "destruction not yet complete"
+        );
+
+        drop_gate.send(()).unwrap();
+        let report = shut_rx.recv_timeout(PATIENCE).unwrap();
+        assert!(report.first, "first shutdown");
+        assert!(report.freed_model, "shutdown freed the resident context");
+        assert_eq!(
+            fakes.transcriber.destructions.load(Ordering::SeqCst),
+            1,
+            "destruction completed before shutdown returned"
+        );
+        rel_gate.send(()).unwrap();
+        assert_eq!(
+            releaser.join().unwrap(),
+            Ok(false),
+            "in-flight release observes empty cell after shutdown freed it"
+        );
+        shutter.join().unwrap();
+        assert_eq!(
+            engine.load_model(),
+            Err(EngineError::ShutDown),
+            "load_model refused after shutdown"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ShutDown),
+            "unload_model refused after shutdown"
+        );
+        assert!(
+            !engine.model_status().loaded,
+            "status still readable after shutdown"
+        );
+    }
+
+    #[test]
+    fn admitted_load_overtaken_by_shutdown_returns_shut_down_and_destruction_precedes_return() {
+        let dir = TempDir::new().unwrap();
+        let (tr, load_entered, load_gate) = FakeTranscriber::default().gated_load();
+        let (tr, drop_entered, drop_gate) = tr.gated_drop();
+        let fakes = Fakes::with(tr);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+
+        let first_load = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.load_model())
+        };
+        load_entered.recv_timeout(PATIENCE).unwrap();
+        let overtaken = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.load_model())
+        };
+        thread::sleep(Duration::from_millis(60));
+        let (shut_tx, shut_rx) = mpsc::channel();
+        let shutter = {
+            let engine = engine.clone();
+            thread::spawn(move || shut_tx.send(engine.shutdown()).unwrap())
+        };
+        thread::sleep(Duration::from_millis(60));
+        load_gate.send(()).unwrap();
+        assert_eq!(first_load.join().unwrap(), Ok(()), "first load completed");
+        assert_eq!(
+            overtaken.join().unwrap(),
+            Err(EngineError::ShutDown),
+            "admitted load overtaken by shutdown returns ShutDown"
+        );
+        drop_entered.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            shut_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "shutdown waits for context Drop"
+        );
+        drop_gate.send(()).unwrap();
+        let report = shut_rx.recv_timeout(PATIENCE).unwrap();
+        assert!(report.freed_model, "shutdown freed the loaded context");
+        assert_eq!(
+            fakes.transcriber.destructions.load(Ordering::SeqCst),
+            1,
+            "context destroyed before shutdown returned"
+        );
+        shutter.join().unwrap();
+    }
+
+    #[test]
+    fn unwind_in_speech_worker_load_and_release_leaves_no_stranded_busy_state() {
+        let dir = TempDir::new().unwrap();
+        let (tr, entered) = FakeTranscriber::default().entering();
+        let (tr, decode_gate) = tr.gated();
+        let fakes = Fakes::with(tr);
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        let _paused = engine.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        let _discarded = engine.discard().unwrap();
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::ModelBusy),
+            "busy while obsolete Segment worker is gated"
+        );
+        fakes
+            .transcriber
+            .panic_on_decode
+            .store(true, Ordering::SeqCst);
+        decode_gate.send(()).unwrap();
+
+        let started = Instant::now();
+        loop {
+            match engine.unload_model() {
+                Ok(true) => break,
+                Err(EngineError::ModelBusy) if started.elapsed() < PATIENCE => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                other => {
+                    assert_eq!(
+                        other,
+                        Ok(true),
+                        "expected Ok(true) after worker unwind, got {other:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            !engine.model_status().loaded,
+            "model unloaded cleanly after speech worker unwind"
+        );
+
+        fakes
+            .transcriber
+            .panic_on_load
+            .store(true, Ordering::SeqCst);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let e = engine.clone();
+            let _res = bounded(move || e.load_model());
+        }));
+        assert!(panicked.is_err(), "load panic caught");
+        {
+            let e = engine.clone();
+            assert_eq!(
+                bounded(move || e.unload_model()),
+                Ok(false),
+                "active_loads cleared on load unwind (not stranded in ModelBusy)"
+            );
+        }
+        {
+            let e = engine.clone();
+            assert_eq!(
+                bounded(move || e.load_model()),
+                Ok(()),
+                "load_model works again after load unwind"
+            );
+        }
+
+        fakes
+            .transcriber
+            .panic_on_release
+            .store(true, Ordering::SeqCst);
+        let panicked_rel = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _res = engine.unload_model();
+        }));
+        assert!(panicked_rel.is_err(), "release panic caught");
+        {
+            let e = engine.clone();
+            assert_eq!(
+                bounded(move || e.unload_model()),
+                Ok(true),
+                "releasing reservation cleared on release unwind"
+            );
+        }
+        {
+            let e = engine.clone();
+            assert_eq!(
+                bounded(move || e.load_model()),
+                Ok(()),
+                "load_model works again after release unwind"
+            );
+        }
+        let _r1 = engine.shutdown();
     }
 }

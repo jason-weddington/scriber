@@ -64,11 +64,11 @@ mod warm;
 mod whisper;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use scriber_core::dictation::{Dictation, Job, work};
+use scriber_core::dictation::{Dictation, Job};
 use scriber_core::library;
 use scriber_core::ports::{JobQueue, Library, Ports};
 use scriber_core::settings;
@@ -88,7 +88,7 @@ pub use ollama::{
     SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
 };
 pub use scriber_core::app_terms::AppTerm;
-pub use scriber_core::dictation::DictationError;
+pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
 pub use scriber_core::model::{
@@ -154,6 +154,9 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     /// Where the speech model comes from.
     pub model: ModelSource,
+    /// Who owns preparing, loading and releasing the speech model (default
+    /// [`ModelLifecycle::Eager`]).
+    pub model_lifecycle: ModelLifecycle,
     /// Where a finished transcript is copied; `None` copies it nowhere
     /// (the snapshot's notice still says "Copied to the clipboard.").
     pub clipboard: Option<Arc<dyn Clipboard + Send + Sync>>,
@@ -189,16 +192,17 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// The default model, downloaded into `data_dir`, no clipboard, no
-    /// library (with [`Self::library_summaries`] on and
-    /// [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when the
-    /// library is turned on), [`OPEN`] as the text editor,
+    /// The default model ([`ModelLifecycle::Eager`]), downloaded into
+    /// `data_dir`, no clipboard, no library (with [`Self::library_summaries`]
+    /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
+    /// the library is turned on), [`OPEN`] as the text editor,
     /// [`KEEP_WARM_INTERVAL`] between keep-alive renewals, and
     /// [`LexiconSource::Bundled`] as the ordinary-word dictionary.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
             model: ModelSource::default(),
+            model_lifecycle: ModelLifecycle::Eager,
             clipboard: None,
             library: false,
             library_summaries: true,
@@ -225,8 +229,35 @@ pub enum Event {
     Level(f64),
     /// The session changed: on the caller's thread with the session lock held
     /// when a method answers a snapshot, or on a job (or scriber-split) thread
-    /// with the lock held. The callback must never call an engine method.
+    /// with the lock held. The callback must never call engine methods that
+    /// take the session lock (they would deadlock); [`Engine::model_status`]
+    /// is the exception and takes neither the session lock nor the backend
+    /// context mutex (though presence probing may perform filesystem I/O).
     State(Snapshot),
+}
+
+/// Presence and residency of the selected speech model, reported by
+/// [`Engine::model_status`] without taking the session lock or the backend's
+/// context mutex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelStatus {
+    /// The raw path returned by [`Transcriber::missing_model`] when the
+    /// selected speech model file is absent; `None` when the file is
+    /// installed.
+    pub missing_path: Option<String>,
+    /// Whether the speech model context is currently resident in memory.
+    pub loaded: bool,
+    /// Whether this engine was opened with a [`ModelSource::Download`] source
+    /// capable of explicit downloads.
+    pub can_download: bool,
+}
+
+impl ModelStatus {
+    /// Whether the selected speech model file is present on disk.
+    #[must_use]
+    pub fn is_installed(&self) -> bool {
+        self.missing_path.is_none()
+    }
 }
 
 /// Why an engine call did not do what was asked.
@@ -247,6 +278,10 @@ pub enum EngineError {
     /// The engine was shut down ([`Engine::shutdown`]); nothing more can be done with it.
     #[error("The engine has shut down.")]
     ShutDown,
+    /// The speech model is busy with speech work, a download, a load or a
+    /// release.
+    #[error("The speech model is busy.")]
+    ModelBusy,
     /// The id names no entry in the recording library (or the library is
     /// off).
     #[error("That recording is no longer in the library.")]
@@ -316,42 +351,146 @@ impl Clipboard for NoClipboard {
     }
 }
 
+/// Tracks an admitted speech-model job (`Warm` or `Segment`) from queue
+/// admission until its backend work completes or unwinds, without relocking
+/// the session mutex (because queue admission happens while the current thread
+/// already holds that mutex).
+struct SpeechJobGuard {
+    inner: Arc<Inner>,
+    active: bool,
+}
+
+impl SpeechJobGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        let _prev = inner.speech_jobs.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.active {
+            self.active = false;
+            let _prev = self.inner.speech_jobs.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for SpeechJobGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Releases one in-flight `Engine::load_model` reservation on return or unwind
+/// after the backend context lock has been dropped.
+struct LoadGuard(Arc<Inner>);
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        let mut session = lock(&self.0.session);
+        session.active_loads = session.active_loads.saturating_sub(1);
+        self.0.condvar.notify_all();
+    }
+}
+
+/// Releases the `Engine::unload_model` reservation on return or unwind after
+/// the backend context lock has been dropped.
+struct ReleaseGuard(Arc<Inner>);
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        let mut session = lock(&self.0.session);
+        session.releasing = false;
+        self.0.condvar.notify_all();
+    }
+}
+
 /// Runs each job on a thread of its own.
 struct Jobs(Weak<Inner>);
 
-impl JobQueue for Jobs {
-    fn send(&self, job: Job) -> Result<(), PortError> {
+impl Jobs {
+    fn send_with(
+        &self,
+        job: Job,
+        spawn: impl FnOnce(
+            std::thread::Builder,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Result<(), PortError> {
         let inner = self.0.upgrade().ok_or(fail("the engine has shut down"))?;
         // Only ever called, and `shut` only ever set, with the session lock
         // held: no job starts once shutdown has begun.
         if inner.shut.load(Ordering::SeqCst) {
             return Err(fail("the engine has shut down"));
         }
+        let mut speech = job
+            .uses_speech_model()
+            .then(|| SpeechJobGuard::new(Arc::clone(&inner)));
         let thread = std::thread::Builder::new().name("scriber-job".to_string());
-        let _job = thread
-            .spawn(move || {
-                let report = |snapshot| {
+        let _job = spawn(
+            thread,
+            Box::new(move || {
+                let ports = inner.ports();
+                let progress = |bytes| {
+                    let mut session = lock(&inner.session);
+                    let snapshot = session.dictation.progress(bytes, &ports);
                     (inner.events)(Event::State(snapshot));
                     inner.condvar.notify_all();
                 };
-                work(&inner.dictation, &job, &inner.ports(), &report);
-            })
-            .map_err(fail)?;
+                let outcome = job.run(&ports, &progress);
+                if let Some(guard) = speech.as_mut() {
+                    guard.finish();
+                }
+                let mut session = lock(&inner.session);
+                let snapshot = session.dictation.complete(outcome, &ports);
+                (inner.events)(Event::State(snapshot));
+                inner.condvar.notify_all();
+            }),
+        )
+        .map_err(fail)?;
         Ok(())
     }
 }
 
+impl JobQueue for Jobs {
+    fn send(&self, job: Job) -> Result<(), PortError> {
+        self.send_with(job, std::thread::Builder::spawn)
+    }
+}
+
+/// The dictation state and synchronous speech-model lifecycle reservations
+/// protected by one session mutex.
+#[derive(Default)]
+struct Session {
+    dictation: Dictation,
+    /// Number of in-flight [`Engine::load_model`] calls holding a load
+    /// reservation.
+    active_loads: usize,
+    /// True while an [`Engine::unload_model`] call holds the release
+    /// reservation.
+    releasing: bool,
+}
+
 struct Inner {
-    dictation: Mutex<Dictation>,
-    /// Notified after every job's report, with `dictation` held.
+    session: Mutex<Session>,
+    /// Notified after every job's report, lifecycle reservation completion,
+    /// and shutdown, with `session` held.
     condvar: Condvar,
     adapters: Adapters,
     files: DataDir,
     clipboard: Arc<dyn Clipboard + Send + Sync>,
     events: Arc<dyn Fn(Event) + Send + Sync>,
     queue: Jobs,
-    /// Set (with `dictation` held) by [`Engine::shutdown`].
+    /// Set (with `session` held) by [`Engine::shutdown`].
     shut: AtomicBool,
+    /// Number of admitted `Warm` / `Segment` jobs whose backend work has not
+    /// yet finished. Updated atomically so queue admission under `session` and
+    /// spawn-failure/unwind cleanup never relock `session`.
+    speech_jobs: AtomicUsize,
+    /// Whether this engine was opened with [`ModelSource::Download`].
+    can_download: bool,
     /// Whether finished sessions are kept in the library.
     library: bool,
     /// Whether library entries may queue summary jobs.
@@ -387,8 +526,8 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
                 return;
             };
             let ports = inner.ports();
-            let mut dictation = lock(&inner.dictation);
-            if let Some(snapshot) = dictation.split(&ports) {
+            let mut session = lock(&inner.session);
+            if let Some(snapshot) = session.dictation.split(&ports) {
                 (inner.events)(Event::State(snapshot));
             }
         });
@@ -455,19 +594,28 @@ pub struct Engine(Arc<Inner>);
 impl Engine {
     /// Opens the session in `config.data_dir` with the real adapters: the
     /// input device the settings choose (the default one when they choose
-    /// none; or the config's [`StreamRecorder`] when it has one), whisper.cpp and HTTPS. A previous session there
-    /// is recovered: a finished one with its transcript, an unfinished one
-    /// failed and waiting for [`Self::retry`]. The model warms up, or for
-    /// [`ModelSource::Download`] downloads first when missing, on a job
-    /// thread; neither waits for the other or for this call.
+    /// none; or the config's [`StreamRecorder`] when it has one), whisper.cpp
+    /// and HTTPS. A previous session there is recovered: a finished one with
+    /// its transcript, an unfinished one failed and waiting for [`Self::retry`].
+    /// Under [`ModelLifecycle::Eager`] (the default), the model warms up, or
+    /// for [`ModelSource::Download`] downloads first when missing, on a job
+    /// thread; neither waits for the other or for this call. Under
+    /// [`ModelLifecycle::Managed`], open recovers once against the real source
+    /// without queuing a download or warm-up; the application owns residency
+    /// through [`Self::download_model`], [`Self::load_model`] and
+    /// [`Self::unload_model`].
     ///
     /// Threading: [`Event::State`] is delivered on the caller's thread with
     /// the session lock held when a method answers a snapshot, and on a job
     /// (or scriber-split) thread with the lock held otherwise, so `events`
-    /// must not call any `Engine` method (it would deadlock); forward the
-    /// event to a channel instead. [`Event::Level`] is delivered on the audio
-    /// thread (for a [`StreamRecorder`], the thread that calls `push`, before
-    /// `push` returns) and must return quickly; it must not block on the pusher.
+    /// must not call engine methods that take the session lock (they would
+    /// deadlock); forward the event to a channel instead. [`Self::model_status`]
+    /// is safe to call from `events` (even during an active decode) because it
+    /// takes neither the session lock nor the backend context mutex, though
+    /// presence probing may perform filesystem I/O. [`Event::Level`] is
+    /// delivered on the audio thread (for a [`StreamRecorder`], the thread
+    /// that calls `push`, before `push` returns) and must return quickly; it
+    /// must not block on the pusher.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
@@ -520,8 +668,10 @@ impl Engine {
 
     /// [`Self::open`] over the adapters `make` builds from the level sink it
     /// is given (which reports to `events`). The threading contract is
-    /// [`Self::open`]'s: never call the engine from `events`.
-    /// `config.recorder` is ignored here; supply the recorder in `make`.
+    /// [`Self::open`]'s: never call session-locking engine methods from
+    /// `events` ([`Self::model_status`] is callback-safe; presence probing may
+    /// perform filesystem I/O). `config.recorder` is ignored here; supply the
+    /// recorder in `make`.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
@@ -556,6 +706,7 @@ impl Engine {
         let EngineConfig {
             data_dir,
             model,
+            model_lifecycle,
             clipboard,
             library,
             library_summaries,
@@ -566,6 +717,7 @@ impl Engine {
             recorder: _,
             lexicon,
         } = config;
+        let can_download = matches!(model, ModelSource::Download(_));
         let lexicon = match lexicon {
             LexiconSource::Bundled => Some(lexicon::WordList::bundled()),
             LexiconSource::File(path) => lexicon::WordList::load(&path),
@@ -574,7 +726,7 @@ impl Engine {
         let keep_warm = KeepWarm::start(Arc::clone(&adapters.warmer), keep_warm_every);
         let clipboard = clipboard.unwrap_or_else(|| Arc::new(NoClipboard));
         let inner = Arc::new_cyclic(|weak| Inner {
-            dictation: Mutex::default(),
+            session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
             files: DataDir::new(data_dir),
@@ -582,6 +734,8 @@ impl Engine {
             events,
             queue: Jobs(Weak::clone(weak)),
             shut: AtomicBool::new(false),
+            speech_jobs: AtomicUsize::new(0),
+            can_download,
             library,
             library_summaries,
             editor: TextEditor::new(editor),
@@ -597,10 +751,18 @@ impl Engine {
         let ports = inner.ports();
         // Launched with the lock held, so a job it queues cannot record its
         // outcome in the placeholder session.
-        let mut guard = lock(&inner.dictation);
-        *guard = match model {
-            ModelSource::Local(_) => Dictation::launch_local(&ports),
-            ModelSource::Download(source) => Dictation::launch_from(source, &ports),
+        let mut guard = lock(&inner.session);
+        guard.dictation = match (model_lifecycle, model) {
+            (ModelLifecycle::Eager, ModelSource::Local(_)) => Dictation::launch_local(&ports),
+            (ModelLifecycle::Eager, ModelSource::Download(source)) => {
+                Dictation::launch_from(source, &ports)
+            }
+            (ModelLifecycle::Managed, ModelSource::Local(_)) => {
+                Dictation::launch_managed_local(&ports)
+            }
+            (ModelLifecycle::Managed, ModelSource::Download(source)) => {
+                Dictation::launch_managed_from(source, &ports)
+            }
         };
         drop(guard);
         let engine = Self(inner);
@@ -611,7 +773,144 @@ impl Engine {
     /// The session as it stands.
     #[must_use]
     pub fn state(&self) -> Snapshot {
-        lock(&self.0.dictation).snapshot(&self.0.ports())
+        lock(&self.0.session).dictation.snapshot(&self.0.ports())
+    }
+
+    /// Presence, residency and download capability of the selected speech
+    /// model. Takes neither the session lock nor the backend context mutex, so
+    /// it is safe to call from an [`Event::State`] callback (even during an
+    /// active decode) and after [`Self::shutdown`]; checking file presence may
+    /// perform filesystem I/O.
+    #[must_use]
+    pub fn model_status(&self) -> ModelStatus {
+        ModelStatus {
+            missing_path: self.0.adapters.transcriber.missing_model(),
+            loaded: self.0.adapters.transcriber.is_loaded(),
+            can_download: self.0.can_download,
+        }
+    }
+
+    /// Waits while an [`Self::unload_model`] reservation is in progress unless
+    /// shutdown intervenes, then refuses [`EngineError::ShutDown`] if shut
+    /// down.
+    fn wait_through_release<'a>(
+        &self,
+        mut session: MutexGuard<'a, Session>,
+    ) -> Result<MutexGuard<'a, Session>, EngineError> {
+        while session.releasing {
+            self.refuse_if_shut()?;
+            session = self
+                .0
+                .condvar
+                .wait(session)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        self.refuse_if_shut()?;
+        Ok(session)
+    }
+
+    /// Synchronously loads the speech model into memory on the calling thread,
+    /// waiting through any in-progress [`Self::unload_model`] release first.
+    /// Concurrent loads share a single context initialization, and a failed
+    /// load leaves the model unloaded so a subsequent call can retry.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::ShutDown`]: the engine has shut down (before or during
+    /// the load); [`EngineError::Refused`] with [`DictationError::ModelMissing`]:
+    /// a download is in progress or the model file is missing;
+    /// [`EngineError::Failed`]: the file is present but the backend failed to
+    /// initialize it.
+    pub fn load_model(&self) -> Result<(), EngineError> {
+        let ports = self.0.ports();
+        let mut session = self.wait_through_release(lock(&self.0.session))?;
+        session.dictation.ensure_model_installed(&ports)?;
+        session.active_loads = session.active_loads.saturating_add(1);
+        let load_guard = LoadGuard(Arc::clone(&self.0));
+        drop(session);
+        let result = self.0.adapters.transcriber.warm();
+        drop(load_guard);
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let after = lock(&self.0.session);
+                self.refuse_if_shut()?;
+                after.dictation.ensure_model_installed(&ports)?;
+                Err(EngineError::Failed(err.to_string()))
+            }
+        }
+    }
+
+    /// Synchronously and reversibly releases the resident speech model from
+    /// memory on the calling thread, returning whether a loaded context was
+    /// freed. Waits through any already-reserved release and rechecks
+    /// admissibility on wakeup.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::ShutDown`]: the engine has shut down;
+    /// [`EngineError::ModelBusy`]: a recording, pause, transcription, model
+    /// download, explicit load or outstanding speech job (`Warm`/`Segment`,
+    /// including obsolete jobs after [`Self::discard`]) is in progress.
+    pub fn unload_model(&self) -> Result<bool, EngineError> {
+        let mut session = self.wait_through_release(lock(&self.0.session))?;
+        if session.dictation.speech_model_busy()
+            || session.active_loads > 0
+            || self.0.speech_jobs.load(Ordering::SeqCst) > 0
+        {
+            return Err(EngineError::ModelBusy);
+        }
+        session.releasing = true;
+        let release_guard = ReleaseGuard(Arc::clone(&self.0));
+        drop(session);
+        let freed = self.0.adapters.transcriber.release();
+        drop(release_guard);
+        Ok(freed)
+    }
+
+    /// Enforces speech-model lifecycle reservations before mutating the
+    /// session or starting capture/downloads.
+    fn gate_action(
+        session: &Session,
+        action: Action,
+        ports: &Ports<'_>,
+    ) -> Result<(), EngineError> {
+        match action {
+            Action::Record | Action::Resume | Action::Retry => {
+                if session.releasing {
+                    return Err(EngineError::ModelBusy);
+                }
+            }
+            Action::DownloadModel => {
+                let _source = session.dictation.download_source_ready(ports)?;
+                if session.releasing || session.active_loads > 0 {
+                    return Err(EngineError::ModelBusy);
+                }
+            }
+            Action::New
+            | Action::Pause
+            | Action::Done
+            | Action::Discard
+            | Action::Copy
+            | Action::Accept
+            | Action::UndoLearn => {}
+        }
+        Ok(())
+    }
+
+    /// Applies `action` with the session lock already held, enforcing
+    /// lifecycle reservations first.
+    fn apply_locked(
+        session: &mut Session,
+        action: Action,
+        text: &str,
+        ports: &Ports<'_>,
+    ) -> Result<Snapshot, EngineError> {
+        Self::gate_action(session, action, ports)?;
+        session
+            .dictation
+            .apply(action, text, ports)
+            .map_err(EngineError::from)
     }
 
     /// Runs one action (`text` is the edited transcript for
@@ -620,12 +919,13 @@ impl Engine {
     /// # Errors
     ///
     /// [`EngineError::Refused`]: the action is not allowed now;
-    /// [`EngineError::ShutDown`]: the engine has shut down.
+    /// [`EngineError::ModelBusy`]: a speech-model load or release reservation
+    /// blocks this action; [`EngineError::ShutDown`]: the engine has shut down.
     pub fn act(&self, action: Action, text: &str) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         self.refuse_if_shut()?;
-        let snapshot = dictation.apply(action, text, &ports)?;
+        let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
         Ok(snapshot)
     }
@@ -642,18 +942,23 @@ impl Engine {
 
     /// Starts recording: from idle or finished, a new session first (which
     /// deletes the last one); from ready, at once. A failed session is never
-    /// wiped: [`Self::retry`] or [`Self::discard`] it first.
+    /// wiped: [`Self::retry`] or [`Self::discard`] it first. Under
+    /// [`ModelLifecycle::Managed`], model readiness is checked before starting
+    /// a new session so an `Idle` or `Finished` session is preserved on
+    /// refusal.
     ///
     /// # Errors
     ///
     /// [`EngineError::Refused`]: recording, paused, transcribing or failed;
-    /// the model is missing; the microphone fails (the session is then
-    /// ready). [`EngineError::ShutDown`]: the engine has shut down.
+    /// the model is missing or (in managed mode) not loaded; the microphone
+    /// fails (the session is then ready). [`EngineError::ModelBusy`]: a model
+    /// release is in progress. [`EngineError::ShutDown`]: the engine has shut
+    /// down.
     pub fn record(&self) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         self.refuse_if_shut()?;
-        self.record_locked(&mut dictation, &ports)
+        self.record_locked(&mut session, &ports)
     }
 
     /// [`Self::record`]'s body with the session lock already held: from
@@ -661,12 +966,16 @@ impl Engine {
     /// one), then Record. Shared with [`Self::toggle`].
     fn record_locked(
         &self,
-        dictation: &mut Dictation,
+        session: &mut Session,
         ports: &Ports<'_>,
     ) -> Result<Snapshot, EngineError> {
-        match dictation.snapshot(ports).phase {
+        Self::gate_action(session, Action::Record, ports)?;
+        match session.dictation.snapshot(ports).phase {
             Phase::Idle | Phase::Finished => {
-                let _ready = dictation.apply(Action::New, "", ports)?;
+                if session.dictation.lifecycle() == ModelLifecycle::Managed {
+                    session.dictation.ensure_managed_speech_ready(ports)?;
+                }
+                let _ready = session.dictation.apply(Action::New, "", ports)?;
             }
             Phase::Ready
             | Phase::Recording
@@ -674,7 +983,7 @@ impl Engine {
             | Phase::Transcribing
             | Phase::Failed => {}
         }
-        let snapshot = dictation.apply(Action::Record, "", ports)?;
+        let snapshot = session.dictation.apply(Action::Record, "", ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
         Ok(snapshot)
     }
@@ -694,20 +1003,20 @@ impl Engine {
     /// phase, because the check comes before the phase is read.
     pub fn toggle(&self) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         let shut = self.refuse_if_shut();
-        let phase = dictation.snapshot(&ports).phase;
+        let phase = session.dictation.snapshot(&ports).phase;
         let toggle = menubar::toggle(phase);
         // A press after shutdown still logs its failure: the check comes
         // before the phase is read, in every phase, `nothing` included.
         let result = match shut {
             Err(e) => Err(e),
             Ok(()) => match toggle {
-                menubar::Toggle::Record => self.record_locked(&mut dictation, &ports),
-                menubar::Toggle::Act(action) => dictation
-                    .apply(action, "", &ports)
-                    .map_err(EngineError::from),
-                menubar::Toggle::Nothing => Ok(dictation.snapshot(&ports)),
+                menubar::Toggle::Record => self.record_locked(&mut session, &ports),
+                menubar::Toggle::Act(action) => {
+                    Self::apply_locked(&mut session, action, "", &ports)
+                }
+                menubar::Toggle::Nothing => Ok(session.dictation.snapshot(&ports)),
             },
         };
         let error: Option<String> = match &result {
@@ -766,20 +1075,20 @@ impl Engine {
     /// phase, because the check comes before the phase is read.
     pub fn press_pause(&self) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         let shut = self.refuse_if_shut();
-        let phase = dictation.snapshot(&ports).phase;
+        let phase = session.dictation.snapshot(&ports).phase;
         let pause = menubar::pause(phase);
         // A press after shutdown still logs its failure: the check comes
         // before the phase is read, in every phase, `nothing` included.
         let result = match shut {
             Err(e) => Err(e),
             Ok(()) => match pause {
-                menubar::Toggle::Act(action) => dictation
-                    .apply(action, "", &ports)
-                    .map_err(EngineError::from),
+                menubar::Toggle::Act(action) => {
+                    Self::apply_locked(&mut session, action, "", &ports)
+                }
                 menubar::Toggle::Record | menubar::Toggle::Nothing => {
-                    Ok(dictation.snapshot(&ports))
+                    Ok(session.dictation.snapshot(&ports))
                 }
             },
         };
@@ -884,12 +1193,12 @@ impl Engine {
     /// Replaces priority-ordered embedder terms; legal in every phase, even after shutdown.
     /// Changes no revision, emits no event and writes no files or logs.
     pub fn set_terms(&self, terms: Vec<AppTerm>) {
-        lock(&self.0.dictation).set_terms(terms);
+        lock(&self.0.session).dictation.set_terms(terms);
     }
 
     /// Forgets embedder terms without changing session state.
     pub fn clear_terms(&self) {
-        lock(&self.0.dictation).clear_terms();
+        lock(&self.0.session).dictation.clear_terms();
     }
 
     /// Replaces the embedder's conversation turns with `turns`, oldest first
@@ -898,7 +1207,7 @@ impl Engine {
     /// in every phase, after [`Self::shutdown`] too; delivers no
     /// [`Event::State`], bumps no revision and writes no log line.
     pub fn set_context(&self, turns: Vec<String>) {
-        lock(&self.0.dictation).set_context(turns);
+        lock(&self.0.session).dictation.set_context(turns);
     }
 
     /// Forgets the embedder's conversation turns, so the next recording's
@@ -906,7 +1215,7 @@ impl Engine {
     /// [`Self::set_context`], it changes nothing else and is legal in every
     /// phase.
     pub fn clear_context(&self) {
-        lock(&self.0.dictation).clear_context();
+        lock(&self.0.session).dictation.clear_context();
     }
 
     /// Transcribes a failed session's failed segments again.
@@ -942,10 +1251,10 @@ impl Engine {
     pub fn wait(&self, timeout: Duration) -> Result<String, EngineError> {
         let deadline = Instant::now().checked_add(timeout);
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         self.refuse_if_shut()?;
         loop {
-            let snapshot = dictation.snapshot(&ports);
+            let snapshot = session.dictation.snapshot(&ports);
             match snapshot.phase {
                 Phase::Finished => return Ok(snapshot.text),
                 Phase::Failed => {
@@ -961,8 +1270,8 @@ impl Engine {
             if left.is_zero() {
                 return Err(EngineError::Timeout);
             }
-            let waited = self.0.condvar.wait_timeout(dictation, left);
-            dictation = waited.unwrap_or_else(PoisonError::into_inner).0;
+            let waited = self.0.condvar.wait_timeout(session, left);
+            session = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -979,10 +1288,12 @@ impl Engine {
     }
 
     /// Shuts the engine down, on this handle and every clone: refuses new
-    /// work, pauses a recording (stopping the microphone and saving the open
-    /// segment's audio, which the next launch offers to retry), then frees
+    /// work, wakes any [`Self::load_model`] or [`Self::unload_model`] callers
+    /// waiting on a release reservation with [`EngineError::ShutDown`], pauses
+    /// a recording (stopping the microphone and saving the open segment's
+    /// audio, which the next launch offers to retry), then terminally frees
     /// the speech model. Idempotent: any later call, on any clone or thread,
-    /// returns only once the model is freed.
+    /// returns only once resident context destruction completes.
     ///
     /// On macOS a consumer MUST call this before the process exits.
     /// whisper.cpp's Metal device is a C++ static freed at exit, and it
@@ -990,20 +1301,25 @@ impl Engine {
     /// whisper context is still alive. Dropping every `Engine` handle is NOT
     /// enough, because a job thread may still hold the engine.
     ///
-    /// It blocks for at most the one model load or transcription already
-    /// running, which finishes first; calls still waiting for the model are
-    /// refused. Never call it from the events callback: it deadlocks, like
-    /// every other method. Afterwards actions are refused with
-    /// [`EngineError::ShutDown`] while [`Self::state`] still answers, and a
+    /// It blocks for at most the one model load, reversible release or
+    /// transcription already running, which finishes first; calls still
+    /// waiting for the model are refused. Never call it from the events
+    /// callback: it deadlocks, like every other session-locking method
+    /// ([`Self::model_status`] is the callback-safe exception). Afterwards
+    /// actions and lifecycle calls are refused with [`EngineError::ShutDown`]
+    /// while [`Self::state`] and [`Self::model_status`] still answer, and a
     /// transcription that finished during shutdown may still record its
-    /// outcome on its job thread. It releases the cleanup model kept warm in Ollama (best effort, on the calling thread; the Ollama adapter waits at most [`RELEASE_TIMEOUT`], 2 s).
+    /// outcome on its job thread. It releases the cleanup model kept warm in
+    /// Ollama (best effort, on the calling thread; the Ollama adapter waits at
+    /// most [`RELEASE_TIMEOUT`], 2 s).
     #[must_use]
     pub fn shutdown(&self) -> ShutdownReport {
         let ports = self.0.ports();
-        let mut dictation = lock(&self.0.dictation);
+        let mut session = lock(&self.0.session);
         let first = !self.0.shut.swap(true, Ordering::SeqCst);
-        let paused_recording = first && dictation.apply(Action::Pause, "", &ports).is_ok();
-        drop(dictation);
+        let paused_recording = first && session.dictation.apply(Action::Pause, "", &ports).is_ok();
+        self.0.condvar.notify_all();
+        drop(session);
         let freed_model = self.0.adapters.transcriber.unload();
         if first {
             self.0.keep_warm.shutdown();
@@ -1276,6 +1592,10 @@ mod tests {
             Some("missing".to_string())
         }
 
+        fn is_loaded(&self) -> bool {
+            false
+        }
+
         fn warm(&self) -> Result<(), PortError> {
             Ok(())
         }
@@ -1286,6 +1606,18 @@ mod tests {
             _prompt: Option<&str>,
         ) -> Result<Vec<Phrase>, PortError> {
             Ok(Vec::new())
+        }
+
+        fn transcribe_loaded(
+            &self,
+            _samples: &[f32],
+            _prompt: Option<&str>,
+        ) -> Result<Vec<Phrase>, PortError> {
+            Ok(Vec::new())
+        }
+
+        fn release(&self) -> bool {
+            false
         }
 
         fn unload(&self) -> bool {
@@ -1366,8 +1698,14 @@ mod tests {
         assert!(stub.inputs().is_ok(), "stub recorder inputs");
         assert!(stub.stop().is_ok(), "stub recorder stop");
         assert!(stub.take_closed().is_empty(), "stub recorder take_closed");
+        assert!(!stub.is_loaded(), "stub transcriber is_loaded");
         assert!(Transcriber::warm(stub).is_ok(), "stub transcriber warm");
         assert!(stub.transcribe(&[], None).is_ok(), "stub transcribe");
+        assert!(
+            stub.transcribe_loaded(&[], None).is_ok(),
+            "stub transcribe_loaded"
+        );
+        assert!(!Transcriber::release(stub), "stub transcriber release");
         assert!(stub.open("").is_err(), "stub downloader open");
         assert!(Warmer::warm(stub, "").is_ok(), "stub warmer warm");
         assert!(Warmer::release(stub, "").is_ok(), "stub warmer release");
@@ -1418,5 +1756,123 @@ mod tests {
             );
             let _report = engine.shutdown();
         }
+    }
+
+    struct PresentStub;
+
+    impl Transcriber for PresentStub {
+        fn missing_model(&self) -> Option<String> {
+            None
+        }
+        fn is_loaded(&self) -> bool {
+            true
+        }
+        fn warm(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+        fn transcribe(&self, _: &[f32], _: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+            Ok(Vec::new())
+        }
+        fn transcribe_loaded(&self, _: &[f32], _: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+            Ok(Vec::new())
+        }
+        fn release(&self) -> bool {
+            false
+        }
+        fn unload(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn jobs_send_spawn_failure_and_unwind_clear_speech_count_without_relocking_session() {
+        use std::sync::atomic::Ordering;
+
+        let dir = TempDir::new().unwrap();
+        let config = EngineConfig {
+            model: ModelSource::Local(dir.path().join("missing.bin")),
+            model_lifecycle: super::ModelLifecycle::Managed,
+            lexicon: LexiconSource::None,
+            ..EngineConfig::new(dir.path())
+        };
+        let engine = Engine::with_adapters(config, stub_adapters, Arc::new(|_| {}));
+        assert!(
+            engine.act(super::Action::New, "").is_ok(),
+            "action emits event"
+        );
+
+        assert!(PresentStub.is_loaded(), "helper loaded");
+        assert!(PresentStub.warm().is_ok(), "helper warm");
+        assert!(
+            PresentStub.transcribe(&[], None).is_ok(),
+            "helper transcribe"
+        );
+        assert!(
+            PresentStub.transcribe_loaded(&[], None).is_ok(),
+            "helper transcribe_loaded"
+        );
+        assert!(!PresentStub.release(), "helper release");
+        assert!(!PresentStub.unload(), "helper unload");
+        let mut scratch = super::Dictation::default();
+        let scratch_ports = super::Ports {
+            transcriber: &PresentStub,
+            ..engine.0.ports()
+        };
+        scratch.new_session(&scratch_ports).unwrap();
+        scratch.record(&scratch_ports).unwrap();
+        let speech_job = scratch.pause(&scratch_ports).unwrap().unwrap();
+        assert!(speech_job.uses_speech_model(), "segment is a speech job");
+
+        // Hold the session mutex on this thread — exactly as Dictation::apply does —
+        // and fail spawn: must not deadlock and must leave speech_jobs == 0.
+        let held = super::lock(&engine.0.session);
+        let err = engine
+            .0
+            .queue
+            .send_with(speech_job.clone(), |_, _| {
+                Err(std::io::Error::other("simulated spawn failure"))
+            })
+            .unwrap_err();
+        assert!(
+            err.0.contains("simulated spawn failure"),
+            "spawn error surfaces: {err}"
+        );
+        assert_eq!(
+            engine.0.speech_jobs.load(Ordering::SeqCst),
+            0,
+            "spawn failure leaves no stranded speech_jobs count"
+        );
+        drop(held);
+        assert_eq!(
+            engine.unload_model(),
+            Ok(false),
+            "unload_model is not stranded in ModelBusy after spawn failure"
+        );
+        assert!(
+            !super::lock(&engine.0.session).releasing,
+            "releasing reservation cleared after unload_model"
+        );
+
+        // Panic inside spawn while holding the session mutex: unwind must clean
+        // up speech_jobs without relocking the held session mutex.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = super::lock(&engine.0.session);
+            let _res = engine
+                .0
+                .queue
+                .send_with(speech_job, |_, _| panic!("simulated spawn unwind"));
+        }));
+        assert!(result.is_err(), "spawn panic caught");
+        assert_eq!(
+            engine.0.speech_jobs.load(Ordering::SeqCst),
+            0,
+            "spawn unwind leaves no stranded speech_jobs count"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Ok(false),
+            "unload_model is not stranded in ModelBusy after spawn unwind"
+        );
+        let _report = engine.shutdown();
     }
 }

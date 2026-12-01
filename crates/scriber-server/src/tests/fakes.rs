@@ -62,10 +62,37 @@ impl FakeTranscriber {
     }
 }
 
+impl FakeTranscriber {
+    fn decode(&self, samples: &[f32]) -> Result<Vec<Phrase>, PortError> {
+        self.heard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(samples.to_vec());
+        let next = self
+            .answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        next.unwrap_or_else(|| Ok("hello from server".to_string()))
+            .map(|text| {
+                vec![Phrase {
+                    text,
+                    start: 0,
+                    end: samples.len(),
+                }]
+            })
+            .map_err(PortError)
+    }
+}
+
 impl Transcriber for FakeTranscriber {
     fn missing_model(&self) -> Option<String> {
         let path = self.model.as_ref()?;
         (!path.is_file()).then(|| path.display().to_string())
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.once.is_loaded()
     }
 
     fn warm(&self) -> Result<(), PortError> {
@@ -76,26 +103,20 @@ impl Transcriber for FakeTranscriber {
     }
 
     fn transcribe(&self, samples: &[f32], _prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
-        self.once.with(&mut || Ok(()), &mut |()| {
-            self.heard
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(samples.to_vec());
-            let next = self
-                .answers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop_front();
-            next.unwrap_or_else(|| Ok("hello from server".to_string()))
-                .map(|text| {
-                    vec![Phrase {
-                        text,
-                        start: 0,
-                        end: samples.len(),
-                    }]
-                })
-                .map_err(PortError)
-        })
+        self.once
+            .with(&mut || Ok(()), &mut |()| self.decode(samples))
+    }
+
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        _prompt: Option<&str>,
+    ) -> Result<Vec<Phrase>, PortError> {
+        self.once.with_loaded(&mut |()| self.decode(samples))
+    }
+
+    fn release(&self) -> bool {
+        self.once.release()
     }
 
     fn unload(&self) -> bool {
