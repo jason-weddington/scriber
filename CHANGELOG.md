@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.17.0 - 2026-12-01
+#### Features
+- Add application-managed speech model lifecycle to scriber-core and scriber-engine - (41f9310) - vortac-dispatch
+#### Documentation
+- document application-managed speech model lifecycle - (cdbb632) - Jason Weddington
+
+- - -
+
 ## v0.16.1 - 2026-11-28
 #### Bug Fixes
 - Add Whisper::with_gpu_device to select a GPU device index on load - (403852e) - vortac-dispatch
