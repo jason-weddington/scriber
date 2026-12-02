@@ -1227,10 +1227,11 @@ mod tests {
         let before = d.snapshot(&w.library_ports());
         assert_eq!(d.delete_entry(ID, &w.library_ports()), Ok(()), "deleted");
         assert_eq!(
-            *w.files.trashed.borrow(),
-            [format!("library/{ID}")],
-            "the folder"
+            *w.files.moved.borrow(),
+            [(format!("library/{ID}"), format!("library-trash/{ID}"))],
+            "held for Undo"
         );
+        assert!(w.files.trashed.borrow().is_empty(), "not in the Trash yet");
         assert_eq!(ids(&w), Vec::<String>::new(), "no longer listed");
         assert_eq!(
             library_files(&w),
@@ -1300,12 +1301,12 @@ mod tests {
     fn a_failed_trash_keeps_the_entry() {
         let w = World::default();
         let (mut d, _, _) = archived(&w);
-        w.files.fail_trash.set(true);
+        w.files.fail_move.set(true);
         let before = d.snapshot(&w.library_ports());
         let e = d.delete_entry(ID, &w.library_ports()).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "Could not move the recording to the Trash: the Trash is unavailable",
+            "Could not move the recording to the Trash: the folder is in use",
             "the reason"
         );
         assert_eq!(ids(&w), [ID], "still listed");

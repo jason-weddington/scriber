@@ -2748,7 +2748,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     modelFolder: '/mac/custom/models',
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
-    copySound: false,
+    copySound: false, trashAfterDays: 0,
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -3443,7 +3443,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-a/models',
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
-    copySound: true,
+    copySound: true, trashAfterDays: 0,
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3460,7 +3460,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-b/models',
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
-    copySound: false,
+    copySound: false, trashAfterDays: 0,
   };
 
   let releaseStaleEntryA: (() => void) | null = null;

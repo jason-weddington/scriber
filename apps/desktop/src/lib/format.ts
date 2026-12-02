@@ -111,6 +111,30 @@ export const COPIED_NOTICE = 'Copied to the clipboard.';
 /** How long "Copied to the clipboard." stays in a status row, in ms. */
 export const COPIED_MS = 2500;
 
+/** The status row's message after a delete, beside its Undo button. */
+export const TRASHED_NOTICE = 'Moved to the Trash.';
+
+/** How long a delete's Undo is offered, in ms; then the entries go on to the Trash. */
+export const UNDO_MS = 8000;
+
+/** Whether `message` is the core's "Moved N of M to the Trash: …" (`DictationError::PartlyTrashed`): some moved, so Undo is offered. */
+export function partlyTrashed(message: string): boolean {
+  return /^Moved \d+ of \d+ to the Trash: /.test(message);
+}
+
+/** The confirmation's question for `count` recordings. */
+export function deleteQuestion(count: number): string {
+  return count === 1 ? 'Move this recording to the Trash?' : `Move ${String(count)} recordings to the Trash?`;
+}
+
+/** The ages Settings offers for moving recordings to the Trash automatically, as [days, text]; 0 is off. */
+export const TRASH_AFTER: readonly (readonly [number, string])[] = [
+  [0, 'Off'],
+  [30, '30 days'],
+  [90, '90 days'],
+  [365, '1 year'],
+];
+
 /**
  * The status row's text: the status, plus what a Copy learned. With
  * `copiedShown` false the bare copied notice has had its moment, so the row

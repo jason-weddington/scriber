@@ -931,6 +931,10 @@ pub(crate) fn host_only(action: Action) -> bool {
         | Action::DownloadModel
         | Action::UndoLearn
         | Action::DeleteEntry
+        | Action::DeleteEntries
+        | Action::UndoDelete
+        | Action::FinishDelete
+        | Action::ShowEntry
         | Action::RenameEntry => false,
     }
 }
@@ -949,6 +953,10 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::DownloadModel => "downloadModel",
         Action::UndoLearn => "undoLearn",
         Action::DeleteEntry => "deleteEntry",
+        Action::DeleteEntries => "deleteEntries",
+        Action::UndoDelete => "undoDelete",
+        Action::FinishDelete => "finishDelete",
+        Action::ShowEntry => "showEntry",
         Action::RenameEntry => "renameEntry",
         Action::ExportEntry => "exportEntry",
         Action::RevealEntry => "revealEntry",

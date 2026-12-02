@@ -238,6 +238,17 @@ pub trait Files {
     /// The folder is missing or cannot be moved.
     fn trash(&self, folder: &str) -> Result<(), PortError>;
 
+    /// Moves the folder at `from`, with everything in it, to `to` in one
+    /// step (a rename within the data folder), creating `to`'s parent
+    /// folder if needed. Never replaces anything: it refuses when anything
+    /// is at `to` already.
+    ///
+    /// # Errors
+    ///
+    /// There is no folder at `from`, something is at `to`, or the folder
+    /// cannot be moved.
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError>;
+
     /// Shows the file or folder at `path` selected in the user's file
     /// manager (the Finder on macOS), changing nothing.
     ///

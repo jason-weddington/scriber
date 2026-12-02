@@ -205,6 +205,13 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_append: Cell<bool>,
     pub(crate) fail_rename: Cell<bool>,
     pub(crate) fail_trash: Cell<bool>,
+    /// Makes [`Files::trash`] fail for a folder ending with this.
+    pub(crate) fail_trash_suffix: RefCell<Option<String>>,
+    pub(crate) fail_move: Cell<bool>,
+    /// Makes [`Files::move_folder`] fail when its `from` ends with this.
+    pub(crate) fail_move_suffix: RefCell<Option<String>>,
+    /// Folders moved via [`Files::move_folder`], as (from, to), in order.
+    pub(crate) moved: RefCell<Vec<(String, String)>>,
     /// Folders moved to the Trash via [`Files::trash`], in order.
     pub(crate) trashed: RefCell<Vec<String>>,
     pub(crate) fail_reveal: Cell<bool>,
@@ -333,7 +340,13 @@ impl Files for FakeFiles {
     }
 
     fn trash(&self, folder: &str) -> Result<(), PortError> {
-        if self.fail_trash.get() {
+        if self.fail_trash.get()
+            || self
+                .fail_trash_suffix
+                .borrow()
+                .as_deref()
+                .is_some_and(|suffix| folder.ends_with(suffix))
+        {
             return Err(PortError("the Trash is unavailable".to_string()));
         }
         let prefix = format!("{folder}/");
@@ -344,6 +357,41 @@ impl Files for FakeFiles {
             return Err(PortError("no such folder".to_string()));
         }
         self.trashed.borrow_mut().push(folder.to_string());
+        Ok(())
+    }
+
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError> {
+        if self.fail_move.get()
+            || self
+                .fail_move_suffix
+                .borrow()
+                .as_deref()
+                .is_some_and(|suffix| from.ends_with(suffix))
+        {
+            return Err(PortError("the folder is in use".to_string()));
+        }
+        let (from_prefix, to_prefix) = (format!("{from}/"), format!("{to}/"));
+        let mut files = self.files.borrow_mut();
+        if files.keys().any(|k| k == to || k.starts_with(&to_prefix)) {
+            return Err(PortError("something is already there".to_string()));
+        }
+        let moving: Vec<String> = files
+            .keys()
+            .filter(|k| k.starts_with(&from_prefix))
+            .cloned()
+            .collect();
+        if moving.is_empty() {
+            return Err(PortError("no such folder".to_string()));
+        }
+        for path in moving {
+            if let Some(bytes) = files.remove(&path) {
+                let rest = path.strip_prefix(&from_prefix).unwrap_or_default();
+                let _: Option<_> = files.insert(format!("{to}/{rest}"), bytes);
+            }
+        }
+        self.moved
+            .borrow_mut()
+            .push((from.to_string(), to.to_string()));
         Ok(())
     }
 

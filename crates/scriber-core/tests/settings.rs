@@ -35,6 +35,7 @@ mod tests {
             toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
             pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         }
     }
 
@@ -85,6 +86,7 @@ mod tests {
                     toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
                     pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
                     copy_sound: true,
+                    trash_after_days: 0,
                 },
             ),
             (
@@ -105,6 +107,7 @@ mod tests {
                     toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
                     pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
                     copy_sound: true,
+                    trash_after_days: 0,
                 },
             ),
             (
@@ -125,6 +128,7 @@ mod tests {
                     toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
                     pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
                     copy_sound: true,
+                    trash_after_days: 0,
                 },
             ),
             (
@@ -145,6 +149,7 @@ mod tests {
                     toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
                     pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
                     copy_sound: true,
+                    trash_after_days: 0,
                 },
             ),
             (br#"{"libraryOpen":false}"#, defaults()),
@@ -177,6 +182,7 @@ mod tests {
             toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
             pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         };
         save(&files, &off).unwrap();
         assert_eq!(load(&files), off, "read back");
@@ -722,6 +728,7 @@ mod tests {
         let files = FakeFiles::default();
         let off = Settings {
             copy_sound: false,
+            trash_after_days: 0,
             ..defaults()
         };
         save(&files, &off).unwrap();

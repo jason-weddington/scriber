@@ -69,9 +69,24 @@ pub enum Action {
     /// Forget the terms the last Copy learned, restoring the learned list
     /// as it was before it.
     UndoLearn,
-    /// Move the library entry whose id is the action's text to the Trash.
-    /// Legal in every phase: an entry is apart from the session.
+    /// Move the library entry whose id is the action's text to the Trash
+    /// (held for [`Action::UndoDelete`] first). Legal in every phase: an
+    /// entry is apart from the session.
     DeleteEntry,
+    /// Move the library entries whose ids are the action's text, a JSON
+    /// array of strings, to the Trash, like [`Action::DeleteEntry`]. Legal in
+    /// every phase.
+    DeleteEntries,
+    /// Put the entries the last delete moved back into the library, while
+    /// they are still held. Legal in every phase.
+    UndoDelete,
+    /// The Undo of the last delete lapsed: move the entries it holds on to
+    /// the user's Trash. Legal in every phase.
+    FinishDelete,
+    /// The window shows the library entry whose id is the action's text
+    /// (`""`: none), which the automatic clearing never moves. Legal in every
+    /// phase.
+    ShowEntry,
     /// Rename a library entry: the action's text is an [`EntryRename`] as
     /// JSON. Legal in every phase.
     RenameEntry,
@@ -98,6 +113,10 @@ impl fmt::Display for Action {
             Self::DownloadModel => "download the speech model",
             Self::UndoLearn => "undo learning",
             Self::DeleteEntry => "delete the recording",
+            Self::DeleteEntries => "delete the recordings",
+            Self::UndoDelete => "undo the move to the Trash",
+            Self::FinishDelete => "finish the move to the Trash",
+            Self::ShowEntry => "show the recording",
             Self::RenameEntry => "rename the recording",
             Self::ExportEntry => "export the recording",
             Self::RevealEntry => "show the recording in the Finder",
@@ -258,6 +277,13 @@ pub struct Settings {
     pub pause_shortcut: String,
     /// Whether the menu bar plays the system's soft sound once the finished transcript lands on the clipboard; on by default. Read leniently from disk and read by [`crate::menubar::sound`]; the shell caches it.
     pub copy_sound: bool,
+    /// Library entries older than this many days (by their title, the
+    /// session's local start) go to the Trash automatically, at launch and
+    /// after each new entry; 0 (the default, also when a client leaves it
+    /// out) is off. Read leniently from disk: only 30, 90 and 365 are kept
+    /// ([`crate::settings::TRASH_AFTER_DAYS`]).
+    #[serde(default)]
+    pub trash_after_days: u64,
 }
 
 /// The input devices the microphone menu offers.

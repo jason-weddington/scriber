@@ -22,11 +22,15 @@
     libraryAudio,
     libraryCopy,
     libraryDelete,
+    libraryDeleteMany,
     libraryExport,
+    libraryFinishDelete,
     libraryGet,
     libraryList,
     libraryRename,
     libraryReveal,
+    libraryShow,
+    libraryUndoDelete,
     learnedVocabularyOpen,
     observeWebConnectDecision,
     onDictationChanged,
@@ -62,6 +66,9 @@
     deletesEntry,
     exportedNotice,
     NEW_TITLE,
+    partlyTrashed,
+    TRASHED_NOTICE,
+    UNDO_MS,
     DEFAULT_PAUSE_SHORTCUT,
     DEFAULT_TOGGLE_SHORTCUT,
     downloadText,
@@ -115,7 +122,7 @@
     'textarea, select, input:not([type=button], [type=checkbox], [type=radio], [type=submit], [type=reset]), input[role=switch]';
 
   // The settings, as last read or chosen; the defaults until they load.
-  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
+  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0 });
   let settingsOpen = $state(false);
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
@@ -179,6 +186,13 @@
   // Trash is in flight.
   let deleteTarget = $state<DeleteTarget | null>(null);
   let deleting = $state(false);
+  // The drawer's selection mode, and the ids checked in it.
+  let selecting = $state(false);
+  let checked = $state<string[]>([]);
+  // After a delete: the status rows' message ("Moved to the Trash.") beside
+  // Undo, for UNDO_MS; then the entries go on to the Trash (finishDelete).
+  let trashNotice = $state<string | null>(null);
+  let trashTimer: ReturnType<typeof setTimeout> | undefined;
   // Whether the status row still shows "Copied to the clipboard." (it lets go
   // after COPIED_MS; a new copy shows it again).
   let copiedShown = $state(true);
@@ -373,6 +387,18 @@
   function setCopySound(on: boolean): void {
     saveSettings(
       { ...settings, copySound: on },
+      () => {
+        settingsError = null;
+      },
+      (msg) => {
+        settingsError = msg;
+      },
+    );
+  }
+
+  function setTrashAfter(days: number): void {
+    saveSettings(
+      { ...settings, trashAfterDays: days },
       () => {
         settingsError = null;
       },
@@ -648,35 +674,125 @@
 
   /** Asks before entry `id` goes to the Trash, naming it by its summary (or `fallback`). */
   function askDelete(id: string, fallback: string): void {
-    deleteTarget = { id, label: rowSummary(entries.find((e) => e.id === id)?.summary ?? fallback) };
+    deleteTarget = { ids: [id], label: rowSummary(entries.find((e) => e.id === id)?.summary ?? fallback) };
+  }
+
+  /** The drawer's Select toggle, Cancel or Escape: selection mode starts or ends, with nothing checked. */
+  function setSelecting(on: boolean): void {
+    selecting = on;
+    checked = [];
+  }
+
+  /** A row's checkbox in selection mode. */
+  function check(id: string, on: boolean): void {
+    checked = on ? [...checked, id] : checked.filter((c) => c !== id);
+  }
+
+  /** The selection bar's Move to Trash: asks first, about exactly the checked ids. */
+  function deleteChecked(): void {
+    const one = checked.length === 1 ? entries.find((e) => e.id === checked[0]) : undefined;
+    deleteTarget = { ids: [...checked], label: one === undefined ? '' : rowSummary(one.summary) };
+  }
+
+  /** Shows `text` in the status rows beside Undo for UNDO_MS; then the held entries go on to the Trash. */
+  function offerUndo(text: string): void {
+    clearTimeout(trashTimer);
+    actionError = null;
+    entryError = null;
+    trashNotice = text;
+    trashTimer = setTimeout(() => {
+      trashNotice = null;
+      void finishDelete();
+    }, UNDO_MS);
+  }
+
+  /** A message for whichever status row is showing. */
+  function showError(message: string): void {
+    if (entry !== null) entryError = message;
+    else actionError = message;
+  }
+
+  /** The Undo lapsed: the core sends what the last delete holds on to the Trash. */
+  async function finishDelete(): Promise<void> {
+    try {
+      accept(await libraryFinishDelete());
+    } catch (e) {
+      showError(errorText(e));
+    }
+  }
+
+  /** Undo: the core puts the deleted entries back, and the drawer lists them again. */
+  async function undoDelete(): Promise<void> {
+    clearTimeout(trashTimer);
+    trashNotice = null;
+    try {
+      accept(await libraryUndoDelete());
+    } catch (e) {
+      showError(errorText(e));
+    }
+  }
+
+  // With the automatic clearing on, the core is told whenever the shown entry
+  // changes (it starts with none), so it never clears the one shown.
+  let toldShown: string | null = null;
+  $effect(() => {
+    const id = shownId;
+    if (settings.trashAfterDays > 0 && id !== toldShown) {
+      toldShown = id;
+      void tellShown(id ?? '');
+    }
+  });
+
+  async function tellShown(id: string): Promise<void> {
+    try {
+      accept(await libraryShow(id));
+    } catch {
+      // Only the clearing's courtesy to the shown entry is lost; the next change tells it again.
+    }
   }
 
   function deleteFromDrawer(chosen: LibraryEntry): void {
     askDelete(chosen.id, chosen.title);
   }
 
-  function deleteConfirmed(id: string): void {
-    void confirmDelete(id);
+  function deleteConfirmed(ids: string[]): void {
+    void confirmDelete(ids);
   }
 
-  /** Moves entry `id` to the Trash; the shown entry goes back to the recorder. */
-  async function confirmDelete(id: string): Promise<void> {
+  /** The shown entry goes back to the recorder when it is among `ids`. */
+  function leaveDeleted(ids: string[]): void {
+    if (entry !== null && ids.includes(entry.id)) {
+      entry = null;
+      entryError = null;
+      entryStatus = '';
+      renaming = false;
+    }
+  }
+
+  /**
+   * Moves the entries `ids` to the Trash (one with deleteEntry, several with
+   * deleteEntries), leaves selection mode and offers Undo. When only some
+   * moved, the core's sentence takes the notice's place, still with Undo.
+   */
+  async function confirmDelete(ids: string[]): Promise<void> {
     const gen = sessionGeneration;
     deleting = true;
     try {
-      const next = await libraryDelete(id);
+      const next = await (ids.length === 1 ? libraryDelete(String(ids[0])) : libraryDeleteMany(ids));
       if (gen !== sessionGeneration) return;
       accept(next);
-      if (showing(id)) {
-        entry = null;
-        entryError = null;
-        entryStatus = '';
-        renaming = false;
-      }
+      leaveDeleted(ids);
+      setSelecting(false);
+      offerUndo(TRASHED_NOTICE);
     } catch (e) {
       if (gen !== sessionGeneration) return;
-      if (entry !== null) entryError = errorText(e);
-      else actionError = errorText(e);
+      const message = errorText(e);
+      if (partlyTrashed(message)) {
+        await list(listedRevision);
+        leaveDeleted(ids.filter((id) => !entries.some((listed) => listed.id === id)));
+        setSelecting(false);
+        offerUndo(message);
+      } else showError(message);
     } finally {
       deleting = false;
       deleteTarget = null;
@@ -1340,9 +1456,12 @@
         </div>
       {/if}
       <div class="status-row">
-        <p class="entry-status" class:visually-hidden={entryError !== null} aria-live="polite">{entryStatus}</p>
+        <p class="entry-status" class:visually-hidden={entryError !== null} aria-live="polite" title={trashNotice ?? undefined}>{trashNotice ?? entryStatus}</p>
         {#if entryError !== null}
           <p class="error" role="alert" title={entryError}>{entryError}</p>
+        {/if}
+        {#if trashNotice !== null}
+          <button type="button" class="row-action" onclick={undoDelete}>Undo</button>
         {/if}
       </div>
     {:else if webBackend && snapshot === null && (loadError !== null || webNeedsRecovery)}
@@ -1363,14 +1482,16 @@
       <button type="button" onclick={retryLoad}>Try again</button>
     {:else if snapshot !== null}
       <div class="status-row" class:wrap={snapshot.phase === 'finished' && snapshot.text === '' && alert === null}>
-        <p class="status" aria-live="polite" title={line} class:visually-hidden={alert !== null}>{line}</p>
+        <p class="status" aria-live="polite" title={trashNotice ?? line} class:visually-hidden={alert !== null}>{trashNotice ?? line}</p>
         {#if alert !== null}
           <p class="error" role="alert" title={alert}>{alert}</p>
         {/if}
         {#if snapshot.modelError !== null}
           <button type="button" class="row-action" onclick={() => run('downloadModel')} disabled={!can('downloadModel')}>Retry download</button>
         {/if}
-        {#if snapshot.phase === 'finished' && snapshot.learned.length > 0}
+        {#if trashNotice !== null}
+          <button type="button" class="row-action" onclick={undoDelete}>Undo</button>
+        {:else if snapshot.phase === 'finished' && snapshot.learned.length > 0}
           <button type="button" class="row-action" disabled={busy} onclick={() => run('undoLearn')}>Undo</button>
         {/if}
       </div>
@@ -1474,6 +1595,11 @@
     onselect={pick}
     ondelete={deleteFromDrawer}
     {deleting}
+    {selecting}
+    {checked}
+    onselecting={setSelecting}
+    oncheck={check}
+    ondeletechecked={deleteChecked}
     onresize={resizeLibrary}
     onresizeend={saveLibraryWidth}
   />
@@ -1565,6 +1691,7 @@
     onopenlearned={openLearnedVocabulary}
     onbrowsemodel={browseModelFolder}
     onsilencesplit={setSilenceSplit}
+    ontrashafter={setTrashAfter}
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}

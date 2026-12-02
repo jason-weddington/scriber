@@ -180,6 +180,31 @@ export async function libraryDelete(id: string): Promise<Snapshot> {
 }
 
 /**
+ * Moves the library entries `ids` to the Trash together: `dictation_act` with
+ * `deleteEntries` and the ids as a JSON array. The core checks every id before
+ * any moves; when only some move it rejects with "Moved N of M to the Trash: …"
+ * (and the library has still changed).
+ */
+export async function libraryDeleteMany(ids: string[]): Promise<Snapshot> {
+  return act('deleteEntries', JSON.stringify(ids));
+}
+
+/** Undo of the last move to the Trash: `dictation_act` with `undoDelete`; the entries are back in the library. */
+export async function libraryUndoDelete(): Promise<Snapshot> {
+  return act('undoDelete');
+}
+
+/** The Undo lapsed: `dictation_act` with `finishDelete`, so the entries the last delete holds go on to the Trash. */
+export async function libraryFinishDelete(): Promise<Snapshot> {
+  return act('finishDelete');
+}
+
+/** Tells the core which entry the window shows (`''`: none), so the automatic clearing never moves it: `dictation_act` with `showEntry`. */
+export async function libraryShow(id: string): Promise<Snapshot> {
+  return act('showEntry', id);
+}
+
+/**
  * Names library entry `id` `name`: `dictation_act` with `renameEntry` and an
  * EntryRename as JSON. The name (on one line) replaces the entry's summary
  * for good; the snapshot's `libraryRevision` has grown.

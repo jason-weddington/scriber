@@ -278,6 +278,59 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('selecting recordings, two checked', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.getByRole('button', { name: 'Select recordings' }).click();
+      await page.getByRole('checkbox').nth(0).check();
+      await page.getByRole('checkbox').nth(2).check();
+      await expect(page.getByRole('group', { name: 'Selected recordings' })).toContainText('2 selected');
+      await expectNoViolations(page);
+    });
+
+    test('selecting recordings, none checked yet', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.getByRole('button', { name: 'Select recordings' }).click();
+      await expect(page.getByRole('group', { name: 'Selected recordings' })).toContainText('0 selected');
+      await expectNoViolations(page);
+    });
+
+    test('the delete confirmation for three recordings', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.getByRole('button', { name: 'Select recordings' }).click();
+      for (const box of await page.getByRole('checkbox').all()) await box.check();
+      await page.getByRole('group', { name: 'Selected recordings' }).getByRole('button', { name: 'Move to Trash' }).click();
+      await expect(page.getByRole('dialog', { name: 'Move 3 recordings to the Trash?' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('moved to the Trash, Undo offered in the recorder', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+      await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+      await expect(status(page)).toHaveText('Moved to the Trash.');
+      await expect(page.getByRole('main').getByRole('button', { name: 'Undo' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('moved to the Trash, Undo offered beside a shown entry', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').first().getByRole('button').first().click();
+      await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+      await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+      await expect(page.locator('.entry-status')).toHaveText('Moved to the Trash.');
+      await expectNoViolations(page);
+    });
+
+    test('a delete that moved only some', async ({ page }) => {
+      await open(page, { library: '3', refuseMove: '20261026-085900' });
+      await page.getByRole('button', { name: 'Select recordings' }).click();
+      for (const box of await page.getByRole('checkbox').all()) await box.check();
+      await page.getByRole('group', { name: 'Selected recordings' }).getByRole('button', { name: 'Move to Trash' }).click();
+      await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+      await expect(status(page)).toHaveText('Moved 2 of 3 to the Trash: the folder is in use.');
+      await expectNoViolations(page);
+    });
+
     test('a library entry being renamed', async ({ page }) => {
       await open(page, { library: '3' });
       await page.locator('#library li').nth(1).getByRole('button').first().click();

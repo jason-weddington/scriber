@@ -473,6 +473,54 @@ button.icon {
   background: var(--line);
 }
 
+/* Selecting: each row is its checkbox and its text. */
+.library li.checkable label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.library li.checkable input {
+  flex-shrink: 0;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.entry-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* The bar under the list while selecting: how many, Move to Trash, Cancel. */
+.select-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.select-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.select-bar button {
+  padding: 3px 10px;
+  font-size: 13px;
+}
+
 .entry-summary {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -631,14 +679,28 @@ button.entry-delete:hover:not(:disabled) {
   text-align: right;
 }
 
-/* The drawer's search field, above the list. */
+/* The drawer's search field, above the list, with the Select toggle beside it. */
 .library-search {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   padding: 8px 8px 2px;
+}
+
+.library-search button.select-toggle {
+  flex-shrink: 0;
+  padding: 4px;
+}
+
+.library-search button.select-toggle[aria-pressed='true'] {
+  color: var(--accent);
 }
 
 .library-search input {
   box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   height: 26px;
   padding: 0 8px;

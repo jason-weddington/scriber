@@ -96,6 +96,19 @@ impl Files for DataDir {
         (self.trash)(&path)
     }
 
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError> {
+        let (from, to) = (self.root.join(from), self.root.join(to));
+        if !from.is_dir() {
+            return Err(PortError("no such folder".to_string()));
+        }
+        // symlink_metadata, so even a dangling link at `to` is never replaced.
+        if to.symlink_metadata().is_ok() {
+            return Err(PortError("something is already there".to_string()));
+        }
+        std::fs::create_dir_all(to.parent().unwrap_or(&self.root)).map_err(fail)?;
+        std::fs::rename(from, to).map_err(fail)
+    }
+
     fn reveal(&self, path: &str) -> Result<(), PortError> {
         self.opener.reveal(&self.root.join(path))
     }

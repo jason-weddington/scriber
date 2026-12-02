@@ -47,6 +47,14 @@
 //   ?picked=<path>        the model folder panel picks that folder (default /mock/Models); ?picked=cancel cancels it
 //   ?save=<path>          Export…'s save panel answers that path (default /mock/Documents/<suggested name>);
 //                         ?save=cancel cancels it
+//   ?trashAfterDays=<n>   the automatic clearing starts at n days in the settings (the read rule keeps 30, 90
+//                         and 365; anything else is 0, off); it runs at launch against Date.now()
+//   ?refuseMove=<id>      moving entry <id> out of the library fails with MOVE_REFUSED, so a delete of
+//                         several moves the rest ("Moved N of M to the Trash: …")
+// Deleting holds entries for Undo like the core (deleteEntry, deleteEntries, undoDelete, finishDelete:
+// the same checks, sentences and bumps); each held entry that goes on to the Trash appends its folder
+// (library-trash/<id>) to window.__mockBridge.trashed. showEntry keeps the shown id, which the automatic
+// clearing (at launch and after each archive, by the core's expired rule) never moves.
 // Export… appends each save panel's suggested name to window.__mockBridge.exportPanels and each file
 // the core would write ({ path, markdown }) to window.__mockBridge.exported; Reveal in Finder appends the
 // folder the core would show (library/<id>) to window.__mockBridge.revealed. renameEntry, exportEntry and
@@ -144,6 +152,10 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
   deleteEntry: 'delete the recording',
+  deleteEntries: 'delete the recordings',
+  undoDelete: 'undo the move to the Trash',
+  finishDelete: 'finish the move to the Trash',
+  showEntry: 'show the recording',
   renameEntry: 'rename the recording',
   exportEntry: 'export the recording',
   revealEntry: 'show the recording in the Finder',
@@ -162,6 +174,52 @@ const LEGAL: Readonly<Record<Phase, readonly Action[]>> = {
 
 /** The core's NotInLibrary sentence (crates/scriber-engine/src/lib.rs). */
 export const NOT_IN_LIBRARY = 'That recording is no longer in the library.';
+
+/** The core's NothingToUndo sentence (dictation.rs). */
+export const NOTHING_TO_UNDO = 'There is nothing to undo.';
+
+/** Why ?refuseMove=<id> refuses to move that entry out of the library. */
+export const MOVE_REFUSED = 'the folder is in use';
+
+/** The core's Trash sentence (dictation.rs). */
+export function trashFailed(reason: string): string {
+  return `Could not move the recording to the Trash: ${reason}`;
+}
+
+/** The core's PartlyTrashed sentence (dictation.rs). */
+export function partlyTrashedText(moved: number, of: number, reason: string): string {
+  return `Moved ${String(moved)} of ${String(of)} to the Trash: ${reason}.`;
+}
+
+/** The ages the core's read rule keeps for trash_after_days (settings.rs TRASH_AFTER_DAYS); anything else is 0. */
+export function storedTrashAfter(days: number): number {
+  return [30, 90, 365].includes(days) ? days : 0;
+}
+
+/**
+ * The core's title_seconds (library.rs): `2026-10-26 14:03:09` as seconds on a
+ * calendar without zones or daylight saving (only differences mean anything);
+ * null unless it is exactly that shape with a real month, day and time.
+ */
+export function titleSeconds(t: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(t);
+  if (m === null) return null;
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  return utc.getTime() / 1000 + hour * 3600 + minute * 60 + second;
+}
+
+/** The core's expired (library.rs): the ids of `entries` whose title is more than `days` days before `now` (local time), in their order. */
+export function expiredIds(entries: readonly LibraryEntry[], now: Date, days: number): string[] {
+  const local = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds()) / 1000;
+  const cutoff = local - days * 86_400;
+  return entries.filter((e) => {
+    const t = titleSeconds(e.title);
+    return t !== null && t < cutoff;
+  }).map((e) => e.id);
+}
 
 /** The core's EmptyName sentence (dictation.rs). */
 export const EMPTY_NAME = 'A recording needs a name.';
@@ -651,6 +709,8 @@ export interface MockHandle {
   readonly exported: { path: string; markdown: string }[];
   /** Every folder shown in the Finder (library/<id>), in order. */
   readonly revealed: string[];
+  /** Every folder sent on to the Trash (library-trash/<id>, or library/<id> for the automatic clearing), in order. */
+  readonly trashed: string[];
   /**
    * The menu bar's Record (or the global toggle) from outside the window, like Engine::record: New
    * first from idle or finished, then Record (both are counted in `acts`); the window hears of it
@@ -686,6 +746,13 @@ export class Mock {
   private readonly exportPanels: string[] = [];
   private readonly exported: { path: string; markdown: string }[] = [];
   private readonly revealed: string[] = [];
+  private readonly trashed: string[] = [];
+  /** The entries the last delete holds for Undo (the core's library-trash/). */
+  private holding: (LibraryEntry & { transcript: string; named?: boolean })[] = [];
+  /** The entry the window shows (showEntry), which the automatic clearing never moves. */
+  private shown: string | null = null;
+  /** ?refuseMove=<id>: moving that entry out of the library fails. */
+  private readonly refuseMove: string | null;
   private readonly attempts = new Map<number, number>();
   private readonly ollamaDown: boolean;
   /** The library; `named` once the user renamed an entry, so a later summary leaves it. */
@@ -769,7 +836,9 @@ export class Mock {
       // Raw; the read rule is applied in resolved(), like the core's load.
       pauseShortcut: (params.get('pauseShortcut') ?? '').replaceAll(' ', '+'),
       copySound: params.get('copySound') !== 'off',
+      trashAfterDays: Number(params.get('trashAfterDays') ?? '0'),
     };
+    this.refuseMove = params.get('refuseMove');
     const inputs = params.get('inputs');
     this.inputs =
       inputs === 'none'
@@ -796,7 +865,8 @@ export class Mock {
       this.phase = 'failed';
       this.error = leftover(left);
     }
-    // The core's launch: a missing model starts downloading at once.
+    // The core's launch: the automatic clearing (no bump), then a missing model starts downloading.
+    this.clearOld();
     if (!this.modelPresent) void this.download();
   }
 
@@ -839,6 +909,7 @@ export class Mock {
       exportPanels: this.exportPanels,
       exported: this.exported,
       revealed: this.revealed,
+      trashed: this.trashed,
       menuRecord: async () => {
         if (this.phase === 'idle' || this.phase === 'finished') await this.act('new', '');
         await this.act('record', '');
@@ -947,6 +1018,7 @@ export class Mock {
       cleanupModel: this.settings.cleanupModel || MOCK_DEFAULT_MODEL,
       libraryWidth: storedWidth(this.settings.libraryWidth),
       silenceSplitMs: storedSplit(this.settings.silenceSplitMs),
+      trashAfterDays: storedTrashAfter(this.settings.trashAfterDays),
       learnedVocabulary: this.settings.learnedVocabulary || DEFAULT_LEARNED_VOCABULARY,
       modelFolder: this.settings.modelFolder || DEFAULT_MODEL_FOLDER,
       toggleShortcut: storedShortcut(this.settings.toggleShortcut),
@@ -1079,7 +1151,15 @@ export class Mock {
       void this.download();
       return this.snapshot();
     }
-    if (action === 'deleteEntry') return this.deleteEntry(text);
+    if (action === 'deleteEntry') return this.deleteEntries([text]);
+    if (action === 'deleteEntries') return this.deleteEntries(this.ids(text));
+    if (action === 'undoDelete') return this.undoDelete();
+    if (action === 'finishDelete') return this.finishDelete();
+    if (action === 'showEntry') {
+      this.shown = text === '' ? null : text;
+      this.revision += 1;
+      return this.snapshot();
+    }
     if (action === 'renameEntry') return this.renameEntry(text);
     if (action === 'exportEntry') return this.exportEntry(text);
     if (action === 'revealEntry') return this.revealEntry(text);
@@ -1303,19 +1383,79 @@ export class Mock {
     if (this.text !== '') this.archive();
   }
 
+  /** deleteEntries' text: a non-empty JSON array of strings, or the core's BadRequest. */
+  private ids(text: string): string[] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((id) => typeof id === 'string')) throw new Error(badRequest('deleteEntries'));
+    return parsed;
+  }
+
   /**
-   * The core's deleteEntry, legal in every phase: the entry goes to the Trash
-   * and the library revision grows (the core bumps the revision twice: once
-   * for the library, once for the action). An id the library does not list
-   * is refused.
+   * The core's delete_entries, legal in every phase: every id is checked
+   * first (one the library does not list refuses the whole delete), the
+   * entries the last delete holds go on to the Trash, then each checked id
+   * (once) is held for Undo. Any moved: the library revision grows (the core
+   * bumps the revision twice: once for the library, once for the action);
+   * some refused: the core's PartlyTrashed after the library bump; all
+   * refused: its Trash error, nothing bumped.
    */
-  private deleteEntry(id: string): Snapshot {
-    const at = this.entries.findIndex((e) => e.id === id);
-    if (at < 0) throw new Error(NOT_IN_LIBRARY);
-    this.entries.splice(at, 1);
+  private deleteEntries(ids: string[]): Snapshot {
+    for (const id of ids) this.listed(id);
+    const checked = [...new Set(ids)];
+    this.commitHeld();
+    const moved = checked.filter((id) => id !== this.refuseMove);
+    if (moved.length > 0) {
+      this.holding = this.entries.filter((e) => moved.includes(e.id));
+      this.entries = this.entries.filter((e) => !moved.includes(e.id));
+      this.libraryRevision += 1;
+      this.revision += 1;
+    }
+    if (moved.length === 0) throw new Error(trashFailed(MOVE_REFUSED));
+    if (moved.length < checked.length) throw new Error(partlyTrashedText(moved.length, checked.length, MOVE_REFUSED));
+    this.revision += 1;
+    return this.snapshot();
+  }
+
+  /** The core's commit_held: what the last delete holds goes on to the Trash. */
+  private commitHeld(): void {
+    for (const e of this.holding) this.trashed.push(`library-trash/${e.id}`);
+    this.holding = [];
+  }
+
+  /**
+   * The core's undo_delete: the held entries come back. (The core also refuses
+   * when an id is in the library again, which only a folder made outside the
+   * app can cause, so the mock never meets it: its archive skips held ids.)
+   */
+  private undoDelete(): Snapshot {
+    if (this.holding.length === 0) throw new Error(NOTHING_TO_UNDO);
+    this.entries.push(...this.holding);
+    this.holding = [];
     this.libraryRevision += 1;
     this.revision += 2;
     return this.snapshot();
+  }
+
+  /** The core's finish_delete: the held entries go on to the Trash; the library is unchanged. */
+  private finishDelete(): Snapshot {
+    this.commitHeld();
+    this.revision += 1;
+    return this.snapshot();
+  }
+
+  /** The core's clear_old: with trash_after_days on, every expired entry but the shown one goes to the Trash; answers whether any went. */
+  private clearOld(): boolean {
+    const days = storedTrashAfter(this.settings.trashAfterDays);
+    if (days === 0) return false;
+    const gone = expiredIds(this.entries, new Date(Date.now()), days).filter((id) => id !== this.shown);
+    for (const id of gone) this.trashed.push(`library/${id}`);
+    this.entries = this.entries.filter((e) => !gone.includes(e.id));
+    return gone.length > 0;
   }
 
   /** The core's request parsing: `text` must be a JSON object with exactly `keys`, each a string. */
@@ -1375,11 +1515,17 @@ export class Mock {
     const t = title(new Date(this.started ?? Date.now()));
     const base = baseId(t);
     let id = base;
-    for (let n = 2; this.entries.some((e) => e.id === id); n++) id = `${base}-${String(n)}`;
+    // Like the core, an id held for Undo counts as taken.
+    const taken = (candidate: string): boolean => [...this.entries, ...this.holding].some((e) => e.id === candidate);
+    for (let n = 2; taken(id); n++) id = `${base}-${String(n)}`;
     this.entries.push({ id, title: t, summary: excerpt(this.text), audio: 'audio.wav', transcript: this.text });
     this.libraryRevision += 1;
     this.revision += 1;
     if (this.settings.summaries) void this.summarize(id);
+    if (this.clearOld()) {
+      this.libraryRevision += 1;
+      this.revision += 1;
+    }
   }
 
   /** The summary job: off the transcription path, keyed by id. */

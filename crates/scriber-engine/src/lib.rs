@@ -1013,6 +1013,10 @@ impl Engine {
             | Action::Accept
             | Action::UndoLearn
             | Action::DeleteEntry
+            | Action::DeleteEntries
+            | Action::UndoDelete
+            | Action::FinishDelete
+            | Action::ShowEntry
             | Action::RenameEntry
             | Action::ExportEntry
             | Action::RevealEntry => {}

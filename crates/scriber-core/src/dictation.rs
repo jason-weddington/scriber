@@ -108,6 +108,26 @@ pub enum DictationError {
     /// A library entry could not be moved to the Trash.
     #[error("Could not move the recording to the Trash: {0}")]
     Trash(PortError),
+    /// Some of the entries a delete named were moved to the Trash, and the
+    /// rest could not be.
+    #[error("Moved {moved} of {of} to the Trash: {reason}.")]
+    PartlyTrashed {
+        /// How many were moved (held for Undo).
+        moved: usize,
+        /// How many the delete named.
+        of: usize,
+        /// Why the first that could not be moved was not.
+        reason: PortError,
+    },
+    /// Undo was asked for with no delete held to undo.
+    #[error("There is nothing to undo.")]
+    NothingToUndo,
+    /// Undo would put an entry back where another folder now has its id.
+    #[error("Could not undo: a recording with the id {0} is in the library again.")]
+    UndoTaken(String),
+    /// A held entry could not be put back into the library.
+    #[error("Could not undo: {0}")]
+    Undo(PortError),
     /// The action's text is not the JSON the action takes
     /// ([`crate::model::EntryRename`], [`crate::model::EntryExport`]).
     #[error("That request to {0} is not valid.")]
@@ -675,12 +695,20 @@ pub struct Dictation {
     /// The turns and context terms of the recording being filed, as they
     /// stood when its cleanup job was built, for `context.json`.
     recorded_context: Option<library::RecordedContext>,
+    /// The ids the last delete moved into [`library::HOLDING`], for Undo,
+    /// until they go on to the Trash.
+    held: Vec<String>,
+    /// The library entry the window shows ([`Action::ShowEntry`]), which
+    /// the automatic clearing never moves.
+    shown: Option<String>,
 }
 
 impl Dictation {
     /// Runs one action from the window and answers with the new snapshot.
     /// `text` is the edited transcript for [`Action::Copy`] and [`Action::Accept`], the
-    /// entry's id for [`Action::DeleteEntry`] and [`Action::RevealEntry`], an
+    /// entry's id for [`Action::DeleteEntry`], [`Action::RevealEntry`] and
+    /// [`Action::ShowEntry`], a JSON array of ids for
+    /// [`Action::DeleteEntries`], an
     /// [`EntryRename`] or [`EntryExport`] as JSON for [`Action::RenameEntry`] and
     /// [`Action::ExportEntry`], and ignored otherwise. Segments the action closes go to the queue; one the queue
     /// refuses fails at once, so it can be retried.
@@ -707,6 +735,15 @@ impl Dictation {
             Action::DownloadModel => self.download_model(ports).map(|job| vec![job]),
             Action::UndoLearn => self.undo_learn(ports).map(|()| Vec::new()),
             Action::DeleteEntry => self.delete_entry(text, ports).map(|()| Vec::new()),
+            Action::DeleteEntries => request::<Vec<String>>(Action::DeleteEntries, text)
+                .and_then(|ids| self.delete_entries(&ids, ports))
+                .map(|()| Vec::new()),
+            Action::UndoDelete => self.undo_delete(ports).map(|()| Vec::new()),
+            Action::FinishDelete => self.finish_delete(ports).map(|()| Vec::new()),
+            Action::ShowEntry => {
+                self.shown = (!text.is_empty()).then(|| text.to_string());
+                Ok(Vec::new())
+            }
             Action::RenameEntry => self.rename_entry(text, ports).map(|()| Vec::new()),
             Action::ExportEntry => export_entry(text, ports).map(|()| Vec::new()),
             Action::RevealEntry => reveal_entry(text, ports).map(|()| Vec::new()),
@@ -924,6 +961,14 @@ impl Dictation {
                 stored.len(),
                 if stored.len() == 1 { "part" } else { "parts" }
             ));
+        }
+        if let Some(lib) = ports.library {
+            // A delete whose Undo the last run never finished: on to the
+            // Trash now (a folder that will not go stays held for next time).
+            for id in library::held(ports.files) {
+                let _later = ports.files.trash(&library::held_folder(&id));
+            }
+            let _cleared = this.clear_old(lib, ports);
         }
         this
     }
@@ -1652,9 +1697,34 @@ impl Dictation {
             }));
         }
         self.queue(jobs, ports);
+        if self.clear_old(lib, ports) {
+            self.bump_library();
+        }
     }
 
-    /// Moves library entry `id` to the user's Trash and bumps the library
+    /// The automatic clearing: with `trash_after_days` set, moves every
+    /// listed entry more than that many days older than the clock
+    /// ([`library::expired`]) to the Trash, except the one the window shows.
+    /// Answers whether any went. An entry that will not go is left for the
+    /// next time.
+    fn clear_old(&self, lib: Library<'_>, ports: &Ports<'_>) -> bool {
+        let days = settings::load(ports.files).trash_after_days;
+        if days == 0 {
+            return false;
+        }
+        let mut cleared = false;
+        for id in library::expired(ports.files, &lib.clock.now(), days) {
+            if self.shown.as_deref() != Some(id.as_str())
+                && ports.files.trash(&library::folder(&id)).is_ok()
+            {
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
+    /// Moves library entry `id` to the user's Trash ([`Self::delete_entries`]
+    /// with that one id, so it is held for Undo first) and bumps the library
     /// revision, so every window lists the library again. Legal in every
     /// phase: an entry is apart from the session, which it never touches.
     ///
@@ -1664,13 +1734,131 @@ impl Dictation {
     /// or `id` names no entry the library lists. [`DictationError::Trash`]:
     /// the entry cannot be moved to the Trash.
     pub fn delete_entry(&mut self, id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
-        if ports.library.is_none()
-            || !library::trash(ports.files, id).map_err(DictationError::Trash)?
-        {
+        self.delete_entries(&[id.to_string()], ports)
+    }
+
+    /// Moves the library entries `ids` out of the library, each in one
+    /// rename into [`library::HOLDING`], where [`Action::UndoDelete`] can put
+    /// them back until [`Action::FinishDelete`], the next delete or the next
+    /// launch moves them on to the user's Trash. Every id is checked before
+    /// anything moves, and exactly the checked ids move (each once). The
+    /// entries an earlier delete still holds go on to the Trash first. Bumps
+    /// the library revision when any moved. Legal in every phase.
+    ///
+    /// # Errors
+    ///
+    /// Each touching nothing: [`DictationError::BadRequest`]: `ids` is
+    /// empty; [`DictationError::NotInLibrary`]: the library is off, or an id
+    /// names no entry the library lists. [`DictationError::Trash`]: none
+    /// could be moved; [`DictationError::PartlyTrashed`]: some were (they are
+    /// held for Undo) and the rest were not.
+    pub fn delete_entries(
+        &mut self,
+        ids: &[String],
+        ports: &Ports<'_>,
+    ) -> Result<(), DictationError> {
+        if ids.is_empty() {
+            return Err(DictationError::BadRequest(Action::DeleteEntries));
+        }
+        if ports.library.is_none() {
             return Err(DictationError::NotInLibrary);
+        }
+        let mut checked: Vec<&str> = Vec::new();
+        for id in ids {
+            if !library::listed(ports.files, id) {
+                return Err(DictationError::NotInLibrary);
+            }
+            if !checked.contains(&id.as_str()) {
+                checked.push(id);
+            }
+        }
+        // Only the newest delete can be undone; one the Trash refuses now
+        // stays held until the next launch.
+        let _earlier = self.commit_held(ports);
+        let mut moved = Vec::new();
+        let mut failed = None;
+        for id in &checked {
+            match library::hold(ports.files, id) {
+                Ok(()) => moved.push((*id).to_string()),
+                Err(e) => {
+                    let _first = failed.get_or_insert(e);
+                }
+            }
+        }
+        let count = moved.len();
+        if count > 0 {
+            self.held = moved;
+            self.bump_library();
+        }
+        match failed {
+            None => Ok(()),
+            Some(e) if count == 0 => Err(DictationError::Trash(e)),
+            Some(reason) => Err(DictationError::PartlyTrashed {
+                moved: count,
+                of: checked.len(),
+                reason,
+            }),
+        }
+    }
+
+    /// Undo of the last delete: puts every entry it holds back into the
+    /// library and bumps the library revision. Nothing moves when any of
+    /// their ids is in the library again (fail closed).
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::NothingToUndo`]: no delete is held;
+    /// [`DictationError::UndoTaken`], touching nothing: a folder in the
+    /// library has one of the ids; [`DictationError::Undo`]: the library
+    /// cannot be read (touching nothing), or an entry cannot be moved back
+    /// (those before it are back, and it and the rest stay held).
+    pub fn undo_delete(&mut self, ports: &Ports<'_>) -> Result<(), DictationError> {
+        if self.held.is_empty() {
+            return Err(DictationError::NothingToUndo);
+        }
+        let taken = library::taken(ports.files).map_err(DictationError::Undo)?;
+        if let Some(id) = self.held.iter().find(|id| taken.contains(*id)) {
+            return Err(DictationError::UndoTaken(id.clone()));
+        }
+        let held = std::mem::take(&mut self.held);
+        for (i, id) in held.iter().enumerate() {
+            if let Err(e) = library::unhold(ports.files, id) {
+                self.held = held.iter().skip(i).cloned().collect();
+                if i > 0 {
+                    self.bump_library();
+                }
+                return Err(DictationError::Undo(e));
+            }
         }
         self.bump_library();
         Ok(())
+    }
+
+    /// The Undo of the last delete lapsed: the entries it holds go on to
+    /// the user's Trash. Nothing to do when none is held. The library does
+    /// not change, so nothing is bumped but the revision.
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::Trash`]: an entry could not be moved to the Trash
+    /// (it stays held, and the next launch tries again).
+    pub fn finish_delete(&mut self, ports: &Ports<'_>) -> Result<(), DictationError> {
+        self.commit_held(ports).map_err(DictationError::Trash)
+    }
+
+    /// Moves every entry the last delete holds to the Trash, keeping (for
+    /// Undo) those that would not go.
+    fn commit_held(&mut self, ports: &Ports<'_>) -> Result<(), PortError> {
+        let mut first = None;
+        let mut kept = Vec::new();
+        for id in std::mem::take(&mut self.held) {
+            if let Err(e) = ports.files.trash(&library::held_folder(&id)) {
+                kept.push(id);
+                let _first = first.get_or_insert(e);
+            }
+        }
+        self.held = kept;
+        first.map_or(Ok(()), Err)
     }
 
     /// Renames a library entry: `text` is an [`EntryRename`] as JSON. Its

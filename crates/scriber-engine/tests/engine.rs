@@ -1775,6 +1775,14 @@ mod tests {
         assert_eq!(engine.library(), [], "no longer listed");
         assert!(
             dir.path()
+                .join("library-trash/20261026-140309/transcript.txt")
+                .exists(),
+            "held for Undo, whole"
+        );
+        assert!(!dir.path().join("Trash").exists(), "not in the Trash yet");
+        let _finished = engine.act(Action::FinishDelete, "").unwrap();
+        assert!(
+            dir.path()
                 .join("Trash/20261026-140309/transcript.txt")
                 .exists(),
             "in the Trash, whole"
@@ -1783,11 +1791,129 @@ mod tests {
             !dir.path().join("library/20261026-140309").exists(),
             "gone from the library"
         );
+        assert!(
+            !dir.path().join("library-trash/20261026-140309").exists(),
+            "no longer held"
+        );
         assert_eq!(
             engine.library_delete("20261026-140309"),
             Err(EngineError::NotInLibrary),
             "a second delete"
         );
+    }
+
+    #[test]
+    fn several_entries_are_deleted_together_and_undone() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        for id in ["20261026-090000", "20261026-100000", "20261026-110000"] {
+            put_entry(&dir, id, id, "words");
+        }
+        let ids = r#"["20261026-090000","20261026-110000"]"#;
+        let deleted = engine.act(Action::DeleteEntries, ids).unwrap();
+        assert_eq!(deleted.library_revision, 1, "relisted");
+        let listed: Vec<String> = engine.library().into_iter().map(|e| e.id).collect();
+        assert_eq!(listed, ["20261026-100000"], "the other one is left");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists()
+                && dir
+                    .path()
+                    .join("library-trash/20261026-110000/entry.json")
+                    .exists(),
+            "both held"
+        );
+        let undone = engine.act(Action::UndoDelete, "").unwrap();
+        assert_eq!(undone.library_revision, 2, "relisted again");
+        let _state = until(&rx, |s| s.library_revision == 2).unwrap();
+        assert_eq!(engine.library().len(), 3, "all three are back");
+        assert!(
+            !dir.path().join("library-trash/20261026-090000").exists(),
+            "no longer held"
+        );
+        assert_eq!(
+            engine.act(Action::UndoDelete, ""),
+            Err(EngineError::Refused(DictationError::NothingToUndo)),
+            "once"
+        );
+        assert!(!dir.path().join("Trash").exists(), "nothing in the Trash");
+    }
+
+    #[test]
+    fn an_undo_never_replaces_an_entry_that_took_the_id_again() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        put_entry(&dir, "20261026-090000", "the first", "words");
+        engine.library_delete("20261026-090000").unwrap();
+        put_entry(&dir, "20261026-090000", "the second", "other words");
+        assert_eq!(
+            engine.act(Action::UndoDelete, ""),
+            Err(EngineError::Refused(DictationError::UndoTaken(
+                "20261026-090000".to_string()
+            ))),
+            "refused"
+        );
+        assert_eq!(engine.library()[0].summary, "the second", "kept");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists(),
+            "the first is still held"
+        );
+    }
+
+    #[test]
+    fn a_delete_held_at_launch_goes_to_the_trash() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "library-trash/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"held"}"#,
+        );
+        write(&dir, "library-trash/notes/keep.txt", b"not an id");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        assert!(
+            dir.path().join("Trash/20261026-090000/entry.json").exists(),
+            "on to the Trash"
+        );
+        assert!(
+            dir.path().join("library-trash/notes/keep.txt").exists(),
+            "what is not an id is left alone"
+        );
+        assert_eq!(engine.library(), [], "never listed");
+    }
+
+    #[test]
+    fn old_entries_go_to_the_trash_at_launch_when_the_setting_says_so() {
+        let dir = TempDir::new().unwrap();
+        // The fake clock reads 2026-10-26 14:03:09; 30 days before it is
+        // 2026-09-26 14:03:09.
+        write(&dir, "settings.json", br#"{"trash_after_days":30}"#);
+        for (id, title) in [
+            ("20260926-140308", "2026-09-26 14:03:08"),
+            ("20260926-140309", "2026-09-26 14:03:09"),
+        ] {
+            write(
+                &dir,
+                &format!("library/{id}/entry.json"),
+                json!({"title": title, "summary": "old"})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let listed: Vec<String> = engine.library().into_iter().map(|e| e.id).collect();
+        assert_eq!(listed, ["20260926-140309"], "exactly 30 days old stays");
+        assert!(
+            dir.path().join("Trash/20260926-140308/entry.json").exists(),
+            "a second older goes to the Trash"
+        );
+        assert_eq!(engine.settings().trash_after_days, 30, "answered");
     }
 
     #[test]
@@ -1861,14 +1987,22 @@ mod tests {
             "library/20261026-090000/entry.json",
             br#"{"title":"2026-10-26 09:00:00","summary":"kept"}"#,
         );
+        assert_eq!(engine.library_delete("20261026-090000"), Ok(()), "held");
         assert_eq!(
-            engine.library_delete("20261026-090000"),
+            engine.act(Action::FinishDelete, ""),
             Err(EngineError::Refused(DictationError::Trash(PortError(
                 "the Trash is unavailable".to_string()
             )))),
             "refused"
         );
-        assert_eq!(engine.library().len(), 1, "still listed");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists(),
+            "still held, never lost"
+        );
+        let _undone = engine.act(Action::UndoDelete, "").unwrap();
+        assert_eq!(engine.library().len(), 1, "and can still be undone");
     }
 
     fn put_entry(dir: &TempDir, id: &str, summary: &str, transcript: &str) {
@@ -2437,6 +2571,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2503,6 +2638,7 @@ mod tests {
         let (engine, _rx) = Fakes::default().open(config(&dir));
         let off = Settings {
             copy_sound: false,
+            trash_after_days: 0,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
@@ -2573,6 +2709,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2610,6 +2747,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2637,6 +2775,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         };
         let kept = Settings {
             summaries: false,
@@ -2668,6 +2807,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
             })
             .unwrap();
         let back = engine
@@ -2687,6 +2827,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2726,6 +2867,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -3128,6 +3270,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3261,6 +3404,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         }
     }
 

@@ -548,6 +548,14 @@ mod tests {
             "delete the recording",
             "delete name"
         );
+        for (action, name) in [
+            (Action::DeleteEntries, "delete the recordings"),
+            (Action::UndoDelete, "undo the move to the Trash"),
+            (Action::FinishDelete, "finish the move to the Trash"),
+            (Action::ShowEntry, "show the recording"),
+        ] {
+            assert_eq!(action.to_string(), name, "{action:?} name");
+        }
         assert_eq!(
             Action::RenameEntry.to_string(),
             "rename the recording",

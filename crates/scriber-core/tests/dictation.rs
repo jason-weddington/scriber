@@ -5130,6 +5130,30 @@ mod tests {
         );
     }
 
+    /// The phase an action admitted by a loaded model reaches from a managed launch.
+    fn admitted_phase(action: Action) -> Phase {
+        match action {
+            Action::Record | Action::Resume => Phase::Recording,
+            Action::Retry => Phase::Transcribing,
+            Action::New
+            | Action::Pause
+            | Action::Done
+            | Action::Discard
+            | Action::Copy
+            | Action::Accept
+            | Action::DownloadModel
+            | Action::UndoLearn
+            | Action::DeleteEntry
+            | Action::DeleteEntries
+            | Action::UndoDelete
+            | Action::FinishDelete
+            | Action::ShowEntry
+            | Action::RenameEntry
+            | Action::ExportEntry
+            | Action::RevealEntry => Phase::Idle,
+        }
+    }
+
     fn assert_managed_readiness_for_action(
         action: Action,
         legal_phase: Phase,
@@ -5223,22 +5247,7 @@ mod tests {
         // Installed file + loaded residency -> admitted!
         w2.transcriber.loaded.set(true);
         let admitted = d2.apply(action, "", &p2).unwrap();
-        let want_phase = match action {
-            Action::Record | Action::Resume => Phase::Recording,
-            Action::Retry => Phase::Transcribing,
-            Action::New
-            | Action::Pause
-            | Action::Done
-            | Action::Discard
-            | Action::Copy
-            | Action::Accept
-            | Action::DownloadModel
-            | Action::UndoLearn
-            | Action::DeleteEntry
-            | Action::RenameEntry
-            | Action::ExportEntry
-            | Action::RevealEntry => Phase::Idle,
-        };
+        let want_phase = admitted_phase(action);
         assert_eq!(
             admitted.phase, want_phase,
             "{action:?}: admitted once installed and loaded"

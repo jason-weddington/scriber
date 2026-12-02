@@ -190,6 +190,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 90,
             },
         );
         let settings = Settings {
@@ -208,12 +209,21 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0}"#),
             "camelCase, last key"
+        );
+        let (_, no_trash_after) = altered("settings", "trashAfterDays");
+        assert_eq!(
+            serde_json::from_value::<Settings>(no_trash_after)
+                .unwrap()
+                .trash_after_days,
+            0,
+            "a client that leaves trashAfterDays out means off"
         );
     }
 
@@ -443,6 +453,10 @@ mod tests {
             (Action::DownloadModel, "downloadModel"),
             (Action::UndoLearn, "undoLearn"),
             (Action::DeleteEntry, "deleteEntry"),
+            (Action::DeleteEntries, "deleteEntries"),
+            (Action::UndoDelete, "undoDelete"),
+            (Action::FinishDelete, "finishDelete"),
+            (Action::ShowEntry, "showEntry"),
             (Action::RenameEntry, "renameEntry"),
             (Action::ExportEntry, "exportEntry"),
             (Action::RevealEntry, "revealEntry"),

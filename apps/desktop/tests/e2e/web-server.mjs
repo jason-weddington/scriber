@@ -157,7 +157,7 @@ export function makeDefaultSettings() {
     modelFolder: '/server/models',
     toggleShortcut: 'Opt+Cmd+D',
     pauseShortcut: 'Opt+Cmd+P',
-    copySound: true,
+    copySound: true, trashAfterDays: 0,
   };
 }
 

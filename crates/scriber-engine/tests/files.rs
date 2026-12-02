@@ -78,6 +78,68 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_moves_in_one_step_and_never_replaces_anything() {
+        let dir = TempDir::new().unwrap();
+        let files = DataDir::with_trash(dir.path().to_path_buf(), refuse);
+        files.write("library/a/entry.json", b"a").unwrap();
+        files.write("library/b/entry.json", b"b").unwrap();
+        files.move_folder("library/a", "library-trash/a").unwrap();
+        assert_eq!(
+            files.read("library-trash/a/entry.json").unwrap(),
+            b"a",
+            "moved whole, its new parent made"
+        );
+        assert!(
+            !dir.path().join("library/a").exists(),
+            "gone from where it was"
+        );
+        assert_eq!(
+            files.move_folder("library/a", "library/c"),
+            Err(scriber_engine::PortError("no such folder".to_string())),
+            "nothing to move"
+        );
+        files.write("library/file.txt", b"f").unwrap();
+        assert_eq!(
+            files.move_folder("library/file.txt", "library/d"),
+            Err(scriber_engine::PortError("no such folder".to_string())),
+            "a file is not a folder"
+        );
+        assert_eq!(
+            files.move_folder("library-trash/a", "library/b"),
+            Err(scriber_engine::PortError(
+                "something is already there".to_string()
+            )),
+            "an existing folder"
+        );
+        std::fs::create_dir_all(dir.path().join("library/empty")).unwrap();
+        assert_eq!(
+            files.move_folder("library-trash/a", "library/empty"),
+            Err(scriber_engine::PortError(
+                "something is already there".to_string()
+            )),
+            "even an empty one, which a rename would replace"
+        );
+        assert_eq!(
+            files.move_folder("library-trash/a", "library/file.txt"),
+            Err(scriber_engine::PortError(
+                "something is already there".to_string()
+            )),
+            "a file"
+        );
+        assert_eq!(files.read("library/b/entry.json").unwrap(), b"b", "kept");
+        assert_eq!(
+            files.read("library-trash/a/entry.json").unwrap(),
+            b"a",
+            "not moved"
+        );
+        files.write("blocker", b"x").unwrap();
+        assert!(
+            files.move_folder("library-trash/a", "blocker/a").is_err(),
+            "a parent that cannot be made"
+        );
+    }
+
+    #[test]
     fn a_folder_is_trashed_by_the_trash_given() {
         let tmp = TempDir::new().unwrap();
         let d = DataDir::with_trash(tmp.path().to_path_buf(), remove);

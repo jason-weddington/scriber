@@ -9,6 +9,7 @@
 //! library/20261026-140309/context.json        the embedder's turns, context terms and app terms, when it supplied turns or app terms
 //! library/20261026-140309/segments/segment-NNNN.wav  with keep_segments on: each part's WAV exactly as stored; a segment that cannot be kept is reported in `keep_error` and never fails the archive
 //! library/20261026-140309/audio.m4a          the session's audio (audio.wav until encoded, or when encoding fails; [`audio`] names the one kept)
+//! library-trash/20261026-140309/              an entry the user deleted, held for Undo until it goes to the Trash ([`HOLDING`])
 //! ```
 //!
 //! An entry is named after its session's start in local time ([`title`],
@@ -36,6 +37,15 @@ use crate::store;
 
 /// The folder that holds the library.
 pub const LIBRARY: &str = "library";
+
+/// The folder that holds deleted entries while their Undo is offered: each
+/// is moved here from [`LIBRARY`] in one rename, so a folder's place is the
+/// journal of its delete. It goes on to the user's Trash when the Undo
+/// lapses, at the next delete, or at the next launch.
+pub const HOLDING: &str = "library-trash";
+
+/// Seconds in a day, for the automatic clearing's cutoff.
+const DAY: i64 = 86_400;
 
 /// Shown in place of a summary that has not arrived: at most this many
 /// characters of the transcript, then `...`.
@@ -188,9 +198,14 @@ pub(crate) struct Archived {
 }
 
 /// The ids already in the library, with any id-like name counted.
-fn taken(files: &dyn Files) -> Result<BTreeSet<String>, PortError> {
+pub(crate) fn taken(files: &dyn Files) -> Result<BTreeSet<String>, PortError> {
+    names(files, LIBRARY)
+}
+
+/// The first path segment of every name listed in `folder`.
+fn names(files: &dyn Files, folder: &str) -> Result<BTreeSet<String>, PortError> {
     Ok(files
-        .list(LIBRARY)?
+        .list(folder)?
         .iter()
         .filter_map(|name| name.split('/').next())
         .map(str::to_string)
@@ -255,7 +270,8 @@ pub(crate) fn archive(
     keep_segments: bool,
 ) -> Result<Archived, PortError> {
     let base = base_id(title);
-    let taken = taken(files)?;
+    let mut taken = taken(files)?;
+    taken.extend(held(files));
     let mut id = base.clone();
     let mut n: u32 = 1;
     while taken.contains(&id) {
@@ -489,19 +505,101 @@ pub(crate) fn folder(id: &str) -> String {
     format!("{LIBRARY}/{id}")
 }
 
-/// Moves entry `id`'s folder to the Trash. Only an entry [`list`] shows is
-/// moved: `false`, touching nothing, when `id` is not a valid id or its
-/// entry.json is missing or invalid.
+/// Entry `id`'s folder while it is held for Undo, relative to the data
+/// folder.
+#[must_use]
+pub fn held_folder(id: &str) -> String {
+    format!("{HOLDING}/{id}")
+}
+
+/// The ids of the entries held for Undo ([`HOLDING`]); names that are not
+/// ids are left alone, and a folder that cannot be read holds none.
+#[must_use]
+pub fn held(files: &dyn Files) -> Vec<String> {
+    names(files, HOLDING)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| valid_id(id))
+        .collect()
+}
+
+/// Moves entry `id`'s folder out of the library into [`HOLDING`], in one
+/// step: it no longer lists, and [`unhold`] puts it back.
+///
+/// # Errors
+///
+/// The folder cannot be moved, or something is already held under its id.
+pub(crate) fn hold(files: &dyn Files, id: &str) -> Result<(), PortError> {
+    files.move_folder(&folder(id), &held_folder(id))
+}
+
+/// Moves held entry `id` back into the library, in one step; the port
+/// refuses when anything is at `library/<id>` already.
 ///
 /// # Errors
 ///
 /// The folder cannot be moved.
-pub(crate) fn trash(files: &dyn Files, id: &str) -> Result<bool, PortError> {
-    if !listed(files, id) {
-        return Ok(false);
-    }
-    files.trash(&folder(id))?;
-    Ok(true)
+pub(crate) fn unhold(files: &dyn Files, id: &str) -> Result<(), PortError> {
+    files.move_folder(&held_folder(id), &folder(id))
+}
+
+/// A title's moment (`2026-10-26 14:03:09`, local time) as seconds on a
+/// calendar without time zones or daylight saving, counted from an
+/// arbitrary origin: only differences mean anything. `None` unless `title`
+/// is exactly that shape with a month 1 to 12, a day 1 to 31, an hour 0 to
+/// 23 and a minute and second 0 to 59.
+#[must_use]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "every field is at most four digits, far from overflowing an i64"
+)]
+pub fn title_seconds(title: &str) -> Option<i64> {
+    let (date, time) = title.split_once(' ')?;
+    let date: Vec<&str> = date.split('-').collect();
+    let time: Vec<&str> = time.split(':').collect();
+    let [year, month, day] = date.as_slice() else {
+        return None;
+    };
+    let [hour, minute, second] = time.as_slice() else {
+        return None;
+    };
+    let field = |s: &str, len: usize| -> Option<i64> {
+        if digits(s, Some(len)) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    let year = field(year, 4)?;
+    let month = field(month, 2).filter(|m| (1..=12).contains(m))?;
+    let day = field(day, 2).filter(|d| (1..=31).contains(d))?;
+    let hour = field(hour, 2).filter(|h| (0..=23).contains(h))?;
+    let minute = field(minute, 2).filter(|m| (0..=59).contains(m))?;
+    let second = field(second, 2).filter(|s| (0..=59).contains(s))?;
+    // Days since an origin, with the year starting in March so that the
+    // leap day is the year's last (Howard Hinnant's days_from_civil, without
+    // its constant offset).
+    let y = if month <= 2 { year - 1 } else { year };
+    let march = (month + 9) % 12;
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * march + 2) / 5 + day;
+    Some(days * DAY + hour * 3_600 + minute * 60 + second)
+}
+
+/// The entries [`list`] shows whose title is more than `days` days before
+/// `now` (exactly `days` days is kept), newest first. An entry whose title
+/// is not a moment ([`title_seconds`]) is never among them.
+#[must_use]
+pub fn expired(files: &dyn Files, now: &LocalTime, days: u64) -> Vec<String> {
+    let Some(now) = title_seconds(&title(now)) else {
+        return Vec::new();
+    };
+    let span = i64::try_from(days).map_or(i64::MAX, |d| d.saturating_mul(DAY));
+    let cutoff = now.saturating_sub(span);
+    list(files)
+        .into_iter()
+        .filter(|e| title_seconds(&e.title).is_some_and(|t| t < cutoff))
+        .map(|e| e.id)
+        .collect()
 }
 
 /// Entry `id`'s transcript, or `None` when it is not in the library.

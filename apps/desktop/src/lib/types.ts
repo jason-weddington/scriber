@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -102,6 +102,8 @@ export interface Settings {
   pauseShortcut: string;
   /** Whether the menu bar plays the system's soft Pop once the finished transcript lands on the clipboard. */
   copySound: boolean;
+  /** Move recordings older than this many days to the Trash automatically (at launch and after each new one); 0 is off. The core keeps only 0, 30, 90 and 365. */
+  trashAfterDays: number;
 }
 
 /** The input devices the microphone menu offers. */
@@ -112,8 +114,8 @@ export interface InputDevices {
   others: string[];
 }
 
-/** A recording the window asks about before it goes to the Trash: its id and the words that name it. */
+/** The recordings the window asks about before they go to the Trash: their ids, and the words that name the one when there is one. */
 export interface DeleteTarget {
-  id: string;
+  ids: string[];
   label: string;
 }

@@ -5,7 +5,10 @@
   // button at its top right (shown on hover, focus or selection) asks to move
   // it to the Trash. The search field at the top lists only the entries whose
   // summary or transcript holds what is typed (the core matches it; Escape
-  // clears it), still grouped by day. The drawer's right
+  // clears it), still grouped by day. The Select toggle beside it turns
+  // each row into a checkbox, with a bar at the bottom saying how many are
+  // checked, Move to Trash for them (the window asks first) and Cancel;
+  // Escape leaves it too, unless a dialog or the search field takes it. The drawer's right
   // edge is a handle: drag it, or use the arrow keys, to resize.
   import {
     clampLibraryWidth,
@@ -16,6 +19,8 @@
     rowSummary,
     timeLabel,
   } from './format';
+  import { tick as nextTick } from 'svelte';
+
   import TrashIcon from './TrashIcon.svelte';
   import type { LibraryEntry } from './types';
 
@@ -37,15 +42,60 @@
     ondelete: (entry: LibraryEntry) => void;
     /** Whether a move to the Trash is in flight (every trash button waits). */
     deleting: boolean;
+    /** Whether each row is a checkbox, to move several to the Trash at once. */
+    selecting: boolean;
+    /** The ids checked while selecting. */
+    checked: string[];
+    /** The Select toggle, or Cancel: selecting starts or ends. */
+    onselecting: (on: boolean) => void;
+    /** Row `id`'s checkbox changed to `on`. */
+    oncheck: (id: string, on: boolean) => void;
+    /** The bar's Move to Trash, for the checked rows (the window asks first). */
+    ondeletechecked: () => void;
     /** The width changed (live, not saved). */
     onresize: (width: number) => void;
     /** A drag or key press ended with a new width (save it). */
     onresizeend: () => void;
   }
 
-  const { entries, matches, query, onsearch, open, selected, error, width, onselect, ondelete, deleting, onresize, onresizeend }: Props = $props();
+  const {
+    entries,
+    matches,
+    query,
+    onsearch,
+    open,
+    selected,
+    error,
+    width,
+    onselect,
+    ondelete,
+    deleting,
+    selecting,
+    checked,
+    onselecting,
+    oncheck,
+    ondeletechecked,
+    onresize,
+    onresizeend,
+  }: Props = $props();
 
   const shown = $derived(matches ?? entries);
+
+  // Leaving selection mode (Cancel, Escape or a finished delete) hands the
+  // focus to the Select toggle, since the control that had it is gone.
+  let toggle = $state<HTMLButtonElement>();
+  let wasSelecting = false;
+  $effect(() => {
+    if (wasSelecting && !selecting) void nextTick().then(() => toggle?.focus());
+    wasSelecting = selecting;
+  });
+
+  /** Escape leaves selection mode, unless a dialog or the search field (clearing itself) has it. */
+  function windowKeydown(e: KeyboardEvent): void {
+    if (!selecting || e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]') !== null) return;
+    e.preventDefault();
+    onselecting(false);
+  }
 
   function searchInput(e: Event & { currentTarget: HTMLInputElement }): void {
     onsearch(e.currentTarget.value);
@@ -130,6 +180,8 @@
   }
 </script>
 
+<svelte:window onkeydown={windowKeydown} />
+
 <nav id="library" class="library" aria-label="Recordings" hidden={!open} style:width="{width}px" bind:this={nav}>
   <div class="library-search">
     <input
@@ -142,6 +194,23 @@
       oninput={searchInput}
       onkeydown={searchKeydown}
     />
+    <button
+      type="button"
+      class="icon quiet select-toggle"
+      bind:this={toggle}
+      aria-label="Select recordings"
+      title="Select"
+      aria-pressed={selecting}
+      disabled={entries.length === 0 && !selecting}
+      onclick={() => {
+        onselecting(!selecting);
+      }}
+    >
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+        <rect x="2" y="2" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.3" />
+        <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M5 8.2l2 2 4-4.4" />
+      </svg>
+    </button>
   </div>
   {#if error === null && entries.length === 0}
     <p class="empty">No recordings yet.</p>
@@ -154,6 +223,23 @@
       <p class="day" id="library-day-{i}">{group.label}</p>
       <ul aria-labelledby="library-day-{i}">
         {#each group.entries as entry (entry.id)}
+          {#if selecting}
+            <li class="checkable">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={checked.includes(entry.id)}
+                  onchange={() => {
+                    oncheck(entry.id, !checked.includes(entry.id));
+                  }}
+                />
+                <span class="entry-text">
+                  <span class="entry-summary">{rowSummary(entry.summary)}</span>
+                  <span class="entry-time">{timeLabel(entry.title)}</span>
+                </span>
+              </label>
+            </li>
+          {:else}
           <li>
             <button
               type="button"
@@ -178,10 +264,25 @@
               <TrashIcon />
             </button>
           </li>
+          {/if}
         {/each}
       </ul>
     {/each}
   </div>
+  {#if selecting}
+    <div class="select-bar" role="group" aria-label="Selected recordings">
+      <span class="select-count" aria-live="polite">{checked.length} selected</span>
+      <button type="button" class="danger" disabled={checked.length === 0 || deleting} onclick={ondeletechecked}>Move to Trash</button>
+      <button
+        type="button"
+        onclick={() => {
+          onselecting(false);
+        }}
+      >
+        Cancel
+      </button>
+    </div>
+  {/if}
   {#if error !== null}
     <p class="error" role="alert">Could not read the library: {error}</p>
   {/if}

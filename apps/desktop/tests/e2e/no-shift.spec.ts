@@ -314,6 +314,47 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('the Undo after a delete, in the recorder', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '3' });
+          await press(page, 'New', 'Record', 'Done');
+          const t = page.locator('#transcript');
+          const c = page.locator('.controls');
+          await expectNoShift(page, t, async () => {
+            await expectNoShift(page, c, async () => {
+              await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+              await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+              await expect(status(page)).toHaveText('Moved to the Trash.');
+              await expect(button(page, 'Undo')).toBeVisible();
+            });
+          });
+          await rowHeight(page);
+          await expectNoShift(page, c, async () => {
+            await press(page, 'Undo');
+            await expect(button(page, 'Undo')).toHaveCount(0);
+          });
+          await rowHeight(page);
+        });
+
+        test('the Undo after a delete, beside a shown entry', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '3' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          const t = page.locator('#entry-transcript');
+          await expect(t).toBeVisible();
+          await expectNoShift(page, t, async () => {
+            await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+            await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+            await expect(page.locator('.entry-status')).toHaveText('Moved to the Trash.');
+            await expect(button(page, 'Undo')).toBeVisible();
+          });
+          await rowHeight(page);
+          await expectNoShift(page, t, async () => {
+            await press(page, 'Undo');
+            await expect(page.locator('.entry-status')).toHaveText('');
+          });
+        });
+
         test('failed undo', async ({ page }) => {
           await page.setViewportSize(size);
           await learnOne(page, { fail: 'undoLearn' });

@@ -8,6 +8,8 @@
   // creates it empty when missing); then the
   // silence split, "Split into parts at a pause" (Off, 1.5 s, 2.5 s or 4 s; a
   // saved value outside those four is shown first, so it is never lost); then
+  // "Move recordings to the Trash after" (Off, 30 days, 90 days or 1 year),
+  // the automatic clearing of old recordings; then
   // the "Play a sound when the transcript is copied" switch, which turns the
   // menu bar's copy sound on and off; then two more switches, each followed by
   // its model: post-processing of each transcript
@@ -25,7 +27,7 @@
   // be read.
   import { untrack } from 'svelte';
 
-  import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
+  import { captureShortcut, fileName, shortcutAria, shortcutGlyphs, TRASH_AFTER } from './format';
   import type { Settings } from './types';
 
   interface Props {
@@ -51,6 +53,7 @@
     onopenlearned: () => void;
     onbrowsemodel: () => void;
     onsilencesplit: (ms: number) => void;
+    ontrashafter: (days: number) => void;
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
     oncopysound: (on: boolean) => void;
@@ -80,6 +83,7 @@
     onopenlearned,
     onbrowsemodel,
     onsilencesplit,
+    ontrashafter,
     onshortcut,
     onpauseshortcut,
     oncopysound,
@@ -230,6 +234,19 @@
     {#each splits(settings.silenceSplitMs) as [ms, text] (ms)}
       {@const value = String(ms)}
       <option {...{ value }} selected={ms === settings.silenceSplitMs}>{text}</option>
+    {/each}
+  </select>
+  <label for="trash-after">Move recordings to the Trash after</label>
+  <select
+    id="trash-after"
+    disabled={!settingsReady}
+    onchange={(e) => {
+      ontrashafter(Number(e.currentTarget.value));
+    }}
+  >
+    {#each TRASH_AFTER as [days, text] (days)}
+      {@const value = String(days)}
+      <option {...{ value }} selected={days === settings.trashAfterDays}>{text}</option>
     {/each}
   </select>
   {#if !web}
