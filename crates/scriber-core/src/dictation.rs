@@ -102,6 +102,12 @@ pub enum DictationError {
     /// The learned list could not be restored.
     #[error("Could not undo learning: {0}")]
     Learning(PortError),
+    /// The id names no entry the library lists (or the library is off).
+    #[error("That recording is no longer in the library.")]
+    NotInLibrary,
+    /// A library entry could not be moved to the Trash.
+    #[error("Could not move the recording to the Trash: {0}")]
+    Trash(PortError),
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -603,8 +609,8 @@ pub struct Dictation {
 
 impl Dictation {
     /// Runs one action from the window and answers with the new snapshot.
-    /// `text` is the edited transcript for [`Action::Copy`] and [`Action::Accept`] and ignored
-    /// otherwise. Segments the action closes go to the queue; one the queue
+    /// `text` is the edited transcript for [`Action::Copy`] and [`Action::Accept`], the
+    /// entry's id for [`Action::DeleteEntry`], and ignored otherwise. Segments the action closes go to the queue; one the queue
     /// refuses fails at once, so it can be retried.
     ///
     /// # Errors
@@ -628,6 +634,7 @@ impl Dictation {
             Action::Accept => self.accept(text, ports).map(|()| Vec::new()),
             Action::DownloadModel => self.download_model(ports).map(|job| vec![job]),
             Action::UndoLearn => self.undo_learn(ports).map(|()| Vec::new()),
+            Action::DeleteEntry => self.delete_entry(text, ports).map(|()| Vec::new()),
         }?;
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
@@ -1564,6 +1571,25 @@ impl Dictation {
             }));
         }
         self.queue(jobs, ports);
+    }
+
+    /// Moves library entry `id` to the user's Trash and bumps the library
+    /// revision, so every window lists the library again. Legal in every
+    /// phase: an entry is apart from the session, which it never touches.
+    ///
+    /// # Errors
+    ///
+    /// [`DictationError::NotInLibrary`], touching nothing: the library is off
+    /// or `id` names no entry the library lists. [`DictationError::Trash`]:
+    /// the entry cannot be moved to the Trash.
+    pub fn delete_entry(&mut self, id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+        if ports.library.is_none()
+            || !library::trash(ports.files, id).map_err(DictationError::Trash)?
+        {
+            return Err(DictationError::NotInLibrary);
+        }
+        self.bump_library();
+        Ok(())
     }
 
     /// Copy: puts `text` (the transcript as the user edited it) on the

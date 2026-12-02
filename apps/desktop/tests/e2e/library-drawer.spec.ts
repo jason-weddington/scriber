@@ -51,7 +51,7 @@ test.describe('rows', () => {
   test('lead with the summary, the time beneath, under a day label', async ({ page }) => {
     await page.clock.setFixedTime(NOON);
     await open(page, { library: '3' });
-    const first = rows(page).first().getByRole('button');
+    const first = rows(page).first().getByRole('button').first();
     await expect(first.locator(':scope > :first-child')).toHaveClass('entry-summary');
     await expect(first.locator(':scope > :first-child')).toHaveText('Preloaded recording number 1.');
     await expect(first.locator(':scope > :last-child')).toHaveClass('entry-time');
@@ -276,7 +276,7 @@ test.describe('resize', () => {
 
   test('a drag selects no text anywhere', async ({ page }) => {
     await open(page, { library: '3' });
-    await page.locator('#library li').nth(1).getByRole('button').click();
+    await page.locator('#library li').nth(1).getByRole('button').first().click();
     await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 2.');
     const { x, y } = await centre(page);
     await page.mouse.move(x, y);

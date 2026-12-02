@@ -229,6 +229,14 @@ pub trait Files {
     ///
     /// The file cannot be renamed.
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Moves the folder at `folder`, with everything in it, to the user's
+    /// Trash, where it can still be recovered.
+    ///
+    /// # Errors
+    ///
+    /// The folder is missing or cannot be moved.
+    fn trash(&self, folder: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Cursor, Read, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -252,11 +252,22 @@ impl FakeEngineBundle {
                     summarizer: Box::new(FakeSummarizer),
                     cleaner: Box::new(FakeCleaner),
                     warmer: Arc::new(FakeWarmer),
+                    trash: test_trash,
                 }
             },
             events,
         )
     }
+}
+
+/// A stand-in for the user's Trash: moves `path` into `Trash/` in the
+/// data folder, so the real Trash is never touched.
+pub(crate) fn test_trash(path: &Path) -> Result<(), PortError> {
+    let (Some(name), Some(root)) = (path.file_name(), path.parent().and_then(Path::parent)) else {
+        return Err(PortError("not in a folder".to_string()));
+    };
+    std::fs::create_dir_all(root.join("Trash")).map_err(|e| PortError(e.to_string()))?;
+    std::fs::rename(path, root.join("Trash").join(name)).map_err(|e| PortError(e.to_string()))
 }
 
 /// Loopback HTTP server answering one `GET /api/tags` request, optionally

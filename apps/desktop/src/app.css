@@ -425,8 +425,35 @@ button.icon {
 }
 
 .library li {
+  position: relative;
   flex-shrink: 0;
   border-bottom: 1px solid var(--line);
+}
+
+/* Each row's small trash button, top right; shown on hover, focus or
+   selection so the list stays quiet. The row's text keeps clear of it. */
+.library li > button:first-child {
+  padding-right: 28px;
+}
+
+.library li button.row-delete {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: auto;
+  padding: 3px;
+  color: var(--muted);
+  opacity: 0;
+}
+
+.library li:hover button.row-delete,
+.library li:focus-within button.row-delete,
+.library li:has(> button[aria-current='true']) button.row-delete {
+  opacity: 1;
+}
+
+.library li button.row-delete:hover:not(:disabled) {
+  color: var(--error);
 }
 
 .library li button {
@@ -493,7 +520,68 @@ button.icon {
   outline-offset: -2px;
 }
 
-/* An entry shown in the main pane. */
+/* An entry shown in the main pane: its heading, with the trash button at the
+   end of the row. */
+.entry-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.entry-head button.icon {
+  padding: 4px 6px;
+  color: var(--muted);
+}
+
+.entry-head button.icon:hover:not(:disabled) {
+  color: var(--error);
+}
+
+/* The confirmation before a recording goes to the Trash. */
+.confirm {
+  margin: auto;
+  padding: 16px;
+  width: min(380px, calc(100vw - 32px));
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 30%);
+}
+
+.confirm::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.confirm h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.confirm p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.confirm-label {
+  font-weight: 600;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+button.danger {
+  color: var(--accent-text);
+  background: var(--error);
+  border-color: var(--error);
+}
+
 .entry-heading {
   flex-shrink: 0;
   margin: 0;

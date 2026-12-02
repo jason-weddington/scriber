@@ -543,6 +543,11 @@ mod tests {
             "name"
         );
         assert_eq!(Action::UndoLearn.to_string(), "undo learning", "undo name");
+        assert_eq!(
+            Action::DeleteEntry.to_string(),
+            "delete the recording",
+            "delete name"
+        );
         assert_eq!(Action::Accept.to_string(), "accept", "accept name");
     }
 

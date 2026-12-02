@@ -264,7 +264,7 @@ test('each phase lists its controls in order, with the primary first and Discard
 test('New is the primary button only in a fresh window', async ({ page }) => {
   await open(page, { library: '1' });
   await expect(button(page, 'New')).toHaveClass(/primary/);
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toBeVisible();
   await expect(button(page, 'New')).not.toHaveClass(/primary/);
   await press(page, 'New');

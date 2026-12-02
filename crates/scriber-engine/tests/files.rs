@@ -40,4 +40,33 @@ mod tests {
         assert_eq!(d.list("new"), Ok(vec![]), "a missing folder lists empty");
         assert!(tmp.path().join("new").is_dir(), "and is made");
     }
+
+    fn refuse(_path: &std::path::Path) -> Result<(), scriber_engine::PortError> {
+        Err(scriber_engine::PortError("refused".to_string()))
+    }
+
+    fn remove(path: &std::path::Path) -> Result<(), scriber_engine::PortError> {
+        std::fs::remove_dir_all(path).map_err(|e| scriber_engine::PortError(e.to_string()))
+    }
+
+    #[test]
+    fn a_folder_is_trashed_by_the_trash_given() {
+        let tmp = TempDir::new().unwrap();
+        let d = DataDir::with_trash(tmp.path().to_path_buf(), remove);
+        d.write("library/x/a.txt", b"x").unwrap();
+        d.trash("library/x").unwrap();
+        assert!(!tmp.path().join("library/x").exists(), "gone");
+        assert!(d.trash("library/x").is_err(), "a missing folder is refused");
+        d.write("library/y.txt", b"y").unwrap();
+        assert!(d.trash("library/y.txt").is_err(), "a file is refused");
+        assert!(tmp.path().join("library/y.txt").exists(), "and kept");
+        d.write("library/z/a.txt", b"z").unwrap();
+        let refusing = DataDir::with_trash(tmp.path().to_path_buf(), refuse);
+        assert_eq!(
+            refusing.trash("library/z"),
+            Err(scriber_engine::PortError("refused".to_string())),
+            "the Trash's refusal"
+        );
+        assert!(tmp.path().join("library/z/a.txt").exists(), "and kept");
+    }
 }

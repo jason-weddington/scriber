@@ -5,7 +5,7 @@
   // actions. Patterns: docs/tauri-design-notes.md. The library drawer on the
   // left lists past dictations; selecting one shows it in place of the
   // recorder until New.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
 
   import {
     act,
@@ -17,6 +17,7 @@
     inputDevices,
     isWebBackend,
     libraryCopy,
+    libraryDelete,
     libraryGet,
     libraryList,
     learnedVocabularyOpen,
@@ -46,12 +47,16 @@
     bars,
     barCount,
     controlsFor,
+    COPIED_MS,
+    COPIED_NOTICE,
+    NEW_TITLE,
     DEFAULT_PAUSE_SHORTCUT,
     DEFAULT_TOGGLE_SHORTCUT,
     downloadText,
     formatElapsed,
     percent,
     pushLevel,
+    rowSummary,
     shortcut,
     opensSettings,
     SETTINGS_SHORTCUT,
@@ -60,12 +65,14 @@
     statusAlert,
     statusLine,
   } from './lib/format';
+  import ConfirmDelete from './lib/ConfirmDelete.svelte';
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
   import LibraryDrawer from './lib/LibraryDrawer.svelte';
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
-  import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
+  import TrashIcon from './lib/TrashIcon.svelte';
+  import type { Action, DeleteTarget, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -129,6 +136,15 @@
   let entry = $state<{ id: string; title: string; transcript: string | null } | null>(null);
   let entryError = $state<string | null>(null);
   let entryCopied = $state(false);
+  let entryCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  // The recording the confirmation asks about, and whether its move to the
+  // Trash is in flight.
+  let deleteTarget = $state<DeleteTarget | null>(null);
+  let deleting = $state(false);
+  // Whether the status row still shows "Copied to the clipboard." (it lets go
+  // after COPIED_MS; a new copy shows it again).
+  let copiedShown = $state(true);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
   const webBackend = isWebBackend();
   let webUi = $state<WebUiState>(INITIAL_WEB_UI_STATE);
@@ -171,7 +187,23 @@
   const displaySnapshot = $derived(
     snapshot === null ? null : webBackend ? projectWebSnapshot(snapshot, webUi) : snapshot,
   );
-  const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot));
+  const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot, copiedShown));
+  // A primitive, so the effect below runs when the notice changes, not on
+  // every snapshot that carries the same one.
+  const notice = $derived(displaySnapshot?.notice ?? null);
+
+  /** Shows "Copied to the clipboard." in the status row for COPIED_MS. */
+  function flashCopied(): void {
+    clearTimeout(copiedTimer);
+    copiedShown = true;
+    copiedTimer = setTimeout(() => {
+      copiedShown = false;
+    }, COPIED_MS);
+  }
+
+  $effect(() => {
+    if (notice === COPIED_NOTICE) untrack(flashCopied);
+  });
   const alert = $derived(snapshot === null ? null : statusAlert(snapshot, actionError));
   const latest = $derived(levels.at(-1) ?? 0);
 
@@ -523,6 +555,42 @@
     void select(chosen);
   }
 
+  /** Asks before entry `id` goes to the Trash, naming it by its summary (or `fallback`). */
+  function askDelete(id: string, fallback: string): void {
+    deleteTarget = { id, label: rowSummary(entries.find((e) => e.id === id)?.summary ?? fallback) };
+  }
+
+  function deleteFromDrawer(chosen: LibraryEntry): void {
+    askDelete(chosen.id, chosen.title);
+  }
+
+  function deleteConfirmed(id: string): void {
+    void confirmDelete(id);
+  }
+
+  /** Moves entry `id` to the Trash; the shown entry goes back to the recorder. */
+  async function confirmDelete(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    deleting = true;
+    try {
+      const next = await libraryDelete(id);
+      if (gen !== sessionGeneration) return;
+      accept(next);
+      if (showing(id)) {
+        entry = null;
+        entryError = null;
+        entryCopied = false;
+      }
+    } catch (e) {
+      if (gen !== sessionGeneration) return;
+      if (entry !== null) entryError = errorText(e);
+      else actionError = errorText(e);
+    } finally {
+      deleting = false;
+      deleteTarget = null;
+    }
+  }
+
   async function copyEntry(id: string): Promise<boolean> {
     const gen = sessionGeneration;
     const req = entryRequest;
@@ -532,6 +600,10 @@
       if (gen !== sessionGeneration || req !== entryRequest || !showing(id)) return false;
       entryError = null;
       entryCopied = true;
+      clearTimeout(entryCopiedTimer);
+      entryCopiedTimer = setTimeout(() => {
+        entryCopied = false;
+      }, COPIED_MS);
       return true;
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(id)) {
@@ -839,6 +911,7 @@
       if (gen === sessionGeneration) {
         accept(next);
         actionError = null;
+        if (action === 'copy' && next.notice === COPIED_NOTICE) flashCopied();
       }
       return true;
     } catch (e) {
@@ -980,7 +1053,21 @@
        its controls before the band's; the grid shows the band on top. -->
   <main>
     {#if entry !== null}
-      <h2 class="entry-heading">{entry.title}</h2>
+      <div class="entry-head">
+        <h2 class="entry-heading">{entry.title}</h2>
+        <button
+          type="button"
+          class="icon quiet"
+          aria-label="Move to Trash"
+          title="Move to Trash"
+          disabled={deleting}
+          onclick={() => {
+            if (entry !== null) askDelete(entry.id, entry.title);
+          }}
+        >
+          <TrashIcon />
+        </button>
+      </div>
       {#if entry.transcript !== null}
         <div class="transcript">
           <label for="entry-transcript">Transcript</label>
@@ -1120,6 +1207,8 @@
     error={libraryError}
     width={settings.libraryWidth}
     onselect={pick}
+    ondelete={deleteFromDrawer}
+    {deleting}
     onresize={resizeLibrary}
     onresizeend={saveLibraryWidth}
   />
@@ -1160,10 +1249,16 @@
     {/if}
     <button
       type="button"
+      class="icon"
       class:primary={snapshot?.phase === 'idle' && entry === null && !webNeedsRecovery}
+      aria-label="New"
+      title={NEW_TITLE}
       onclick={newPressed}
       disabled={entry === null && !can('new')} aria-keyshortcuts={SHORTCUTS.new?.aria}>
-      New<kbd aria-hidden="true">{SHORTCUTS.new?.hint}</kbd>
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+        <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" d="M7.5 2.5H4A1.5 1.5 0 0 0 2.5 4v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8.5" />
+        <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M11.6 2.1l2.3 2.3-5.6 5.6-2.9.6.6-2.9z" />
+      </svg>
     </button>
     <button
       type="button"
@@ -1209,6 +1304,15 @@
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
     onclose={settingsClosed}
+  />
+
+  <ConfirmDelete
+    target={deleteTarget}
+    busy={deleting}
+    onconfirm={deleteConfirmed}
+    oncancel={() => {
+      deleteTarget = null;
+    }}
   />
 
   {#if webBackend}

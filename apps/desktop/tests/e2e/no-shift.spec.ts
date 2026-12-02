@@ -178,7 +178,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         test('entry copy failure', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page, { fail: 'library_copy', library: '1' });
-          await page.locator('#library li').first().getByRole('button').click();
+          await page.locator('#library li').first().getByRole('button').first().click();
           await expectNoShift(page, page.locator('#entry-transcript'), async () => {
             await press(page, 'Copy');
             await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_copy');

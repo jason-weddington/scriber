@@ -106,6 +106,7 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   accept: 'accept',
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
+  deleteEntry: 'delete the recording',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */
@@ -152,6 +153,21 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
         expect(Object.keys(s.download).sort()).toEqual(Object.keys(shapes.snapshotDownloading?.download ?? {}).sort());
       }
     }
+  });
+
+  test('deleteEntry, legal in every phase, moves one entry and bumps the library like the core', async () => {
+    const mock = new Mock('?library=2');
+    const [first, second] = await mock.libraryList();
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('deleteEntry', first?.id ?? '');
+    expect(after.phase, 'still recording').toBe('recording');
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'the core bumps twice').toBe(before.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.id), 'the other stays').toEqual([second?.id]);
+    await expect(mock.act('deleteEntry', first?.id ?? ''), 'gone').rejects.toThrow(NOT_IN_LIBRARY);
+    await expect(mock.act('deleteEntry', '../segments'), 'not an id').rejects.toThrow(NOT_IN_LIBRARY);
   });
 
   test('a library entry and the settings have the fixture keys and types', async () => {

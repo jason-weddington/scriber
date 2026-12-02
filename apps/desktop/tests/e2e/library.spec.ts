@@ -106,8 +106,8 @@ test('selecting an entry shows its transcript read-only, Copy copies it, New goe
   await open(page, { library: '3' });
   await expect(rows(page)).toHaveCount(3);
   await expect(rows(page).locator('.entry-time')).toHaveText(['9:00 AM', '8:59 AM', '8:58 AM']);
-  await rows(page).nth(1).getByRole('button').click();
-  await expect(rows(page).nth(1).getByRole('button')).toHaveAttribute('aria-current', 'true');
+  await rows(page).nth(1).getByRole('button').first().click();
+  await expect(rows(page).nth(1).getByRole('button').first()).toHaveAttribute('aria-current', 'true');
   await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 08:59:00');
   const transcript = page.getByRole('textbox', { name: 'Transcript' });
   await expect(transcript).toHaveValue('This is preloaded recording number 2.');
@@ -116,19 +116,19 @@ test('selecting an entry shows its transcript read-only, Copy copies it, New goe
   await press(page, 'Copy');
   await expect(page.locator('.entry-status')).toHaveText('Copied to the clipboard.');
   expect(await copied(page)).toEqual(['This is preloaded recording number 2.']);
-  await rows(page).first().getByRole('button').click();
+  await rows(page).first().getByRole('button').first().click();
   await expect(transcript).toHaveValue('This is preloaded recording number 1.');
   await expect(page.locator('.entry-status')).toHaveText('');
   await press(page, 'New');
   await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0);
   await expect(status(page)).toHaveText('Click Record and start talking.');
-  await expect(rows(page).first().getByRole('button')).not.toHaveAttribute('aria-current');
+  await expect(rows(page).first().getByRole('button').first()).not.toHaveAttribute('aria-current');
 });
 
 test('New from an entry only goes back when the session cannot start anew', async ({ page }) => {
   await open(page, { library: '1' });
   await press(page, 'New', 'Record');
-  await rows(page).first().getByRole('button').click();
+  await rows(page).first().getByRole('button').first().click();
   await expect(button(page, 'New')).toBeEnabled();
   await page.keyboard.press('Meta+n');
   await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0);
@@ -186,14 +186,14 @@ test('a library that cannot be read says why in the drawer', async ({ page }) =>
 
 test('an entry that cannot be read says why in the pane', async ({ page }) => {
   await open(page, { fail: 'library_get', library: '1' });
-  await rows(page).first().getByRole('button').click();
+  await rows(page).first().getByRole('button').first().click();
   await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_get');
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveCount(0);
 });
 
 test('a copy that fails says why in the entry view', async ({ page }) => {
   await open(page, { fail: 'library_copy', library: '1' });
-  await rows(page).first().getByRole('button').click();
+  await rows(page).first().getByRole('button').first().click();
   await press(page, 'Copy');
   await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_copy');
   await expect(page.locator('.entry-status')).toHaveText('');
@@ -227,18 +227,142 @@ test('settings that cannot be read leave the defaults, silently', async ({ page 
 test('the check resets when another entry is shown', async ({ page }) => {
   await open(page, { library: '2' });
   const rows = page.locator('#library li');
-  await rows.nth(0).getByRole('button').click();
+  await rows.nth(0).getByRole('button').first().click();
   await press(page, 'Copy');
   await expect(page.locator('button.copy.copied')).toBeVisible();
-  await rows.nth(1).getByRole('button').click();
+  await rows.nth(1).getByRole('button').first().click();
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 2.');
   await expect(page.locator('button.copy.copied')).toHaveCount(0);
 });
 
 test('a failed entry copy shows no check', async ({ page }) => {
   await open(page, { fail: 'library_copy', library: '1' });
-  await page.locator('#library li').nth(0).getByRole('button').click();
+  await page.locator('#library li').nth(0).getByRole('button').first().click();
   await press(page, 'Copy');
   await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_copy');
   await expect(page.locator('button.copy.copied')).toHaveCount(0);
+});
+
+// ---- deleting a recording -----------------------------------------------------
+
+function confirmation(page: Page) {
+  return page.getByRole('dialog', { name: 'Move this recording to the Trash?' });
+}
+
+async function acts(page: Page): Promise<string[]> {
+  return page.evaluate(() => [...(window.__mockBridge?.acts ?? [])]);
+}
+
+test("a row's trash button asks first, and Cancel keeps the recording", async ({ page }) => {
+  await open(page, { library: '2' });
+  const trash = rows(page).first().getByRole('button', { name: 'Move to Trash' });
+  await expect(trash).toHaveAttribute('title', 'Move to Trash');
+  await expect(trash).toHaveCSS('opacity', '0');
+  await rows(page).first().hover();
+  await expect(trash).toHaveCSS('opacity', '1');
+  await trash.click();
+  await expect(confirmation(page)).toBeVisible();
+  await expect(confirmation(page)).toContainText('“Preloaded recording number 1.” goes to the Trash');
+  await expect(confirmation(page).getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await confirmation(page).getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirmation(page)).toBeHidden();
+  await expect(trash).toBeFocused();
+  await trash.click();
+  await page.keyboard.press('Escape');
+  await expect(confirmation(page)).toBeHidden();
+  await expect(rows(page)).toHaveCount(2);
+  expect(await acts(page)).toEqual([]);
+});
+
+test('Move to Trash deletes the row and nothing else', async ({ page }) => {
+  await open(page, { library: '3' });
+  await rows(page).nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(confirmation(page)).toBeHidden();
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).locator('.entry-time')).toHaveText(['9:00 AM', '8:58 AM']);
+  await expect(status(page)).toHaveText('Click New to start a dictation.');
+  expect(await acts(page)).toEqual(['deleteEntry']);
+});
+
+test('the trash button on a shown entry deletes it and goes back to the recorder', async ({ page }) => {
+  await open(page, { library: '2' });
+  await rows(page).first().getByRole('button').first().click();
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+  const rowTrash = rows(page).first().getByRole('button', { name: 'Move to Trash' });
+  await expect(rowTrash).toHaveCSS('opacity', '1');
+  await page.getByRole('main').getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(confirmation(page)).toContainText('“Preloaded recording number 1.” goes to the Trash');
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(page.getByRole('heading', { level: 2 })).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page).locator('.entry-time')).toHaveText(['8:59 AM']);
+});
+
+test('deleting another entry keeps the one shown', async ({ page }) => {
+  await open(page, { library: '2' });
+  await rows(page).first().getByRole('button').first().click();
+  await rows(page).nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+});
+
+test('every trash button waits while a move is in flight', async ({ page }) => {
+  await open(page, { library: '2' });
+  await hold(page, 'dictation_act');
+  await rows(page).first().getByRole('button', { name: 'Move to Trash' }).click();
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(confirmation(page).getByRole('button', { name: 'Move to Trash' })).toBeDisabled();
+  await expect(confirmation(page).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(confirmation(page)).toBeVisible();
+  await expect(rows(page).nth(1).getByRole('button', { name: 'Move to Trash' })).toBeDisabled();
+  await release(page, 'dictation_act');
+  await expect(confirmation(page)).toBeHidden();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page).first().getByRole('button', { name: 'Move to Trash' })).toBeEnabled();
+});
+
+test('a delete that fails says why and keeps the row', async ({ page }) => {
+  await open(page, { fail: 'deleteEntry', library: '1' });
+  await press(page, 'New');
+  await rows(page).first().getByRole('button', { name: 'Move to Trash' }).click();
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: deleteEntry');
+  await expect(rows(page)).toHaveCount(1);
+});
+
+test('a delete that fails on a shown entry says why in its pane', async ({ page }) => {
+  await open(page, { fail: 'deleteEntry', library: '1' });
+  await rows(page).first().getByRole('button').first().click();
+  await page.getByRole('main').getByRole('button', { name: 'Move to Trash' }).click();
+  await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
+  await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: deleteEntry');
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+});
+
+test('every row and its trash button stay reachable in a long library', async ({ page }) => {
+  await open(page, { library: '40' });
+  await expectEveryItemReachable(page.locator('#library li button.row-delete'));
+});
+
+// ---- the copied message lets go ------------------------------------------------
+
+test('Copied to the clipboard leaves the status row after a moment', async ({ page }) => {
+  await open(page);
+  await press(page, 'New', 'Record', 'Done');
+  await expect(status(page)).toHaveText('Copied to the clipboard.');
+  await expect(status(page)).toHaveText('The transcript is ready.', { timeout: 6000 });
+  await press(page, 'Copy');
+  await expect(status(page)).toHaveText('Copied to the clipboard.');
+  await expect(status(page)).toHaveText('The transcript is ready.', { timeout: 6000 });
+});
+
+test("an entry's Copied to the clipboard leaves after a moment", async ({ page }) => {
+  await open(page, { library: '1' });
+  await rows(page).first().getByRole('button').first().click();
+  await press(page, 'Copy');
+  await expect(page.locator('.entry-status')).toHaveText('Copied to the clipboard.');
+  await expect(page.locator('.entry-status')).toHaveText('', { timeout: 6000 });
 });

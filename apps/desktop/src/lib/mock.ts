@@ -128,6 +128,7 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   accept: 'accept',
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
+  deleteEntry: 'delete the recording',
 };
 
 /** The core's legal actions per phase. */
@@ -953,6 +954,7 @@ export class Mock {
       void this.download();
       return this.snapshot();
     }
+    if (action === 'deleteEntry') return this.deleteEntry(text);
     if (!LEGAL[this.phase].includes(action)) throw new Error(refusal(action, this.phase));
     const closed: number[] = [];
     switch (action) {
@@ -1171,6 +1173,21 @@ export class Mock {
       this.notice = COPIED;
     }
     if (this.text !== '') this.archive();
+  }
+
+  /**
+   * The core's deleteEntry, legal in every phase: the entry goes to the Trash
+   * and the library revision grows (the core bumps the revision twice: once
+   * for the library, once for the action). An id the library does not list
+   * is refused.
+   */
+  private deleteEntry(id: string): Snapshot {
+    const at = this.entries.findIndex((e) => e.id === id);
+    if (at < 0) throw new Error(NOT_IN_LIBRARY);
+    this.entries.splice(at, 1);
+    this.libraryRevision += 1;
+    this.revision += 2;
+    return this.snapshot();
   }
 
   /** The core's archive: a new entry titled by the session's start, with the excerpt; then the summary. */

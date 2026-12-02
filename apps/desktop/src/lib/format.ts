@@ -88,11 +88,26 @@ export function statusText(s: Snapshot): string {
   }
 }
 
-/** The status row's text: the status, plus what a Copy learned. No layout shift: see AGENTS.md. */
-export function statusLine(s: Snapshot): string {
-  return s.phase === 'finished' && s.learned.length > 0
-    ? `${statusText(s)} Learned: ${s.learned.join(', ')}.`
-    : statusText(s);
+/** The New button's tooltip: it is an icon, so its name and shortcut live here. */
+export const NEW_TITLE = 'New (⌘N)';
+
+/** The core's notice after a successful copy (`dictation::COPIED`). */
+export const COPIED_NOTICE = 'Copied to the clipboard.';
+
+/** How long "Copied to the clipboard." stays in a status row, in ms. */
+export const COPIED_MS = 2500;
+
+/**
+ * The status row's text: the status, plus what a Copy learned. With
+ * `copiedShown` false the bare copied notice has had its moment, so the row
+ * says what it would without it (a notice with more to say, such as a keep
+ * failure, stays). No layout shift: see AGENTS.md.
+ */
+export function statusLine(s: Snapshot, copiedShown = true): string {
+  const shown = !copiedShown && s.notice === COPIED_NOTICE ? { ...s, notice: null } : s;
+  return shown.phase === 'finished' && shown.learned.length > 0
+    ? `${statusText(shown)} Learned: ${shown.learned.join(', ')}.`
+    : statusText(shown);
 }
 
 /** The alert the status row shows instead of the status text, if any. */

@@ -1,7 +1,9 @@
 <script lang="ts">
   // The recording library: past dictations, newest first, grouped by day.
   // Each row leads with its summary (up to two lines) and the local time
-  // beneath it. Selecting one shows it in the main pane. The drawer's right
+  // beneath it. Selecting one shows it in the main pane; the small trash
+  // button at its top right (shown on hover, focus or selection) asks to move
+  // it to the Trash. The drawer's right
   // edge is a handle: drag it, or use the arrow keys, to resize.
   import {
     clampLibraryWidth,
@@ -12,6 +14,7 @@
     rowSummary,
     timeLabel,
   } from './format';
+  import TrashIcon from './TrashIcon.svelte';
   import type { LibraryEntry } from './types';
 
   interface Props {
@@ -21,13 +24,17 @@
     error: string | null;
     width: number;
     onselect: (entry: LibraryEntry) => void;
+    /** The entry whose trash button was pressed (the window asks first). */
+    ondelete: (entry: LibraryEntry) => void;
+    /** Whether a move to the Trash is in flight (every trash button waits). */
+    deleting: boolean;
     /** The width changed (live, not saved). */
     onresize: (width: number) => void;
     /** A drag or key press ended with a new width (save it). */
     onresizeend: () => void;
   }
 
-  const { entries, open, selected, error, width, onselect, onresize, onresizeend }: Props = $props();
+  const { entries, open, selected, error, width, onselect, ondelete, deleting, onresize, onresizeend }: Props = $props();
 
   // The day groups relabel when the clock passes midnight: `tick` moves every
   // minute, and any change to `entries` re-reads the clock too.
@@ -121,6 +128,18 @@
             >
               <span class="entry-summary">{rowSummary(entry.summary)}</span>
               <span class="entry-time">{timeLabel(entry.title)}</span>
+            </button>
+            <button
+              type="button"
+              class="icon quiet row-delete"
+              aria-label="Move to Trash"
+              title="Move to Trash"
+              disabled={deleting}
+              onclick={() => {
+                ondelete(entry);
+              }}
+            >
+              <TrashIcon />
             </button>
           </li>
         {/each}

@@ -69,6 +69,9 @@ pub enum Action {
     /// Forget the terms the last Copy learned, restoring the learned list
     /// as it was before it.
     UndoLearn,
+    /// Move the library entry whose id is the action's text to the Trash.
+    /// Legal in every phase: an entry is apart from the session.
+    DeleteEntry,
 }
 
 impl fmt::Display for Action {
@@ -85,6 +88,7 @@ impl fmt::Display for Action {
             Self::Accept => "accept",
             Self::DownloadModel => "download the speech model",
             Self::UndoLearn => "undo learning",
+            Self::DeleteEntry => "delete the recording",
         })
     }
 }

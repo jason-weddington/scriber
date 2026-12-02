@@ -374,6 +374,21 @@ pub fn list(files: &dyn Files) -> Vec<LibraryEntry> {
     entries
 }
 
+/// Moves entry `id`'s folder to the Trash. Only an entry [`list`] shows is
+/// moved: `false`, touching nothing, when `id` is not a valid id or its
+/// entry.json is missing or invalid.
+///
+/// # Errors
+///
+/// The folder cannot be moved.
+pub(crate) fn trash(files: &dyn Files, id: &str) -> Result<bool, PortError> {
+    if !valid_id(id) || read_entry(files, id).is_none() {
+        return Ok(false);
+    }
+    files.trash(&format!("{LIBRARY}/{id}"))?;
+    Ok(true)
+}
+
 /// Entry `id`'s transcript, or `None` when it is not in the library.
 #[must_use]
 pub fn transcript(files: &dyn Files, id: &str) -> Option<String> {

@@ -84,7 +84,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('a library entry just copied', async ({ page }) => {
       await keepCheck(page);
       await open(page, { library: '3' });
-      await page.locator('#library li').nth(1).getByRole('button').click();
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
       const before = await droppedTimers(page);
       await press(page, 'Copy');
       await expect(page.locator('button.copy.copied')).toBeVisible();
@@ -228,7 +228,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the library grouped by day at the narrowest width', async ({ page }) => {
       await page.clock.setFixedTime(Date.UTC(2026, 9, 27, 12));
       await open(page, { library: '3', libraryWidth: '110' });
-      await page.locator('#library li').nth(1).getByRole('button').click();
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
       await expectNoViolations(page);
     });
 
@@ -240,8 +240,24 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
     test('a library entry selected', async ({ page }) => {
       await open(page, { library: '3' });
-      await page.locator('#library li').nth(1).getByRole('button').click();
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
       await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 2.');
+      await expectNoViolations(page);
+    });
+
+    test('the delete confirmation open', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).hover();
+      await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+      await expect(page.getByRole('dialog', { name: 'Move this recording to the Trash?' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('a library entry shown, its row hovered', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.locator('#library li').nth(0).hover();
+      await expect(page.getByRole('main').getByRole('button', { name: 'Move to Trash' })).toBeVisible();
       await expectNoViolations(page);
     });
 

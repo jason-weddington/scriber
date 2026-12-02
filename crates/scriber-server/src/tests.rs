@@ -1337,6 +1337,7 @@ fn wire_and_bridge_fixtures_and_enum_values_pinned() {
         (Action::Accept, "accept"),
         (Action::DownloadModel, "downloadModel"),
         (Action::UndoLearn, "undoLearn"),
+        (Action::DeleteEntry, "deleteEntry"),
     ] {
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -1490,6 +1491,30 @@ async fn rpc_fixed_values_unavailable_and_real_library() {
     assert_eq!(
         miss_copy["err"], "That recording is no longer in the library.",
         "missing entry error on library_copy"
+    );
+    let (delete_rep, _) = client
+        .call(
+            19,
+            "dictation_act",
+            json!({ "action": "deleteEntry", "text": entry_id }),
+        )
+        .await;
+    assert!(
+        delete_rep["ok"]["libraryRevision"].is_u64(),
+        "deleteEntry answers with a snapshot: {delete_rep}"
+    );
+    let (relisted, _) = client.call(20, "library_list", json!({})).await;
+    assert_eq!(relisted["ok"], json!([]), "the deleted entry is not listed");
+    let (miss_delete, _) = client
+        .call(
+            21,
+            "dictation_act",
+            json!({ "action": "deleteEntry", "text": entry_id }),
+        )
+        .await;
+    assert_eq!(
+        miss_delete["err"], "That recording is no longer in the library.",
+        "missing entry error on deleteEntry"
     );
 
     drop(client);
@@ -2845,6 +2870,7 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::Accept, "accept"),
         (Action::DownloadModel, "downloadModel"),
         (Action::UndoLearn, "undoLearn"),
+        (Action::DeleteEntry, "deleteEntry"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
     }

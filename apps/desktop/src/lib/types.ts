@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -96,4 +96,10 @@ export interface InputDevices {
   defaultDevice: string | null;
   /** Every other input device's name, sorted case-insensitively. */
   others: string[];
+}
+
+/** A recording the window asks about before it goes to the Trash: its id and the words that name it. */
+export interface DeleteTarget {
+  id: string;
+  label: string;
 }

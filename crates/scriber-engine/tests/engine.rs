@@ -1588,6 +1588,7 @@ mod tests {
                 summarizer: Box::new(sum),
                 cleaner: Box::new(cln),
                 warmer: Arc::new(warm),
+                trash: crate::common::test_trash,
             },
             Arc::new(move |ev| {
                 if let Event::State(s) = ev
@@ -1736,6 +1737,124 @@ mod tests {
             )))),
             "refused"
         );
+    }
+
+    #[test]
+    fn library_delete_moves_an_entry_to_the_trash_and_relists() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let _recording = engine.record().unwrap();
+        let _text = engine.stop_and_wait(PATIENCE).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        engine.library_delete("20261026-140309").unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 3).unwrap();
+        assert_eq!(
+            scriber_engine::Snapshot {
+                revision: summarized.revision,
+                library_revision: summarized.library_revision,
+                ..relisted.clone()
+            },
+            summarized,
+            "only the revisions move"
+        );
+        assert_eq!(engine.library(), [], "no longer listed");
+        assert!(
+            dir.path()
+                .join("Trash/20261026-140309/transcript.txt")
+                .exists(),
+            "in the Trash, whole"
+        );
+        assert!(
+            !dir.path().join("library/20261026-140309").exists(),
+            "gone from the library"
+        );
+        assert_eq!(
+            engine.library_delete("20261026-140309"),
+            Err(EngineError::NotInLibrary),
+            "a second delete"
+        );
+    }
+
+    #[test]
+    fn library_delete_refuses_what_the_library_does_not_list() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        write(&dir, "segments/entry.json", b"{}");
+        write(
+            &dir,
+            "library/20261026-090000/transcript.txt",
+            b"no entry.json",
+        );
+        for id in ["../segments", "20261026-090000", "20261026-140309"] {
+            assert_eq!(
+                engine.library_delete(id),
+                Err(EngineError::NotInLibrary),
+                "{id}"
+            );
+        }
+        assert!(
+            dir.path()
+                .join("library/20261026-090000/transcript.txt")
+                .exists(),
+            "kept"
+        );
+        assert!(!dir.path().join("Trash").exists(), "nothing trashed");
+    }
+
+    #[test]
+    fn library_delete_with_the_library_off_or_shut_down_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        write(
+            &dir,
+            "library/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"kept"}"#,
+        );
+        let (engine, _rx) = fakes.open(config(&dir));
+        assert_eq!(
+            engine.library_delete("20261026-090000"),
+            Err(EngineError::NotInLibrary),
+            "library off"
+        );
+        let _off = engine.shutdown();
+        let (on, _on_rx) = fakes.open(library_config(&dir));
+        let _report = on.shutdown();
+        assert_eq!(
+            on.library_delete("20261026-090000"),
+            Err(EngineError::ShutDown),
+            "shut down"
+        );
+        assert!(
+            dir.path()
+                .join("library/20261026-090000/entry.json")
+                .exists(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_library_delete_the_trash_refuses_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes {
+            trash_broken: true,
+            ..Fakes::default()
+        };
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        write(
+            &dir,
+            "library/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"kept"}"#,
+        );
+        assert_eq!(
+            engine.library_delete("20261026-090000"),
+            Err(EngineError::Refused(DictationError::Trash(PortError(
+                "the Trash is unavailable".to_string()
+            )))),
+            "refused"
+        );
+        assert_eq!(engine.library().len(), 1, "still listed");
     }
 
     /// The default glossary's absolute path in `dir`.
@@ -4600,6 +4719,7 @@ mod tests {
                 summarizer: Box::new(summarizer),
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
+                trash: crate::common::test_trash,
             },
             events_cb,
         );

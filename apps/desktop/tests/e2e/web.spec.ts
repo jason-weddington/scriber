@@ -2356,7 +2356,7 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     await installClipboardHarness(page, 'hold');
     await openWeb(page, server.url);
 
-    await page.locator('#library li').first().getByRole('button').click();
+    await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.locator('#entry-transcript')).toHaveValue('Library entry transcript.');
 
     // Click Copy while clipboard write is held -> success MUST wait until write resolves.
@@ -3455,7 +3455,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
       }
       return false;
     });
-    await page.locator('#library li').first().getByRole('button').click();
+    await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-11-22 10:00:00');
     await expect.poll(() => releaseStaleEntryA !== null).toBe(true);
 
@@ -3510,7 +3510,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     await expect(status(page)).toHaveText('Click New to start a dictation.');
     await expect(page.getByText('Summary from Server B')).toBeVisible();
     await expect(page.getByText('Summary from Server A')).toHaveCount(0);
-    await page.locator('#library li').first().getByRole('button').click();
+    await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.locator('#entry-transcript')).toHaveValue('Transcript from Server B.');
   } finally {
     await serverA.close();

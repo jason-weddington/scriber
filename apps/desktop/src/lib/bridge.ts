@@ -167,6 +167,15 @@ export async function act(action: Action, text = ''): Promise<Snapshot> {
   return invoke<Snapshot>('dictation_act', { action, text });
 }
 
+/**
+ * Moves library entry `id` to the Trash: `dictation_act` with `deleteEntry`
+ * and the id as its text. Answers with the snapshot, whose `libraryRevision`
+ * has grown so the drawer lists the library again.
+ */
+export async function libraryDelete(id: string): Promise<Snapshot> {
+  return act('deleteEntry', id);
+}
+
 /** The recording library, newest first. */
 export async function libraryList(): Promise<LibraryEntry[]> {
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryList();

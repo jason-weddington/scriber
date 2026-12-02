@@ -204,6 +204,9 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_remove: Cell<bool>,
     pub(crate) fail_append: Cell<bool>,
     pub(crate) fail_rename: Cell<bool>,
+    pub(crate) fail_trash: Cell<bool>,
+    /// Folders moved to the Trash via [`Files::trash`], in order.
+    pub(crate) trashed: RefCell<Vec<String>>,
     /// Makes a write fail when its path ends with this.
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
@@ -323,6 +326,21 @@ impl Files for FakeFiles {
             .remove(from)
             .ok_or_else(|| PortError("no such file".to_string()))?;
         let _: Option<_> = files.insert(to.to_string(), bytes);
+        Ok(())
+    }
+
+    fn trash(&self, folder: &str) -> Result<(), PortError> {
+        if self.fail_trash.get() {
+            return Err(PortError("the Trash is unavailable".to_string()));
+        }
+        let prefix = format!("{folder}/");
+        let mut files = self.files.borrow_mut();
+        let before = files.len();
+        files.retain(|path, _| !path.starts_with(&prefix));
+        if files.len() == before {
+            return Err(PortError("no such folder".to_string()));
+        }
+        self.trashed.borrow_mut().push(folder.to_string());
         Ok(())
     }
 }

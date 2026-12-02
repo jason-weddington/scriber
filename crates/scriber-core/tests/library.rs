@@ -8,11 +8,11 @@ mod common;
 #[cfg(test)]
 mod tests {
     use scriber_core::audio::decode_wav;
-    use scriber_core::dictation::{Dictation, Job};
+    use scriber_core::dictation::{Dictation, DictationError, Job};
     use scriber_core::library::{
         base_id, clean_summary, entry_path, excerpt, list, title, transcript, valid_id,
     };
-    use scriber_core::model::{LibraryEntry, Phase, Snapshot};
+    use scriber_core::model::{Action, LibraryEntry, Phase, Snapshot};
     use scriber_core::ports::{Files as _, Library, LocalTime, Ports};
     use serde_json::{Value, json};
 
@@ -1130,5 +1130,154 @@ mod tests {
         }
         assert!(w.encoder.calls.borrow().is_empty(), "no encode");
         assert!(w.summarizer.transcripts.borrow().is_empty(), "no summary");
+    }
+
+    fn library_files(w: &World) -> Vec<String> {
+        w.files
+            .files
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with("library/"))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn deleting_moves_an_entry_to_the_trash() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.library_ports());
+        assert_eq!(d.delete_entry(ID, &w.library_ports()), Ok(()), "deleted");
+        assert_eq!(
+            *w.files.trashed.borrow(),
+            [format!("library/{ID}")],
+            "the folder"
+        );
+        assert_eq!(ids(&w), Vec::<String>::new(), "no longer listed");
+        assert_eq!(
+            library_files(&w),
+            Vec::<String>::new(),
+            "nothing left behind"
+        );
+        let s = d.snapshot(&w.library_ports());
+        assert_eq!(s.library_revision, before.library_revision + 1, "relisted");
+        assert_eq!(s.revision, before.revision + 1, "a new snapshot");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                library_revision: before.library_revision,
+                ..s
+            },
+            before,
+            "the session is untouched"
+        );
+    }
+
+    #[test]
+    fn only_a_listed_entry_is_deleted() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        put(
+            &w,
+            "library/20261026-150000/transcript.txt",
+            b"no entry.json",
+        );
+        put(&w, "segments/entry.json", b"{}");
+        let files = library_files(&w);
+        let before = d.snapshot(&w.library_ports());
+        for id in [
+            "../segments",
+            "segments",
+            "20261026-150000",
+            "20261026-160000",
+            "",
+        ] {
+            assert_eq!(
+                d.delete_entry(id, &w.library_ports()),
+                Err(DictationError::NotInLibrary),
+                "{id:?}"
+            );
+        }
+        assert!(w.files.trashed.borrow().is_empty(), "nothing trashed");
+        assert_eq!(library_files(&w), files, "nothing moved");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn with_the_library_off_nothing_is_deleted() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.ports());
+        assert_eq!(
+            d.delete_entry(ID, &w.ports()),
+            Err(DictationError::NotInLibrary),
+            "library off"
+        );
+        assert!(w.files.trashed.borrow().is_empty(), "nothing trashed");
+        assert_eq!(ids(&w), [ID], "still listed");
+        assert_eq!(d.snapshot(&w.ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn a_failed_trash_keeps_the_entry() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        w.files.fail_trash.set(true);
+        let before = d.snapshot(&w.library_ports());
+        let e = d.delete_entry(ID, &w.library_ports()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Could not move the recording to the Trash: the Trash is unavailable",
+            "the reason"
+        );
+        assert_eq!(ids(&w), [ID], "still listed");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn library_jobs_for_a_deleted_entry_leave_nothing_behind() {
+        let w = World::default();
+        let (mut d, encode, summary) = archived(&w);
+        assert_eq!(d.delete_entry(ID, &w.library_ports()), Ok(()), "deleted");
+        w.encoder.fail.set(true);
+        w.summarizer
+            .answers
+            .borrow_mut()
+            .push_back(Ok("A note.".to_string()));
+        let before = d.snapshot(&w.library_ports());
+        for job in [&encode, &summary] {
+            let s = d.complete(w.run_with(job, &w.library_ports()), &w.library_ports());
+            assert_eq!(s, before, "{job:?}: nothing changed");
+        }
+        assert_eq!(
+            library_files(&w),
+            Vec::<String>::new(),
+            "no folder made again"
+        );
+    }
+
+    #[test]
+    fn delete_entry_is_an_action_legal_while_recording() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let p = w.library_ports();
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let before = d.snapshot(&p);
+        let s = d.apply(Action::DeleteEntry, ID, &p).unwrap();
+        assert_eq!(s.phase, Phase::Recording, "still recording");
+        assert_eq!(s.library_revision, before.library_revision + 1, "relisted");
+        assert!(s.revision > before.revision, "a newer snapshot");
+        assert_eq!(ids(&w), Vec::<String>::new(), "deleted");
+        assert_eq!(
+            d.apply(Action::DeleteEntry, ID, &p),
+            Err(DictationError::NotInLibrary),
+            "gone"
+        );
+        assert_eq!(
+            DictationError::NotInLibrary.to_string(),
+            "That recording is no longer in the library.",
+            "the sentence"
+        );
     }
 }

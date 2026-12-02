@@ -35,6 +35,9 @@ import {
   shortcutGlyphs,
   statusText,
   statusLine,
+  COPIED_MS,
+  COPIED_NOTICE,
+  NEW_TITLE,
   statusAlert,
 } from '../../src/lib/format';
 import type { InputDevices, Phase, Snapshot } from '../../src/lib/types';
@@ -384,6 +387,20 @@ test('the status line adds what a Copy learned, only when finished', () => {
   expect(statusLine({ ...fin, learned: [] })).toBe('Copied to the clipboard.');
   const rec: Snapshot = { ...fin, phase: 'recording', notice: null };
   expect(statusLine(rec)).toBe(statusText(rec));
+});
+
+test('once the copied notice has had its moment the status line says what it would without it', () => {
+  const fin: Snapshot = { ...base, phase: 'finished', notice: COPIED_NOTICE, learned: ['tightbeam'] };
+  expect(COPIED_NOTICE).toBe('Copied to the clipboard.');
+  expect(COPIED_MS).toBe(2500);
+  expect(NEW_TITLE).toBe(`New (${String(SHORTCUTS.new?.hint)})`);
+  expect(statusLine(fin, true)).toBe('Copied to the clipboard. Learned: tightbeam.');
+  expect(statusLine(fin, false)).toBe('The transcript is ready. Learned: tightbeam.');
+  expect(statusLine({ ...fin, learned: [] }, false)).toBe('The transcript is ready.');
+  const more = { ...fin, notice: 'Copied to the clipboard. Could not keep troubleshooting audio: disk full.' };
+  expect(statusLine(more, false), 'a notice with more to say stays').toBe(`${more.notice} Learned: tightbeam.`);
+  const rec: Snapshot = { ...fin, phase: 'recording', notice: COPIED_NOTICE };
+  expect(statusLine(rec, false)).toBe('Recording. Pause to think, Done when you have said it all.');
 });
 
 test('the status alert: action error, then failure, then model error', () => {

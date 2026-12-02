@@ -5233,7 +5233,8 @@ mod tests {
             | Action::Copy
             | Action::Accept
             | Action::DownloadModel
-            | Action::UndoLearn => Phase::Idle,
+            | Action::UndoLearn
+            | Action::DeleteEntry => Phase::Idle,
         };
         assert_eq!(
             admitted.phase, want_phase,

@@ -6,17 +6,29 @@ use std::path::{Path, PathBuf};
 
 use scriber_core::ports::{Files, PortError, fail};
 
+/// Moves a folder (given as an absolute path) to a Trash.
+pub type TrashFolder = fn(&Path) -> Result<(), PortError>;
+
 /// The data folder at a root the consumer chooses; the layout inside it is
 /// [`scriber_core::store`]'s.
 pub struct DataDir {
     root: PathBuf,
+    trash: TrashFolder,
 }
 
 impl DataDir {
-    /// The data folder at `root`, which need not exist yet.
+    /// The data folder at `root`, which need not exist yet; a trashed folder
+    /// goes to the user's Trash.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self::with_trash(root, crate::trash::to_trash)
+    }
+
+    /// The data folder at `root`, moving a trashed folder with `trash`
+    /// instead of to the user's Trash (a test's stand-in, say).
+    #[must_use]
+    pub fn with_trash(root: PathBuf, trash: TrashFolder) -> Self {
+        Self { root, trash }
     }
 
     /// The folder's root.
@@ -56,5 +68,13 @@ impl Files for DataDir {
 
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError> {
         std::fs::rename(self.root.join(from), self.root.join(to)).map_err(fail)
+    }
+
+    fn trash(&self, folder: &str) -> Result<(), PortError> {
+        let path = self.root.join(folder);
+        if !path.is_dir() {
+            return Err(PortError("no such folder".to_string()));
+        }
+        (self.trash)(&path)
     }
 }

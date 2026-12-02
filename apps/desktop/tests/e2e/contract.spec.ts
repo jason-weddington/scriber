@@ -84,6 +84,7 @@ const CALLS: Call[] = [
   { fn: 'libraryList', args: [], command: 'library_list', sent: {} },
   { fn: 'libraryGet', args: ['20261026-140309'], command: 'library_get', sent: { id: '20261026-140309' } },
   { fn: 'libraryCopy', args: ['20261026-140309'], command: 'library_copy', sent: { id: '20261026-140309' } },
+  { fn: 'libraryDelete', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'deleteEntry', text: '20261026-140309' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',

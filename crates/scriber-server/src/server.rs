@@ -917,6 +917,7 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::Accept => "accept",
         Action::DownloadModel => "downloadModel",
         Action::UndoLearn => "undoLearn",
+        Action::DeleteEntry => "deleteEntry",
     }
 }
 

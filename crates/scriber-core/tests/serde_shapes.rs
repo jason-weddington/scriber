@@ -404,6 +404,7 @@ mod tests {
             (Action::Accept, "accept"),
             (Action::DownloadModel, "downloadModel"),
             (Action::UndoLearn, "undoLearn"),
+            (Action::DeleteEntry, "deleteEntry"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(

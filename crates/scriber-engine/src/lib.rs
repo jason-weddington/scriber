@@ -60,6 +60,7 @@ mod lexicon;
 mod net;
 mod ollama;
 mod stream;
+mod trash;
 mod warm;
 mod whisper;
 
@@ -82,7 +83,7 @@ pub use clock::LocalClock;
 pub use device::CpalRecorder;
 pub use editor::{OPEN, TextEditor};
 pub use encode::{AFCONVERT, Afconvert};
-pub use files::DataDir;
+pub use files::{DataDir, TrashFolder};
 pub use lexicon::WordList;
 pub use net::HttpDownloader;
 pub use ollama::{
@@ -103,6 +104,7 @@ pub use scriber_core::ports::{
 };
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
+pub use trash::to_trash;
 pub use warm::Warmer;
 pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
 
@@ -381,6 +383,9 @@ pub struct Adapters {
     pub cleaner: Box<dyn Cleaner + Send + Sync>,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
     pub warmer: Arc<dyn Warmer + Send + Sync>,
+    /// Moves a library entry's folder to the Trash ([`to_trash`] for the
+    /// user's).
+    pub trash: TrashFolder,
 }
 
 /// A level sink that reports each level to `events` as [`Event::Level`].
@@ -763,6 +768,7 @@ impl Engine {
                     &summary_model,
                     WARM_TIMEOUT,
                 )),
+                trash: to_trash,
             },
             events,
         )
@@ -780,7 +786,7 @@ impl Engine {
     ///
     /// use scriber_engine::{
     ///     AFCONVERT, Adapters, Afconvert, CpalRecorder, Engine, EngineConfig, HttpDownloader,
-    ///     LocalClock, Ollama, Whisper,
+    ///     LocalClock, Ollama, Whisper, to_trash,
     /// };
     ///
     /// let engine = Engine::with_adapters(
@@ -794,6 +800,7 @@ impl Engine {
     ///         summarizer: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         cleaner: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
+    ///         trash: to_trash,
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -830,11 +837,12 @@ impl Engine {
         };
         let keep_warm = KeepWarm::start(Arc::clone(&adapters.warmer), keep_warm_every);
         let clipboard = clipboard.unwrap_or_else(|| Arc::new(NoClipboard));
+        let trash = adapters.trash;
         let inner = Arc::new_cyclic(|weak| Inner {
             session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
-            files: DataDir::new(data_dir),
+            files: DataDir::with_trash(data_dir, trash),
             clipboard,
             events,
             queue: Jobs(Weak::clone(weak)),
@@ -1001,7 +1009,8 @@ impl Engine {
             | Action::Discard
             | Action::Copy
             | Action::Accept
-            | Action::UndoLearn => {}
+            | Action::UndoLearn
+            | Action::DeleteEntry => {}
         }
         Ok(())
     }
@@ -1477,6 +1486,28 @@ impl Engine {
             .map_err(|e| EngineError::Refused(DictationError::Clipboard(e)))
     }
 
+    /// Moves library entry `id`'s folder to the user's Trash and delivers an
+    /// [`Event::State`] whose `library_revision` has grown, so a window lists
+    /// the library again. Legal in every phase; the session is untouched. A
+    /// summary or encoding still queued for the entry then finds nothing.
+    /// It is [`Self::act`] with [`Action::DeleteEntry`] and the id as text.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: the id names no entry the library
+    /// lists, or the library is off. [`EngineError::Refused`] with
+    /// [`DictationError::Trash`]: the folder could not be moved.
+    /// [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_delete(&self, id: &str) -> Result<(), EngineError> {
+        match self.act(Action::DeleteEntry, id) {
+            Ok(_snapshot) => Ok(()),
+            Err(EngineError::Refused(DictationError::NotInLibrary)) => {
+                Err(EngineError::NotInLibrary)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The default glossary's absolute path: `vocabulary.txt` in the data
     /// folder.
     fn default_vocabulary(&self) -> String {
@@ -1797,6 +1828,11 @@ mod tests {
         }
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "a TrashFolder answers a Result")]
+    fn stub_trash(_folder: &std::path::Path) -> Result<(), PortError> {
+        Ok(())
+    }
+
     fn stub_adapters(_level: LevelSink) -> Adapters {
         Adapters {
             recorder: Box::new(StubAdapters),
@@ -1807,6 +1843,7 @@ mod tests {
             summarizer: Box::new(StubAdapters),
             cleaner: Box::new(StubAdapters),
             warmer: Arc::new(StubAdapters),
+            trash: stub_trash,
         }
     }
 
@@ -1829,6 +1866,7 @@ mod tests {
         assert!(stub.open("").is_err(), "stub downloader open");
         assert!(Warmer::warm(stub, "").is_ok(), "stub warmer warm");
         assert!(Warmer::release(stub, "").is_ok(), "stub warmer release");
+        assert!(stub_trash(std::path::Path::new("/x")).is_ok(), "stub trash");
     }
 
     #[test]

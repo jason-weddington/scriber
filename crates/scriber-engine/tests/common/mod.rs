@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Cursor, Read, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +16,7 @@ use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine, EngineConfig,
     Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
-    StreamRecorder, Summarizer, Transcriber, Warmer,
+    StreamRecorder, Summarizer, Transcriber, TrashFolder, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -686,6 +686,8 @@ pub(crate) struct Fakes {
     pub(crate) summarizer: FakeSummarizer,
     pub(crate) cleaner: FakeCleaner,
     pub(crate) warmer: FakeWarmer,
+    /// Makes the Trash refuse every folder ([`broken_trash`]).
+    pub(crate) trash_broken: bool,
 }
 
 impl Fakes {
@@ -737,6 +739,11 @@ impl Fakes {
             self.cleaner.clone(),
         );
         let warmer = self.warmer.clone();
+        let trash: TrashFolder = if self.trash_broken {
+            broken_trash
+        } else {
+            test_trash
+        };
         let engine = Engine::with_adapters(
             config,
             move |level| Adapters {
@@ -748,11 +755,29 @@ impl Fakes {
                 summarizer: Box::new(summarizer),
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
+                trash,
             },
             events(tx),
         );
         (engine, rx)
     }
+}
+
+/// A stand-in for the user's Trash: moves `path` into `Trash/` in the
+/// data folder (beside the `library` folder that holds it), so a test sees
+/// what was trashed and the real Trash is never touched.
+pub(crate) fn test_trash(path: &Path) -> Result<(), PortError> {
+    let fail = |e: &dyn std::fmt::Display| PortError(e.to_string());
+    let (Some(name), Some(root)) = (path.file_name(), path.parent().and_then(Path::parent)) else {
+        return Err(PortError("not in a folder".to_string()));
+    };
+    std::fs::create_dir_all(root.join("Trash")).map_err(|e| fail(&e))?;
+    std::fs::rename(path, root.join("Trash").join(name)).map_err(|e| fail(&e))
+}
+
+/// A Trash that refuses every folder.
+pub(crate) fn broken_trash(_path: &Path) -> Result<(), PortError> {
+    Err(PortError("the Trash is unavailable".to_string()))
 }
 
 /// An events callback that forwards to `tx`.
