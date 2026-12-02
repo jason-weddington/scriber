@@ -1028,6 +1028,20 @@ button.vocab-remove {
   color: var(--muted);
 }
 
+/* The line under the cleanup backend: two lines reserved, so switching
+   between the short local sentence and the Claude one moves nothing; the
+   Claude one (text leaves the Mac) is in the body colour and bold. */
+.settings .privacy {
+  margin: 0;
+  min-height: calc(2lh);
+  color: var(--muted);
+}
+
+.settings .privacy.off-mac {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .version {
   margin: 4px 0 0;
   color: var(--muted);

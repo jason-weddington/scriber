@@ -1605,6 +1605,7 @@ mod tests {
                 warmer: Arc::new(warm),
                 trash: crate::common::test_trash,
                 paster: Arc::new(scriber_engine::NoPaster),
+                claude: Arc::new(scriber_engine::NoLauncher),
             },
             Arc::new(move |ev| {
                 if let Event::State(s) = ev
@@ -2576,6 +2577,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2645,6 +2647,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
@@ -2718,6 +2721,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2758,6 +2762,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2788,6 +2793,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         let kept = Settings {
             summaries: false,
@@ -2822,6 +2828,7 @@ mod tests {
                 trash_after_days: 0,
                 paste_into_app: false,
                 paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         let back = engine
@@ -2844,6 +2851,7 @@ mod tests {
                 trash_after_days: 0,
                 paste_into_app: false,
                 paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2886,6 +2894,7 @@ mod tests {
                 trash_after_days: 0,
                 paste_into_app: false,
                 paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -3291,6 +3300,7 @@ mod tests {
                 trash_after_days: 0,
                 paste_into_app: false,
                 paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3427,6 +3437,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         }
     }
 
@@ -5074,6 +5085,7 @@ mod tests {
                 warmer: Arc::new(warmer),
                 trash: crate::common::test_trash,
                 paster: Arc::new(scriber_engine::NoPaster),
+                claude: Arc::new(scriber_engine::NoLauncher),
             },
             events_cb,
         );
@@ -6553,6 +6565,7 @@ mod tests {
                 .set_settings(Settings {
                     paste_into_app: true,
                     paste_permission: true,
+                    cleanup_backend: scriber_engine::CleanupBackend::Ollama,
                     ..off.clone()
                 })
                 .unwrap();
@@ -6626,6 +6639,199 @@ mod tests {
                 Err(PortError("this app does not paste".to_string())),
                 "refused"
             );
+        }
+    }
+
+    /// The Claude cleanup backend over the stand-in CLI.
+    mod claude {
+        use std::path::PathBuf;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use scriber_engine::{
+            CLAUDE_MISSING, ClaudeSource, CleanupBackend, EngineConfig, Settings, claude_args,
+        };
+        use serde_json::{Value, json};
+        use tempfile::TempDir;
+
+        use super::{entry_json, library_config, write};
+        use crate::common::{FakeClaude, Fakes, PATIENCE};
+
+        /// A file standing in for the `claude` CLI.
+        fn installed(dir: &TempDir) -> PathBuf {
+            let program = dir.path().join("bin/claude");
+            write(dir, "bin/claude", b"#!/bin/sh\n");
+            program
+        }
+
+        /// Polls until `want` holds of the stand-in, within [`PATIENCE`].
+        fn eventually(claude: &FakeClaude, want: impl Fn(&FakeClaude) -> bool) {
+            let started = Instant::now();
+            while !want(claude) {
+                assert!(started.elapsed() < PATIENCE, "never happened");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn a_claude_cleanup_is_the_transcript_and_ollama_is_never_asked() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            write(&dir, "vocabulary.txt", b"Zed\n");
+            let fakes = Fakes::default();
+            let program = installed(&dir);
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(program.clone()),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "Zed world",
+                "cleaned by Claude"
+            );
+            assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 0, "not Ollama");
+            assert!(fakes.warmer.seen().is_empty(), "Ollama is not warmed");
+            assert_eq!(entry_json(&dir).get("cleanup"), Some(&json!("cleaned")));
+            let spawns = fakes.claude.spawns();
+            let last = spawns.last().unwrap();
+            assert_eq!(last.program, program, "the configured CLI");
+            assert_eq!(
+                last.args,
+                claude_args(&format!(
+                    "{}\n\n{}\n\nGlossary:\nZed",
+                    scriber_core::cleanup::PROMPT,
+                    scriber_engine::CLAUDE_REPLY_FORMAT
+                )),
+                "the glossary is in the system prompt"
+            );
+            let turns = fakes.claude.turns.lock().unwrap().clone();
+            let sent: Value = serde_json::from_str(turns.last().unwrap()).unwrap();
+            assert_eq!(
+                sent.pointer("/message/content"),
+                Some(&json!("Transcript:\nhello world")),
+                "only the transcript is sent"
+            );
+            let kills = fakes.claude.kills();
+            let _report = engine.shutdown();
+            assert_eq!(
+                fakes.claude.kills(),
+                kills + 1,
+                "shutdown kills the session"
+            );
+        }
+
+        #[test]
+        fn a_missing_claude_cli_keeps_the_raw_transcript_and_says_why() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(dir.path().join("nowhere/claude")),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "hello world",
+                "raw"
+            );
+            let entry = entry_json(&dir);
+            assert_eq!(entry.get("cleanup"), Some(&json!("failed")));
+            assert_eq!(entry.get("cleanup_error"), Some(&json!(CLAUDE_MISSING)));
+            assert!(fakes.claude.spawns().is_empty(), "nothing started");
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn the_session_is_warmed_and_switching_back_to_ollama_kills_it() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            eventually(&fakes.claude, |c| c.spawns().len() == 1);
+            assert_eq!(fakes.claude.kills(), 0, "kept running");
+            assert!(fakes.warmer.seen().is_empty(), "Ollama is not warmed");
+            let local = Settings {
+                cleanup_backend: CleanupBackend::Ollama,
+                ..engine.settings()
+            };
+            let answered = engine.set_settings(local).unwrap();
+            assert_eq!(answered.cleanup_backend, CleanupBackend::Ollama, "saved");
+            assert_eq!(fakes.claude.kills(), 1, "killed at once");
+            let _report = engine.shutdown();
+            assert_eq!(fakes.claude.spawns().len(), 1, "never started again");
+        }
+
+        #[test]
+        fn turning_cleanup_off_releases_the_session_and_on_again_starts_one() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            eventually(&fakes.claude, |c| c.spawns().len() == 1);
+            let off = Settings {
+                cleanup: false,
+                ..engine.settings()
+            };
+            let _off = engine.set_settings(off).unwrap();
+            eventually(&fakes.claude, |c| c.kills() == 1);
+            let on = Settings {
+                cleanup: true,
+                ..engine.settings()
+            };
+            let _on = engine.set_settings(on).unwrap();
+            eventually(&fakes.claude, |c| c.spawns().len() == 2);
+            let _report = engine.shutdown();
+            assert_eq!(fakes.claude.kills(), 2, "killed at shutdown");
+        }
+
+        #[test]
+        fn with_the_local_backend_claude_is_never_started() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_model":"a:1"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            let _text = engine.stop_and_wait(PATIENCE).unwrap();
+            assert_eq!(
+                fakes.cleaner.calls.load(Ordering::SeqCst),
+                1,
+                "Ollama asked"
+            );
+            let _report = engine.shutdown();
+            assert!(fakes.claude.spawns().is_empty(), "never started");
+            assert_eq!(engine.settings().cleanup_backend, CleanupBackend::Ollama);
         }
     }
 }

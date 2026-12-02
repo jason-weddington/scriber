@@ -38,6 +38,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
         }
     }
 
@@ -91,6 +92,7 @@ mod tests {
                     trash_after_days: 0,
                     paste_into_app: false,
                     paste_permission: false,
+                    cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
                 },
             ),
             (
@@ -114,6 +116,7 @@ mod tests {
                     trash_after_days: 0,
                     paste_into_app: false,
                     paste_permission: false,
+                    cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
                 },
             ),
             (
@@ -137,6 +140,7 @@ mod tests {
                     trash_after_days: 0,
                     paste_into_app: false,
                     paste_permission: false,
+                    cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
                 },
             ),
             (
@@ -180,6 +184,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
         };
         save(&files, &off).unwrap();
         assert_eq!(load(&files), off, "read back");
@@ -736,6 +741,7 @@ mod tests {
         let on = Settings {
             paste_into_app: true,
             paste_permission: true,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
             ..defaults()
         };
         save(&files, &on).unwrap();
@@ -749,6 +755,7 @@ mod tests {
             load(&files),
             Settings {
                 paste_permission: false,
+                cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
                 ..on
             },
             "read back, the permission left to the engine"
@@ -774,6 +781,7 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
             ..defaults()
         };
         save(&files, &off).unwrap();
@@ -785,5 +793,53 @@ mod tests {
             "the last key"
         );
         assert_eq!(load(&files), off, "read back");
+    }
+
+    #[test]
+    fn the_cleanup_backend_is_claude_only_when_it_says_so() {
+        use scriber_core::model::CleanupBackend;
+        assert_eq!(
+            load(&with(br#"{"cleanup_backend":"claude"}"#)).cleanup_backend,
+            CleanupBackend::Claude,
+            "chosen"
+        );
+        for bytes in [
+            br#"{"cleanup_backend":"ollama"}"#.as_slice(),
+            br#"{"cleanup_backend":"Claude"}"#,
+            br#"{"cleanup_backend":"anthropic"}"#,
+            br#"{"cleanup_backend":true}"#,
+            b"{}",
+            b"not json",
+        ] {
+            assert_eq!(
+                load(&with(bytes)).cleanup_backend,
+                CleanupBackend::Ollama,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        let files = FakeFiles::default();
+        save(&files, &defaults()).unwrap();
+        let local = String::from_utf8(files.read(SETTINGS).unwrap()).unwrap();
+        assert!(
+            !local.contains("cleanup_backend"),
+            "the default leaves it out: {local}"
+        );
+        assert!(
+            local.ends_with(r#","copy_sound":true,"paste_into_app":false}"#),
+            "byte-identical to before: {local}"
+        );
+        let claude = Settings {
+            cleanup_backend: CleanupBackend::Claude,
+            trash_after_days: 30,
+            ..defaults()
+        };
+        save(&files, &claude).unwrap();
+        let written = String::from_utf8(files.read(SETTINGS).unwrap()).unwrap();
+        assert!(
+            written.ends_with(r#","trash_after_days":30,"cleanup_backend":"claude"}"#),
+            "written last: {written}"
+        );
+        assert_eq!(load(&files), claude, "read back");
     }
 }

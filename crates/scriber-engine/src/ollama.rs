@@ -365,7 +365,7 @@ fn unwrap_cloud_fence(content: &str) -> Option<&str> {
 
 /// The structured reply in the JSON `content`: the string `transcript` field
 /// verbatim, and the two arrays (empty when absent or unusable).
-fn reply_field(
+pub(crate) fn reply_field(
     content: &str,
     allow_fence: bool,
     authenticated: bool,

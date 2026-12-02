@@ -109,7 +109,7 @@ test('Browse picks another file and saves it', async ({ page }) => {
   await expect(path(page)).toHaveValue(PICKED_NAME);
   await expect(path(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current file').toEqual([DEFAULT]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -158,7 +158,7 @@ test('Browse picks another learned vocabulary file and saves it', async ({ page 
   await expect(learnedPath(page)).toHaveValue(PICKED_NAME);
   await expect(learnedPath(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current learned file').toEqual([DEFAULT_LEARNED]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -206,7 +206,7 @@ test('Browse picks another model folder and saves it', async ({ page }) => {
   await expect(modelPath(page)).toHaveValue('Models');
   await expect(modelPath(page)).toHaveAttribute('title', PICKED_MODEL);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current folder').toEqual([DEFAULT_MODEL]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -264,8 +264,57 @@ test('post-processing starts off and turning it on saves it', async ({ page }) =
   await expect(cleanupSwitch(page)).toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
+});
+
+function backend(page: Page) {
+  return page.getByRole('combobox', { name: 'Cleanup backend' });
+}
+
+const CLAUDE_NOTE = 'Transcripts are sent to Anthropic through your claude CLI. About $0.0025 per cleanup.';
+
+test('the cleanup backend starts on the local model and says the transcripts stay on the Mac', async ({ page }) => {
+  await openSettings(page);
+  await expect(backend(page)).toHaveValue('ollama');
+  await expect(backend(page).locator('option')).toHaveText(['Local AI (Ollama)', 'Claude (Sonnet, via the claude CLI)']);
+  await expect(backend(page)).toHaveAccessibleDescription('Transcripts stay on this Mac.');
+  await expect(page.getByText(CLAUDE_NOTE)).toHaveCount(0);
+  await expect(cleanupModel(page)).toBeEnabled();
+});
+
+test('choosing Claude saves it, says plainly that transcripts leave the Mac, and moves nothing', async ({ page }) => {
+  await openSettings(page);
+  await expect(cleanupModel(page)).toBeEnabled();
+  const titles = page.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' });
+  await expectNoShift(page, titles, async () => {
+    await backend(page).selectOption({ label: 'Claude (Sonnet, via the claude CLI)' });
+    await expect(page.getByText(CLAUDE_NOTE)).toBeVisible();
+  });
+  await expect
+    .poll(async () => (await saved(page)).at(-1))
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'claude' });
+  await expect(backend(page)).toHaveAccessibleDescription(CLAUDE_NOTE);
+  await expect(page.getByRole('switch', { name: 'Enable post-processing with Claude' })).not.toBeChecked();
+  await expect(cleanupModel(page), 'the Ollama model is unused').toBeDisabled();
+  await expect(titles, 'library titles stay on Ollama').toBeEnabled();
+  await expect(page.getByRole('combobox', { name: 'Title model' })).toBeEnabled();
+  await expect(alert(page)).toHaveCount(0);
+  await expectNoShift(page, titles, async () => {
+    await backend(page).selectOption({ label: 'Local AI (Ollama)' });
+    await expect(page.getByText('Transcripts stay on this Mac.')).toBeVisible();
+  });
+  await expect.poll(async () => ((await saved(page)).at(-1) as { cleanupBackend: string }).cleanupBackend).toBe('ollama');
+  await expect(cleanupModel(page)).toBeEnabled();
+});
+
+test('?cleanupBackend=claude starts on Claude, and a failed save says why', async ({ page }) => {
+  await openSettings(page, { cleanupBackend: 'claude', cleanup: 'on', fail: 'settings_set' });
+  await expect(backend(page)).toHaveValue('claude');
+  await expect(page.getByRole('switch', { name: 'Enable post-processing with Claude' })).toBeChecked();
+  await expect(page.getByText(CLAUDE_NOTE)).toBeVisible();
+  await backend(page).selectOption('ollama');
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
 });
 
 test('a post-processing switch that cannot be saved says why', async ({ page }) => {
@@ -285,7 +334,7 @@ test('the copy sound starts on and turning it off saves it', async ({ page }) =>
   await expect(copySoundSwitch(page)).not.toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -306,7 +355,7 @@ test('the automatic clearing starts off, offers four ages, and saves the one cho
   await trashAfter(page).selectOption({ label: '90 days' });
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 90, pasteIntoApp: false, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 90, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(trashAfter(page)).toHaveValue('90');
   await expect(alert(page)).toHaveCount(0);
 });
@@ -347,7 +396,7 @@ test('the paste switch starts off, turning it on saves it, and Open System Setti
   await expect(pasteSwitch(page)).toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: true, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: true, pastePermission: false, cleanupBackend: 'ollama' });
   expect(await page.evaluate(() => window.__mockBridge?.pasteRequests), 'macOS asked once').toBe(1);
   await openSystemSettings(page).click();
   await expect.poll(() => panes(page)).toEqual([PANE]);
@@ -420,6 +469,14 @@ test('?copySound=off starts the copy-sound switch unchecked', async ({ page }) =
   await expect(copySoundSwitch(page)).not.toBeChecked();
 });
 
+test('with Claude as the backend, the status line names Claude while it cleans up', async ({ page }) => {
+  await open(page, { cleanup: 'on', cleanupBackend: 'claude', hold: 'cleanup' });
+  await press(page, 'New', 'Record', 'Done');
+  await expect(status(page)).toHaveText('Post-processing with Claude…');
+  await release(page, 'cleanup');
+  await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is part 1 of the dictation.');
+});
+
 test('with post-processing on, the transcript waits for the cleanup', async ({ page }) => {
   await open(page, { cleanup: 'on', hold: 'cleanup' });
   await press(page, 'New', 'Record', 'Done');
@@ -468,11 +525,11 @@ test('choosing a model saves it', async ({ page }) => {
   await summaryModel(page).selectOption('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await cleanupModel(page).selectOption('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   await expect(alert(page)).toHaveCount(0);
 });
 

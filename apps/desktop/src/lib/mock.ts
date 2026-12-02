@@ -33,6 +33,7 @@
 //   ?summaryModel=<name>  the summary model starts as that name in the settings (else '', the default)
 //   ?cleanupModel=<name>  the post-processing model starts as that name in the settings (else '')
 //   ?cleanup=on           post-processing with the local model starts on in the settings
+//   ?cleanupBackend=claude post-processing asks Claude (else the local model; the core reads nothing else as Claude)
 //   ?inputs=many          input_devices answers MOCK_DEFAULT_INPUT and 30 others, Microphone 01 to Microphone 30
 //   ?inputs=long          input_devices answers MOCK_DEFAULT_INPUT and one other with an 80-character name
 //   ?inputs=none          input_devices answers no default and no others (Record then fails)
@@ -1047,6 +1048,7 @@ export class Mock {
       trashAfterDays: Number(params.get('trashAfterDays') ?? '0'),
       pasteIntoApp: params.get('pasteIntoApp') === 'on',
       pastePermission: false,
+      cleanupBackend: params.get('cleanupBackend') === 'claude' ? 'claude' : 'ollama',
     };
     this.pasteGranted = params.get('pastePermission') === 'granted';
     this.refuseMove = params.get('refuseMove');

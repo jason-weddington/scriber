@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
-    Adapters, Afconvert, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine,
-    EngineConfig, Event, InputDevices, LevelSink, LocalTime, Paster, Phrase, PortError, Recorder,
-    Snapshot, StreamRecorder, Summarizer, Transcriber, TrashFolder, Warmer,
+    Adapters, Afconvert, Captured, ClaudeChild, ClaudeLauncher, ClaudeSpawn, Cleaner, Clipboard,
+    Clock, Downloader, Encoder, Engine, EngineConfig, Event, InputDevices, LevelSink, LocalTime,
+    Paster, Phrase, PortError, Recorder, Snapshot, StreamRecorder, Summarizer, Transcriber,
+    TrashFolder, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -743,6 +744,129 @@ impl Paster for FakePaster {
     }
 }
 
+/// A stand-in for the `claude` CLI: every launch is logged in `spawns`,
+/// each line written to it in `turns`, and each turn is answered with a
+/// stream-json `result` event carrying `reply`. Each kill of a live
+/// process is counted in `kills`.
+#[derive(Clone)]
+pub(crate) struct FakeClaude {
+    pub(crate) spawns: Arc<Mutex<Vec<ClaudeSpawn>>>,
+    pub(crate) turns: Arc<Mutex<Vec<String>>>,
+    pub(crate) kills: Arc<AtomicUsize>,
+    pub(crate) reply: Arc<Mutex<String>>,
+}
+
+impl Default for FakeClaude {
+    fn default() -> Self {
+        Self {
+            spawns: Arc::default(),
+            turns: Arc::default(),
+            kills: Arc::default(),
+            reply: Arc::new(Mutex::new(
+                r#"{"replacements":[],"learned":[],"transcript":"Zed world"}"#.to_string(),
+            )),
+        }
+    }
+}
+
+impl FakeClaude {
+    /// The launches so far.
+    pub(crate) fn spawns(&self) -> Vec<ClaudeSpawn> {
+        self.spawns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The kills of a live process so far.
+    pub(crate) fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+}
+
+/// The fake CLI's output: blocks until a line or the end.
+struct ClaudeOut {
+    rx: Receiver<Vec<u8>>,
+    buf: Cursor<Vec<u8>>,
+}
+
+impl Read for ClaudeOut {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.buf.read(out)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        match self.rx.recv() {
+            Ok(bytes) => {
+                self.buf = Cursor::new(bytes);
+                self.buf.read(out)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+/// The fake CLI's input: answers each line with the reply.
+struct ClaudeIn {
+    fake: FakeClaude,
+    out: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
+}
+
+impl std::io::Write for ClaudeIn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.fake
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(String::from_utf8_lossy(buf).into_owned());
+        let reply = self
+            .fake
+            .reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let event = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": reply,
+        });
+        if let Some(tx) = &*self.out.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _sent = tx.send(format!("{event}\n").into_bytes());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ClaudeLauncher for FakeClaude {
+    fn launch(&self, spawn: &ClaudeSpawn) -> Result<ClaudeChild, PortError> {
+        self.spawns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(spawn.clone());
+        let (tx, rx) = mpsc::channel();
+        let out = Arc::new(Mutex::new(Some(tx)));
+        let (killed, kills) = (Arc::clone(&out), Arc::clone(&self.kills));
+        Ok(ClaudeChild {
+            stdin: Box::new(ClaudeIn {
+                fake: self.clone(),
+                out,
+            }),
+            stdout: Box::new(ClaudeOut {
+                rx,
+                buf: Cursor::new(Vec::new()),
+            }),
+            kill: Arc::new(move || {
+                let live = killed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if live.is_some() {
+                    let _before = kills.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        })
+    }
+}
+
 /// Every fake, and the engine's events.
 #[derive(Default)]
 pub(crate) struct Fakes {
@@ -757,6 +881,8 @@ pub(crate) struct Fakes {
     pub(crate) trash_broken: bool,
     /// The paste keystroke's stand-in.
     pub(crate) paster: FakePaster,
+    /// The `claude` CLI's stand-in.
+    pub(crate) claude: FakeClaude,
     /// The real `afconvert` adapter over this binary (a stub script) in
     /// place of the fake encoder.
     pub(crate) afconvert: Option<PathBuf>,
@@ -812,6 +938,7 @@ impl Fakes {
         );
         let warmer = self.warmer.clone();
         let paster = self.paster.clone();
+        let claude = self.claude.clone();
         let encoder: Box<dyn Encoder + Send + Sync> = match &self.afconvert {
             Some(binary) => Box::new(Afconvert::new(binary.clone(), config.data_dir.clone())),
             None => Box::new(encoder),
@@ -834,6 +961,7 @@ impl Fakes {
                 warmer: Arc::new(warmer),
                 trash,
                 paster: Arc::new(paster),
+                claude: Arc::new(claude),
             },
             events(tx),
         );

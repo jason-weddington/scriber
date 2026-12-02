@@ -170,7 +170,8 @@
     "copySound": true,
     "trashAfterDays": 90,
     "pasteIntoApp": true,
-    "pastePermission": true
+    "pastePermission": true,
+    "cleanupBackend": "claude"
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",

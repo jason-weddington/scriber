@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
+import type { Action, CleanupBackend, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -76,8 +76,8 @@ export function parts(n: number): string {
   return `${String(n)} ${n === 1 ? 'part' : 'parts'}`;
 }
 
-/** The status line for a snapshot. */
-export function statusText(s: Snapshot): string {
+/** The status line for a snapshot, with post-processing named by the cleanup `backend` (Claude sends the text off the Mac, so it says so). */
+export function statusText(s: Snapshot, backend: CleanupBackend = 'ollama'): string {
   switch (s.phase) {
     case 'idle':
       return 'Click New to start a dictation.';
@@ -90,7 +90,7 @@ export function statusText(s: Snapshot): string {
         ? `Paused. Transcribing ${parts(s.pending)} while you think.`
         : `Paused after ${parts(s.segments)}. Resume when you are ready.`;
     case 'transcribing':
-      if (s.postProcessing) return 'Post-processing with local AI…';
+      if (s.postProcessing) return backend === 'claude' ? 'Post-processing with Claude…' : 'Post-processing with local AI…';
       return s.pending > 0 ? `Transcribing the last ${parts(s.pending)}…` : 'Transcribing…';
     case 'finished':
       return s.notice ?? 'The transcript is ready.';
@@ -133,6 +133,23 @@ export const PASTE_ALLOWED = 'Scriber has Accessibility permission to paste.';
 /** Settings' line under the paste switch while it does not; Open System Settings… follows it. */
 export const PASTE_NEEDS_PERMISSION = 'Scriber needs Accessibility permission to paste.';
 
+/** The cleanup backends Settings offers, as [value, text]; the local one first, the default. */
+export const CLEANUP_BACKENDS: readonly (readonly [CleanupBackend, string])[] = [
+  ['ollama', 'Local AI (Ollama)'],
+  ['claude', 'Claude (Sonnet, via the claude CLI)'],
+];
+
+/** Settings' line under the backend choice with the local backend. */
+export const CLEANUP_LOCAL = 'Transcripts stay on this Mac.';
+
+/** Settings' line under the backend choice with Claude: the one feature that sends text off the Mac. */
+export const CLEANUP_CLAUDE = 'Transcripts are sent to Anthropic through your claude CLI. About $0.0025 per cleanup.';
+
+/** The post-processing switch's label for `backend`. */
+export function cleanupSwitch(backend: CleanupBackend): string {
+  return backend === 'claude' ? 'Enable post-processing with Claude' : 'Enable post-processing with local AI (Ollama)';
+}
+
 /** The ages Settings offers for moving recordings to the Trash automatically, as [days, text]; 0 is off. */
 export const TRASH_AFTER: readonly (readonly [number, string])[] = [
   [0, 'Off'],
@@ -147,11 +164,11 @@ export const TRASH_AFTER: readonly (readonly [number, string])[] = [
  * says what it would without it (a notice with more to say, such as a keep
  * failure, stays). No layout shift: see AGENTS.md.
  */
-export function statusLine(s: Snapshot, copiedShown = true): string {
+export function statusLine(s: Snapshot, copiedShown = true, backend: CleanupBackend = 'ollama'): string {
   const shown = !copiedShown && s.notice === COPIED_NOTICE ? { ...s, notice: null } : s;
   return shown.phase === 'finished' && shown.learned.length > 0
     ? `${statusText(shown)} Learned: ${shown.learned.join(', ')}.`
-    : statusText(shown);
+    : statusText(shown, backend);
 }
 
 /** The alert the status row shows instead of the status text, if any. */

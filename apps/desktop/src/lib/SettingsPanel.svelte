@@ -21,7 +21,13 @@
   // sentences fit one line, so the answer never moves anything; then two more switches, each followed by
   // its model: post-processing of each transcript
   // by the local model (glossary fixes and spoken self-corrections), and
-  // summaries by the local model. The models are chosen from the ones Ollama
+  // summaries by the local model. Under the post-processing switch, outside
+  // the web app, "Cleanup backend" chooses Local AI (Ollama, the default) or
+  // Claude (Sonnet through the user's claude CLI), with one reserved
+  // two-line note under it: transcripts stay on this Mac, or are sent to
+  // Anthropic (the only feature that sends text off the Mac, said plainly);
+  // with Claude the post-processing model picker is disabled (library titles
+  // stay on Ollama). The models are chosen from the ones Ollama
   // has installed, listed each time the modal opens (`models` is null while
   // the listing is in flight). While listing, and when Ollama cannot be
   // reached, each dropdown shows only its saved model and is disabled; once
@@ -34,8 +40,20 @@
   // be read.
   import { untrack } from 'svelte';
 
-  import { captureShortcut, fileName, PASTE_ALLOWED, PASTE_NEEDS_PERMISSION, shortcutAria, shortcutGlyphs, TRASH_AFTER } from './format';
-  import type { Settings, TermList } from './types';
+  import {
+    captureShortcut,
+    CLEANUP_BACKENDS,
+    CLEANUP_CLAUDE,
+    CLEANUP_LOCAL,
+    cleanupSwitch,
+    fileName,
+    PASTE_ALLOWED,
+    PASTE_NEEDS_PERMISSION,
+    shortcutAria,
+    shortcutGlyphs,
+    TRASH_AFTER,
+  } from './format';
+  import type { CleanupBackend, Settings, TermList } from './types';
 
   interface Props {
     settings: Settings;
@@ -54,6 +72,7 @@
     oncleanup: (on: boolean) => void;
     onsummarymodel: (name: string) => void;
     oncleanupmodel: (name: string) => void;
+    oncleanupbackend: (backend: CleanupBackend) => void;
     onbrowse: () => void;
     onopenvocabulary: () => void;
     onbrowselearned: () => void;
@@ -87,6 +106,7 @@
     oncleanup,
     onsummarymodel,
     oncleanupmodel,
+    oncleanupbackend,
     onbrowse,
     onopenvocabulary,
     onbrowselearned,
@@ -155,6 +175,14 @@
 
   // The line under the paste switch: whether macOS lets Scriber paste.
   const permission = $derived(settings.pastePermission ? PASTE_ALLOWED : PASTE_NEEDS_PERMISSION);
+
+  // Whether post-processing asks Claude, which leaves the cleanup model unused.
+  const claude = $derived(settings.cleanupBackend === 'claude');
+
+  /** Saves the backend the dropdown chose. */
+  function chooseBackend(event: Event & { currentTarget: HTMLSelectElement }): void {
+    oncleanupbackend(event.currentTarget.value === 'claude' ? 'claude' : 'ollama');
+  }
 
   // The installed models, once listed; null while loading or when Ollama is down.
   const listed = $derived(models !== null && !ollamaDown ? models : null);
@@ -387,12 +415,21 @@
         oncleanup(e.currentTarget.checked);
       }}
     />
-    Enable post-processing with local AI (Ollama)
+    {cleanupSwitch(settings.cleanupBackend)}
   </label>
+  {#if !web}
+    <label for="cleanup-backend">Cleanup backend</label>
+    <select id="cleanup-backend" disabled={!settingsReady} aria-describedby="cleanup-privacy" onchange={chooseBackend}>
+      {#each CLEANUP_BACKENDS as [value, text] (value)}
+        <option {...{ value }} selected={value === settings.cleanupBackend}>{text}</option>
+      {/each}
+    </select>
+    <p id="cleanup-privacy" class="privacy" class:off-mac={claude}>{claude ? CLEANUP_CLAUDE : CLEANUP_LOCAL}</p>
+  {/if}
   <label for="cleanup-model">Post-processing model</label>
   <select
     id="cleanup-model"
-    disabled={!settingsReady || listed === null}
+    disabled={!settingsReady || listed === null || claude}
     onchange={(e) => {
       oncleanupmodel(e.currentTarget.value);
     }}

@@ -96,7 +96,7 @@ step unit-tests in_app pnpm exec playwright test --project unit
 # microphone and a speech model the gate never has, so they are not measured;
 # every other file in the core, engine and server is held to the floor.
 step coverage cargo llvm-cov nextest --workspace --locked \
-  --ignore-filename-regex 'crates/scriber-engine/(src/(device|keystroke|trash|whisper)\.rs|examples/)' \
+  --ignore-filename-regex 'crates/scriber-engine/(src/(claude_proc|device|keystroke|trash|whisper)\.rs|examples/)' \
   --fail-under-lines "$RUST_COVERAGE_FLOOR"
 # nextest does not run doctests; without this they silently never run.
 step doctests cargo test --doc --workspace --locked

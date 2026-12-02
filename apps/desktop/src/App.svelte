@@ -113,7 +113,7 @@
   import SettingsPanel from './lib/SettingsPanel.svelte';
   import TrashIcon from './lib/TrashIcon.svelte';
   import VocabularyEditor from './lib/VocabularyEditor.svelte';
-  import type { Action, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
+  import type { Action, CleanupBackend, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -143,7 +143,7 @@
     'textarea, select, input:not([type=button], [type=checkbox], [type=radio], [type=submit], [type=reset]), input[role=switch]';
 
   // The settings, as last read or chosen; the defaults until they load.
-  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
+  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
   let settingsOpen = $state(false);
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
@@ -287,7 +287,7 @@
   const displaySnapshot = $derived(
     snapshot === null ? null : webBackend ? projectWebSnapshot(snapshot, webUi) : snapshot,
   );
-  const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot, copiedShown));
+  const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot, copiedShown, settings.cleanupBackend));
   // A primitive, so the effect below runs when the notice changes, not on
   // every snapshot that carries the same one.
   const notice = $derived(displaySnapshot?.notice ?? null);
@@ -593,6 +593,18 @@
   function setSummaryModel(name: string): void {
     saveSettings(
       { ...settings, summaryModel: name },
+      () => {
+        settingsError = null;
+      },
+      (msg) => {
+        settingsError = msg;
+      },
+    );
+  }
+
+  function setCleanupBackend(backend: CleanupBackend): void {
+    saveSettings(
+      { ...settings, cleanupBackend: backend },
       () => {
         settingsError = null;
       },
@@ -2072,6 +2084,7 @@
     onsummaries={setSummaries}
     onsummarymodel={setSummaryModel}
     oncleanupmodel={setCleanupModel}
+    oncleanupbackend={setCleanupBackend}
     oncleanup={setCleanup}
     onbrowse={browseVocabulary}
     onopenvocabulary={openVocabulary}

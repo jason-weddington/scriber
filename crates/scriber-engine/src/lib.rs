@@ -50,6 +50,8 @@
 //! # Ok::<(), scriber_engine::EngineError>(())
 //! ```
 
+mod claude;
+mod claude_proc;
 mod clock;
 mod device;
 mod editor;
@@ -81,6 +83,11 @@ use scriber_core::store::{LEARNED, MODEL_FOLDER, VOCABULARY};
 use scriber_core::sync::lock;
 use serde::Serialize;
 
+pub use claude::{
+    CLAUDE_MISSING, CLAUDE_MODEL, CLAUDE_REPLY_FORMAT, CLAUDE_RESTART_EVERY, CLAUDE_UNAVAILABLE,
+    ClaudeChild, ClaudeLauncher, ClaudeSource, ClaudeSpawn, NoLauncher, claude_args,
+};
+pub use claude_proc::SystemLauncher;
 pub use clock::LocalClock;
 pub use device::CpalRecorder;
 pub use editor::{OPEN, TextEditor};
@@ -100,8 +107,8 @@ pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
 pub use scriber_core::model::{
-    Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Settings,
-    Snapshot,
+    Action, CleanupBackend, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase,
+    Settings, Snapshot,
 };
 pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
@@ -113,7 +120,8 @@ pub use trash::to_trash;
 pub use warm::Warmer;
 pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
 
-use crate::warm::KeepWarm;
+use crate::claude::Claude;
+use crate::warm::{KeepWarm, Route};
 
 /// Where the speech model comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +249,11 @@ pub struct EngineConfig {
     /// How long after the clipboard write the paste into the app the user
     /// was using waits before posting ⌘V ([`menubar::PASTE_DELAY_MS`]).
     pub paste_delay: Duration,
+    /// Where the `claude` CLI comes from when `settings.json` chooses the
+    /// Claude cleanup backend (default [`ClaudeSource::Lookup`]);
+    /// [`ClaudeSource::Off`] never starts it. Only the embedding app sets
+    /// it: no setting names the program.
+    pub claude: ClaudeSource,
 }
 
 impl EngineConfig {
@@ -250,8 +263,9 @@ impl EngineConfig {
     /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
     /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals,
     /// [`LexiconSource::Bundled`] as the ordinary-word dictionary,
-    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering, and
-    /// [`menubar::PASTE_DELAY_MS`] before a paste.
+    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering,
+    /// [`menubar::PASTE_DELAY_MS`] before a paste, and the `claude` CLI looked
+    /// up ([`ClaudeSource::Lookup`]).
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -269,6 +283,7 @@ impl EngineConfig {
             lexicon: LexiconSource::Bundled,
             vocabulary_order: VocabularyOrder::LearnedFirst,
             paste_delay: Duration::from_millis(menubar::PASTE_DELAY_MS),
+            claude: ClaudeSource::Lookup,
         }
     }
 }
@@ -400,6 +415,9 @@ pub struct Adapters {
     /// Pastes a finished transcript into the app the user was using
     /// ([`SystemPaster`] for the real keystroke, [`NoPaster`] for none).
     pub paster: Arc<dyn Paster + Send + Sync>,
+    /// Starts the `claude` CLI for the Claude cleanup backend
+    /// ([`SystemLauncher`] for the real one, [`NoLauncher`] for none).
+    pub claude: Arc<dyn ClaudeLauncher + Send + Sync>,
 }
 
 /// A level sink that reports each level to `events` as [`Event::Level`].
@@ -579,6 +597,8 @@ struct Inner {
     default_model: String,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
     keep_warm: KeepWarm,
+    /// The Claude cleanup backend and its session.
+    claude: Arc<Claude>,
     /// The ordinary-word dictionary consulted by context jargon extraction and
     /// vocabulary learning, resolved once at open; `None` leaves those checks
     /// off.
@@ -637,6 +657,9 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Cleaner for Inner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
+        if settings::load(&self.files).cleanup_backend == CleanupBackend::Claude {
+            return self.claude.clean(system, request);
+        }
         let effective = if model.is_empty() {
             self.default_model.as_str()
         } else {
@@ -791,6 +814,7 @@ impl Engine {
                 )),
                 trash: to_trash,
                 paster: Arc::new(SystemPaster),
+                claude: Arc::new(SystemLauncher),
             },
             events,
         )
@@ -808,7 +832,7 @@ impl Engine {
     ///
     /// use scriber_engine::{
     ///     AFCONVERT, Adapters, Afconvert, CpalRecorder, Engine, EngineConfig, HttpDownloader,
-    ///     LocalClock, Ollama, SystemPaster, Whisper, to_trash,
+    ///     LocalClock, Ollama, SystemLauncher, SystemPaster, Whisper, to_trash,
     /// };
     ///
     /// let engine = Engine::with_adapters(
@@ -824,6 +848,7 @@ impl Engine {
     ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         trash: to_trash,
     ///         paster: Arc::new(SystemPaster),
+    ///         claude: Arc::new(SystemLauncher),
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -851,6 +876,7 @@ impl Engine {
             lexicon,
             vocabulary_order,
             paste_delay,
+            claude,
         } = config;
         let can_download = matches!(model, ModelSource::Download(_));
         let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
@@ -859,7 +885,13 @@ impl Engine {
             LexiconSource::File(path) => lexicon::WordList::load(&path),
             LexiconSource::None => None,
         };
-        let keep_warm = KeepWarm::start(Arc::clone(&adapters.warmer), keep_warm_every);
+        let claude = Arc::new(Claude::new(claude, Arc::clone(&adapters.claude)));
+        let claude_warmer: Arc<dyn Warmer + Send + Sync> = Arc::<Claude>::clone(&claude);
+        let route = Route {
+            ollama: Arc::clone(&adapters.warmer),
+            claude: claude_warmer,
+        };
+        let keep_warm = KeepWarm::start(Arc::new(route), keep_warm_every);
         let clipboard = clipboard.unwrap_or_else(|| Arc::new(NoClipboard));
         let trash = adapters.trash;
         let inner = Arc::new_cyclic(|weak| Inner {
@@ -881,6 +913,7 @@ impl Engine {
             ollama_cloud_key: Mutex::new(ollama_cloud_key),
             default_model: summary_model,
             keep_warm,
+            claude,
             lexicon,
             paste_delay,
         });
@@ -1502,7 +1535,7 @@ impl Engine {
     /// transcription that finished during shutdown may still record its
     /// outcome on its job thread. It releases the cleanup model kept warm in
     /// Ollama (best effort, on the calling thread; the Ollama adapter waits at
-    /// most [`RELEASE_TIMEOUT`], 2 s).
+    /// most [`RELEASE_TIMEOUT`], 2 s) and kills the Claude cleanup session.
     #[must_use]
     pub fn shutdown(&self) -> ShutdownReport {
         let ports = self.0.ports();
@@ -1514,6 +1547,7 @@ impl Engine {
         let freed_model = self.0.adapters.transcriber.unload();
         if first {
             self.0.keep_warm.shutdown();
+            self.0.claude.stop();
         }
         ShutdownReport {
             first,
@@ -1775,6 +1809,9 @@ impl Engine {
             scriber_core::store::log_model(&self.0.files, &text);
         }
         self.0.keep_warm.refresh(|| self.settings());
+        if s.cleanup_backend != CleanupBackend::Claude {
+            self.0.claude.stop();
+        }
         Ok(answered)
     }
 
@@ -1996,6 +2033,7 @@ mod tests {
             warmer: Arc::new(StubAdapters),
             trash: stub_trash,
             paster: Arc::new(super::NoPaster),
+            claude: Arc::new(super::NoLauncher),
         }
     }
 

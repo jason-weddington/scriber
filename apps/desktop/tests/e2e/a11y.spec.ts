@@ -522,6 +522,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('the settings modal with Claude as the cleanup backend', async ({ page }) => {
+      await open(page, { cleanup: 'on', cleanupBackend: 'claude' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await expect(page.getByRole('switch', { name: 'Enable post-processing with Claude' })).toBeChecked();
+      await expect(page.getByText('Transcripts are sent to Anthropic through your claude CLI. About $0.0025 per cleanup.')).toBeVisible();
+      await expect(page.getByRole('combobox', { name: 'Post-processing model' })).toBeDisabled();
+      await expectNoViolations(page);
+    });
+
     test('the settings modal with the paste on and the permission granted', async ({ page }) => {
       await open(page, { pasteIntoApp: 'on', pastePermission: 'granted' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();

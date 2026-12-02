@@ -295,6 +295,7 @@ mod tests {
                 trash_after_days: 90,
                 paste_into_app: true,
                 paste_permission: true,
+                cleanup_backend: scriber_core::model::CleanupBackend::Claude,
             },
         );
         let settings = Settings {
@@ -316,11 +317,12 @@ mod tests {
             trash_after_days: 0,
             paste_into_app: false,
             paste_permission: false,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false,"cleanupBackend":"ollama"}"#),
             "camelCase, last key"
         );
         let (_, no_trash_after) = altered("settings", "trashAfterDays");
@@ -330,6 +332,20 @@ mod tests {
                 .trash_after_days,
             0,
             "a client that leaves trashAfterDays out means off"
+        );
+        let (_, no_backend) = altered("settings", "cleanupBackend");
+        assert_eq!(
+            serde_json::from_value::<Settings>(no_backend)
+                .unwrap()
+                .cleanup_backend,
+            scriber_core::model::CleanupBackend::Ollama,
+            "a client that leaves cleanupBackend out means the local model"
+        );
+        let mut other = serde_json::to_value(&settings).unwrap();
+        other["cleanupBackend"] = serde_json::json!("gpt");
+        assert!(
+            serde_json::from_value::<Settings>(other).is_err(),
+            "the bridge refuses a backend it does not know"
         );
         for key in ["pasteIntoApp", "pastePermission"] {
             let (_, left_out) = altered("settings", key);

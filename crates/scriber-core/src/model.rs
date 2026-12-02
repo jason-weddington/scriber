@@ -417,6 +417,18 @@ pub struct EntryExport {
     pub path: String,
 }
 
+/// Which model the optional cleanup pass asks ([`Settings::cleanup_backend`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CleanupBackend {
+    /// The local Ollama server and its cleanup model (the default).
+    #[default]
+    Ollama,
+    /// Sonnet through the user's `claude` CLI: the only setting that sends
+    /// text off the Mac (each transcript goes to Anthropic).
+    Claude,
+}
+
 /// The user's settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -490,6 +502,12 @@ pub struct Settings {
     /// leaves it out.
     #[serde(default)]
     pub paste_permission: bool,
+    /// Which model cleans up each transcript when [`Self::cleanup`] is on:
+    /// the local Ollama server (the default, also when a client leaves it
+    /// out) or Claude through the `claude` CLI. Read leniently from disk:
+    /// only `"claude"` chooses Claude, so nobody is ever moved to it.
+    #[serde(default)]
+    pub cleanup_backend: CleanupBackend,
 }
 
 /// The input devices the microphone menu offers.

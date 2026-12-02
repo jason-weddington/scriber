@@ -153,6 +153,9 @@ test('the status line says what to do next in every phase', () => {
     [{ phase: 'failed', error: 'Part 1 of 1 could not be transcribed.' }, 'The transcript is not ready.'],
   ];
   for (const [patch, want] of cases) expect(statusText({ ...base, ...patch }), JSON.stringify(patch)).toBe(want);
+  const cleaning = { ...base, phase: 'transcribing' as const, postProcessing: true };
+  expect(statusText(cleaning, 'claude'), 'Claude is named, never local AI').toBe('Post-processing with Claude…');
+  expect(statusText(cleaning, 'ollama')).toBe('Post-processing with local AI…');
 });
 
 test('the bar geometry is 4 px bars 2 px apart, at most 512 levels', () => {

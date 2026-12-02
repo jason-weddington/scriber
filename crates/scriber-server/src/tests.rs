@@ -752,6 +752,11 @@ fn production_engine_config_and_cli_entry() {
     assert!(cfg.clipboard.is_none(), "clipboard is None");
     assert!(cfg.library, "library is enabled");
     assert_eq!(
+        cfg.claude,
+        scriber_engine::ClaudeSource::Off,
+        "the server never starts the claude CLI"
+    );
+    assert_eq!(
         cfg.lexicon,
         LexiconSource::Bundled,
         "bundled SCOWL dictionary inherited from EngineConfig::new"

@@ -134,6 +134,9 @@ export interface EntryExport {
   path: string;
 }
 
+/** Which model cleans up each transcript: the local Ollama server (the default) or Claude through the claude CLI. */
+export type CleanupBackend = 'ollama' | 'claude';
+
 /** The user's settings. */
 export interface Settings {
   /** Whether new recordings are summarized by the local model (Ollama). */
@@ -172,6 +175,8 @@ export interface Settings {
   pasteIntoApp: boolean;
   /** Read-only: whether macOS lets Scriber post the paste keystroke (Accessibility), as the engine found it when it answered; never saved. */
   pastePermission: boolean;
+  /** Which model post-processing asks: 'ollama' (the default; the core reads anything but "claude" as it) or 'claude', the only setting that sends transcripts off the Mac. */
+  cleanupBackend: CleanupBackend;
 }
 
 /** The input devices the microphone menu offers. */

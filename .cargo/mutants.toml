@@ -11,8 +11,11 @@ examine_globs = [
 # The Trash adapter would move real folders to the user's Trash, so tests use
 # a stand-in (DataDir::with_trash) instead. The paste keystroke would post ⌘V
 # into whatever app is in front, so tests use a stand-in (Adapters::paster).
+# The claude CLI process would send text to Anthropic on the user's account,
+# so tests use a scripted stand-in (Adapters::claude); claude.rs holds the rules.
 # Server test modules live under src/tests* and are excluded from production mutation scope.
 exclude_globs = [
+    "crates/scriber-engine/src/claude_proc.rs",
     "crates/scriber-engine/src/device.rs",
     "crates/scriber-engine/src/keystroke.rs",
     "crates/scriber-engine/src/trash.rs",

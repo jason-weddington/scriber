@@ -2749,7 +2749,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     modelFolder: '/mac/custom/models',
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
-    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false,
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -2797,6 +2797,8 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toHaveCount(0);
     await expect(dialog.getByRole('switch', { name: 'Paste into the app you were using' })).toHaveCount(0);
     await expect(dialog.getByRole('button', { name: 'Open System Settings…' })).toHaveCount(0);
+    await expect(dialog.getByRole('combobox', { name: 'Cleanup backend' }), 'the server never offers Claude').toHaveCount(0);
+    await expect(dialog.getByText('Transcripts stay on this Mac.')).toHaveCount(0);
     await expect(dialog.getByRole('switch')).toHaveCount(2);
 
     await expect(dialog.getByLabel('Split into parts at a pause')).toHaveValue('1500');
@@ -3447,7 +3449,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-a/models',
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
-    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false,
+    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3464,7 +3466,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-b/models',
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
-    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false,
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
 
   let releaseStaleEntryA: (() => void) | null = null;

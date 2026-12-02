@@ -258,6 +258,7 @@ impl FakeEngineBundle {
                     warmer: Arc::new(FakeWarmer),
                     trash: test_trash,
                     paster: Arc::new(scriber_engine::NoPaster),
+                    claude: Arc::new(scriber_engine::NoLauncher),
                 }
             },
             events,

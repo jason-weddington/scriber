@@ -160,7 +160,7 @@ export function makeDefaultSettings() {
     modelFolder: '/server/models',
     toggleShortcut: 'Opt+Cmd+D',
     pauseShortcut: 'Opt+Cmd+P',
-    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false,
+    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
 }
 
