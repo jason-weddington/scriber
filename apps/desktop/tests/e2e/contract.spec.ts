@@ -81,10 +81,15 @@ const CALLS: Call[] = [
   { fn: 'act', args: ['accept', 'Edited.'], command: 'dictation_act', sent: { action: 'accept', text: 'Edited.' } },
   { fn: 'act', args: ['downloadModel'], command: 'dictation_act', sent: { action: 'downloadModel', text: '' } },
   { fn: 'act', args: ['undoLearn'], command: 'dictation_act', sent: { action: 'undoLearn', text: '' } },
-  { fn: 'libraryList', args: [], command: 'library_list', sent: {} },
+  { fn: 'libraryList', args: [], command: 'library_list', sent: { query: '' } },
+  { fn: 'libraryList', args: ['budget'], command: 'library_list', sent: { query: 'budget' } },
   { fn: 'libraryGet', args: ['20261026-140309'], command: 'library_get', sent: { id: '20261026-140309' } },
   { fn: 'libraryCopy', args: ['20261026-140309'], command: 'library_copy', sent: { id: '20261026-140309' } },
   { fn: 'libraryDelete', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'deleteEntry', text: '20261026-140309' } },
+  { fn: 'libraryRename', args: ['20261026-140309', 'Board notes'], command: 'dictation_act', sent: { action: 'renameEntry', text: '{"id":"20261026-140309","name":"Board notes"}' } },
+  // The stubbed save panel answers SAVED; the core then writes there.
+  { fn: 'libraryExport', args: ['20261026-140309', 'Board: notes.'], command: 'dictation_act', sent: { action: 'exportEntry', text: '{"id":"20261026-140309","path":"/saved/Board notes.md"}' } },
+  { fn: 'libraryReveal', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'revealEntry', text: '20261026-140309' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
@@ -135,6 +140,8 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       const callbacks: ((e: unknown) => void)[] = [];
       // What the stubbed open panel answers: a file, then a cancel.
       let picked: string | null = '/picked/terms.txt';
+      // What the stubbed save panel answers: a path, then (after CALLS) a cancel.
+      let saved: string | null = '/saved/Board notes.md';
       let fullscreen: boolean | 'reject' | Promise<boolean> = true;
       const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
       w.__TAURI_INTERNALS__ = {
@@ -143,6 +150,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
           log.push({ command, args });
           if (command === 'plugin:window|is_fullscreen') return fullscreen === 'reject' ? Promise.reject(new Error('gone')) : Promise.resolve(fullscreen);
           if (command === 'plugin:dialog|open') return Promise.resolve(picked);
+          if (command === 'plugin:dialog|save') return Promise.resolve(saved);
           return Promise.resolve(command === 'plugin:app|version' ? '9.9.9' : null);
         },
         transformCallback: (cb: (e: unknown) => void) => {
@@ -152,6 +160,9 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       };
       try {
         for (const c of calls) await bridge[c.fn]?.(...c.args);
+        saved = null;
+        const exportCancelled = await bridge.libraryExport?.('20261026-140309', 'Board notes');
+        log.push({ command: 'exported', args: { cancelled: exportCancelled } });
         const chosen = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
         picked = null;
         const cancelled = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
@@ -200,7 +211,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       return log;
     }, [CALLS, SNAPSHOT] as const);
 
-    const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen'].includes(c.command));
+    const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen', 'exported'].includes(c.command));
     expect(commandCalls.map((c) => c.command)).toEqual(CALLS.map((c) => c.command));
 
     for (const [i, call] of CALLS.entries()) {
@@ -237,6 +248,13 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     expect(sent.find((c) => c.command === 'picked')?.args).toEqual({ chosen: '/picked/terms.txt', cancelled: null });
     expect(sent.find((c) => c.command === 'foldered')?.args).toEqual({ chosen: '/picked/Models', cancelled: null });
     expect(panels[2]?.args).toEqual({ options: { multiple: false, directory: true, defaultPath: '/data/models' } });
+
+    // Export…'s save panel goes through the dialog plugin, suggesting the entry's name as a .md file; a cancel sends nothing to the core.
+    const savePanels = sent.filter((c) => c.command === 'plugin:dialog|save');
+    expect(savePanels).toHaveLength(2);
+    expect(savePanels[0]?.args).toEqual({ options: { defaultPath: 'Board- notes.md', filters: [{ name: 'Markdown', extensions: ['md'] }] } });
+    expect(savePanels[1]?.args).toEqual({ options: { defaultPath: 'Board notes.md', filters: [{ name: 'Markdown', extensions: ['md'] }] } });
+    expect(sent.find((c) => c.command === 'exported')?.args).toEqual({ cancelled: null });
 
     // The version comes from Tauri's own app plugin, passed through.
     expect(sent.some((c) => c.command === 'plugin:app|version')).toBe(true);

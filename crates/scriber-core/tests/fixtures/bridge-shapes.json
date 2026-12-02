@@ -97,6 +97,14 @@
     "title": "2026-10-26 14:03:09",
     "summary": "A note about the board."
   },
+  "entryRename": {
+    "id": "20261026-140309",
+    "name": "Board notes"
+  },
+  "entryExport": {
+    "id": "20261026-140309",
+    "path": "/Users/me/Documents/Board notes.md"
+  },
   "settings": {
     "summaries": true,
     "libraryOpen": true,

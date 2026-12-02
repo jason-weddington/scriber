@@ -253,6 +253,47 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('a library entry being renamed', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+      await expect(page.getByRole('textbox', { name: 'Name' })).toBeFocused();
+      await expectNoViolations(page);
+    });
+
+    test('a library entry refused a blank name', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+      await page.getByRole('textbox', { name: 'Name' }).fill(' ');
+      await page.getByRole('textbox', { name: 'Name' }).press('Enter');
+      await expect(page.getByRole('main').getByRole('alert')).toHaveText('A recording needs a name.');
+      await expectNoViolations(page);
+    });
+
+    test('a library entry just exported, its trash button hovered', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
+      await expect(page.locator('.entry-status')).toHaveText('Exported to Preloaded recording number 2.md.');
+      await page.getByRole('main').getByRole('button', { name: 'Move to Trash' }).hover();
+      await expectNoViolations(page);
+    });
+
+    test('the library searched, some matching', async ({ page }) => {
+      await open(page, { library: '12' });
+      await page.getByRole('searchbox', { name: 'Search recordings' }).fill('number 1');
+      await expect(page.locator('#library li')).toHaveCount(4);
+      await expectNoViolations(page);
+    });
+
+    test('the library searched, none matching', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.getByRole('searchbox', { name: 'Search recordings' }).fill('nowhere');
+      await expect(page.locator('#library')).toContainText('No recordings match.');
+      await expectNoViolations(page);
+    });
+
     test('a library entry shown, its row hovered', async ({ page }) => {
       await open(page, { library: '3' });
       await page.locator('#library li').nth(1).getByRole('button').first().click();

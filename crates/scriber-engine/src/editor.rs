@@ -1,4 +1,5 @@
-//! Opening the glossary in the user's text editor through macOS's `open`.
+//! Opening the glossary in the user's text editor, and showing a library
+//! entry's folder in the Finder, through macOS's `open`.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -13,7 +14,8 @@ use scriber_core::ports::{PortError, fail};
 pub const OPEN: &str = "/usr/bin/open";
 
 /// A file opener at `binary` that takes `-t <path>`, as macOS's `open` does:
-/// the file opens in the app registered for plain text.
+/// the file opens in the app registered for plain text; and `-R <path>`:
+/// the Finder shows it, selected.
 pub struct TextEditor {
     binary: PathBuf,
 }
@@ -29,6 +31,22 @@ impl TextEditor {
     #[must_use]
     pub fn args(path: &Path) -> Vec<OsString> {
         vec![OsString::from("-t"), path.into()]
+    }
+
+    /// The arguments that show `path` selected in the Finder.
+    #[must_use]
+    pub fn reveal_args(path: &Path) -> Vec<OsString> {
+        vec![OsString::from("-R"), path.into()]
+    }
+
+    /// Shows `path` selected in the Finder, changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// The opener cannot be started, or it exits with a failure (as `open`
+    /// does when nothing is at `path`).
+    pub fn reveal(&self, path: &Path) -> Result<(), PortError> {
+        self.run(Self::reveal_args(path))
     }
 
     /// Opens `path` in the default text editor, first creating it (and its
@@ -49,8 +67,14 @@ impl TextEditor {
         {
             return Err(fail(e));
         }
+        self.run(Self::args(path))
+    }
+
+    /// Runs the opener with `args`; a failed exit is an error carrying its
+    /// status and standard error.
+    fn run(&self, args: Vec<OsString>) -> Result<(), PortError> {
         let output = Command::new(&self.binary)
-            .args(Self::args(path))
+            .args(args)
             .output()
             .map_err(fail)?;
         if output.status.success() {

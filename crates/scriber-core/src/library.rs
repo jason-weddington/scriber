@@ -19,7 +19,9 @@
 //! `cleanup` is the cleanup pass's outcome label ([`crate::cleanup`]) and
 //! `cleanup_error` why the model failed, when it did. `summary_model` is the
 //! model name sent for the summary (`""` = the engine's default), written
-//! once the summary lands.
+//! once the summary lands. A name the user gives an entry ([`rename`])
+//! replaces its summary with `summary_source` `"user"`, and no later model
+//! summary replaces it.
 
 use std::collections::BTreeSet;
 
@@ -136,6 +138,12 @@ const EXCERPT: &str = "excerpt";
 
 /// The summary came from the local model.
 pub(crate) const OLLAMA: &str = "ollama";
+
+/// The summary is a name the user gave the entry ([`rename`]).
+pub(crate) const USER: &str = "user";
+
+/// Why a model summary was not written: the user named the entry first.
+pub(crate) const NAMED: &str = "the user named the recording";
 
 /// entry.json as the archive writes it, keys in this order.
 #[derive(Serialize)]
@@ -313,28 +321,94 @@ pub(crate) fn archive(
     })
 }
 
-/// Replaces entry `id`'s summary with `summary` from the local model,
-/// keeping every other key of its entry.json.
+/// Rewrites entry `id`'s entry.json after `edit` changes it, keeping every
+/// key `edit` leaves alone: through `entry.json.partial` and a rename, so a
+/// reader sees the old file or the new one, never part of it.
 ///
 /// # Errors
 ///
-/// The entry cannot be read, is not a JSON object, or cannot be rewritten.
+/// The entry cannot be read, is not a JSON object, `edit` refuses it, or it
+/// cannot be rewritten.
+fn rewrite(
+    files: &dyn Files,
+    id: &str,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let path = entry_path(id, "entry.json");
+    let mut entry: Map<String, Value> =
+        serde_json::from_slice(&files.read(&path)?).map_err(fail)?;
+    edit(&mut entry)?;
+    let json = serde_json::to_vec(&entry).map_err(fail)?;
+    let partial = entry_path(id, "entry.json.partial");
+    files.write(&partial, &json)?;
+    files.rename(&partial, &path)
+}
+
+/// Replaces entry `id`'s summary with `summary` from the local model,
+/// keeping every other key of its entry.json, unless the user has named
+/// the entry ([`rename`]).
+///
+/// # Errors
+///
+/// The entry cannot be read, is not a JSON object, or cannot be rewritten;
+/// [`NAMED`], writing nothing, when its `summary_source` is `"user"`.
 pub(crate) fn set_summary(
     files: &dyn Files,
     id: &str,
     summary: &str,
     model: &str,
 ) -> Result<(), PortError> {
-    let path = entry_path(id, "entry.json");
-    let mut entry: Map<String, Value> =
-        serde_json::from_slice(&files.read(&path)?).map_err(fail)?;
-    let _summary = entry.insert("summary".to_string(), Value::from(summary));
-    let _source = entry.insert("summary_source".to_string(), Value::from(OLLAMA));
-    let _model = entry.insert("summary_model".to_string(), Value::from(model));
-    let json = serde_json::to_vec(&entry).map_err(fail)?;
-    let partial = entry_path(id, "entry.json.partial");
-    files.write(&partial, &json)?;
-    files.rename(&partial, &path)
+    rewrite(files, id, |entry| {
+        if entry.get("summary_source").and_then(Value::as_str) == Some(USER) {
+            return Err(PortError(NAMED.to_string()));
+        }
+        let _summary = entry.insert("summary".to_string(), Value::from(summary));
+        let _source = entry.insert("summary_source".to_string(), Value::from(OLLAMA));
+        let _model = entry.insert("summary_model".to_string(), Value::from(model));
+        Ok(())
+    })
+}
+
+/// A name the user typed, as kept: on one line (every whitespace run as one
+/// space, trimmed); `None` when nothing is left.
+#[must_use]
+pub fn clean_name(raw: &str) -> Option<String> {
+    let name = collapse(raw);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Names entry `id` `name` (already a [`clean_name`]): its summary becomes
+/// `name` with `summary_source` `"user"`, every other key kept, written
+/// like [`set_summary`]. Only an entry [`list`] shows is renamed: `false`,
+/// touching nothing, otherwise.
+///
+/// # Errors
+///
+/// The entry cannot be rewritten.
+pub(crate) fn rename(files: &dyn Files, id: &str, name: &str) -> Result<bool, PortError> {
+    if !listed(files, id) {
+        return Ok(false);
+    }
+    rewrite(files, id, |entry| {
+        let _summary = entry.insert("summary".to_string(), Value::from(name));
+        let _source = entry.insert("summary_source".to_string(), Value::from(USER));
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// Entry `id` as Markdown: its summary (the name the window shows) as a `#`
+/// heading, a blank line, then its transcript without trailing whitespace
+/// and one final newline. `None` when [`list`] does not show the entry or
+/// its transcript is unreadable.
+#[must_use]
+pub fn markdown(files: &dyn Files, id: &str) -> Option<String> {
+    if !valid_id(id) {
+        return None;
+    }
+    let entry = read_entry(files, id)?;
+    let text = transcript(files, id)?;
+    Some(format!("# {}\n\n{}\n", entry.summary, text.trim_end()))
 }
 
 /// Entry `id` as listed, if its entry.json has a string title and summary.
@@ -374,6 +448,31 @@ pub fn list(files: &dyn Files) -> Vec<LibraryEntry> {
     entries
 }
 
+/// The entries [`list`] shows whose summary or transcript contains
+/// `query`, ignoring case and treating every whitespace run (in both) as one
+/// space, newest first; every entry when `query` is blank. An entry whose
+/// summary matches is kept without its transcript being read.
+#[must_use]
+pub fn search(files: &dyn Files, query: &str) -> Vec<LibraryEntry> {
+    let needle = collapse(&query.to_lowercase());
+    let found = |text: &str| collapse(&text.to_lowercase()).contains(&needle);
+    list(files)
+        .into_iter()
+        .filter(|e| found(&e.summary) || transcript(files, &e.id).is_some_and(|t| found(&t)))
+        .collect()
+}
+
+/// Whether [`list`] shows entry `id`: a valid id whose entry.json is there
+/// and valid.
+pub(crate) fn listed(files: &dyn Files, id: &str) -> bool {
+    valid_id(id) && read_entry(files, id).is_some()
+}
+
+/// Entry `id`'s folder, relative to the data folder.
+pub(crate) fn folder(id: &str) -> String {
+    format!("{LIBRARY}/{id}")
+}
+
 /// Moves entry `id`'s folder to the Trash. Only an entry [`list`] shows is
 /// moved: `false`, touching nothing, when `id` is not a valid id or its
 /// entry.json is missing or invalid.
@@ -382,10 +481,10 @@ pub fn list(files: &dyn Files) -> Vec<LibraryEntry> {
 ///
 /// The folder cannot be moved.
 pub(crate) fn trash(files: &dyn Files, id: &str) -> Result<bool, PortError> {
-    if !valid_id(id) || read_entry(files, id).is_none() {
+    if !listed(files, id) {
         return Ok(false);
     }
-    files.trash(&format!("{LIBRARY}/{id}"))?;
+    files.trash(&folder(id))?;
     Ok(true)
 }
 

@@ -2407,6 +2407,60 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
   }
 });
 
+// ---- the library's search, rename and export over the web; no Reveal in Finder
+
+test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal is not offered', async ({
+  page,
+}) => {
+  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.' };
+  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup' };
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    initialLibrary: [
+      { entry, transcript: 'The budget is fine. \n' },
+      { entry: other, transcript: 'Nothing new.' },
+    ],
+  });
+
+  try {
+    await attachWebTestHook(page);
+    await openWeb(page, server.url);
+    await expect(page.locator('#library li')).toHaveCount(2);
+
+    await page.getByRole('searchbox', { name: 'Search recordings' }).fill('BUDGET');
+    await expect(page.locator('#library li')).toHaveCount(1);
+    const queried = server.log.filter((e) => e.kind === 'rpc' && e.call === 'library_list').map((e) => (e as { argKeys: string[] }).argKeys);
+    expect(queried[0], 'a plain listing sends {}').toEqual([]);
+    expect(queried.at(-1), 'a search sends its query').toEqual(['query']);
+    await page.getByRole('searchbox', { name: 'Search recordings' }).press('Escape');
+    await expect(page.locator('#library li')).toHaveCount(2);
+
+    await page.locator('#library li').first().getByRole('button').first().click();
+    await expect(page.locator('#entry-transcript')).toHaveValue('The budget is fine. \n');
+    await expect(page.getByRole('main').getByRole('button', { name: 'Reveal in Finder' })).toHaveCount(0);
+
+    const download = page.waitForEvent('download');
+    await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('Board- notes.md');
+    const path = await file.path();
+    expect(readFileSync(path, 'utf8')).toBe('# Board: notes.\n\nThe budget is fine.\n');
+    await expect(page.locator('.entry-status')).toHaveText('Exported to Board- notes.md.');
+    expect(server.log.some((e) => e.kind === 'rpc' && 'action' in e && e.action === 'exportEntry'), 'no exportEntry over the wire').toBe(false);
+
+    await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+    await page.getByRole('textbox', { name: 'Name' }).fill('Budget');
+    await page.getByRole('textbox', { name: 'Name' }).press('Enter');
+    await expect(page.getByRole('main').getByRole('heading', { level: 2 })).toHaveText('Budget');
+    await expect(page.locator('#library li').first().locator('.entry-summary')).toHaveText('Budget');
+    expect(server.log.some((e) => e.kind === 'rpc' && 'action' in e && e.action === 'renameEntry')).toBe(true);
+    // The download's object URL is let go a second after the click.
+    await page.waitForTimeout(1200);
+  } finally {
+    await server.close();
+  }
+});
+
 // ---- AC 18: No layout shift & axe accessibility in light and dark on affected web states
 
 for (const colorScheme of ['light', 'dark'] as const) {
@@ -3456,7 +3510,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
       return false;
     });
     await page.locator('#library li').first().getByRole('button').first().click();
-    await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-11-22 10:00:00');
+    await expect(page.getByRole('heading', { level: 2 })).toHaveText('Summary from Server A');
     await expect.poll(() => releaseStaleEntryA !== null).toBe(true);
 
     // Switch from Server A to Server B via Settings -> Connect.

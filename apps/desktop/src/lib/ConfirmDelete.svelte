@@ -5,6 +5,7 @@
   // traps focus and makes the window behind it inert; closing it hands the
   // focus back to the button that opened it, when that button is still there.
 
+  import TrashIcon from './TrashIcon.svelte';
   import type { DeleteTarget } from './types';
 
   interface Props {
@@ -68,6 +69,7 @@
         if (target !== null) onconfirm(target.id);
       }}
     >
+      <TrashIcon size={16} />
       Move to Trash
     </button>
   </div>

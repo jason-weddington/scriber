@@ -96,7 +96,8 @@ pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
 pub use scriber_core::model::{
-    Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
+    Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Settings,
+    Snapshot,
 };
 pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
@@ -217,7 +218,8 @@ pub struct EngineConfig {
     /// settings.json names none.
     pub summary_model: String,
     /// The program that opens the glossary in a text editor
-    /// ([`Engine::open_vocabulary`]); macOS's `open` ([`OPEN`]).
+    /// ([`Engine::open_vocabulary`]) and shows a library entry's folder in
+    /// the Finder ([`Engine::library_reveal`]); macOS's `open` ([`OPEN`]).
     pub editor: PathBuf,
     /// How often the cleanup model's keep-alive is renewed while the cleanup
     /// setting is on ([`KEEP_WARM_INTERVAL`]).
@@ -842,7 +844,7 @@ impl Engine {
             session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
-            files: DataDir::with_trash(data_dir, trash),
+            files: DataDir::with_trash(data_dir, trash).with_opener(editor.clone()),
             clipboard,
             events,
             queue: Jobs(Weak::clone(weak)),
@@ -1010,7 +1012,10 @@ impl Engine {
             | Action::Copy
             | Action::Accept
             | Action::UndoLearn
-            | Action::DeleteEntry => {}
+            | Action::DeleteEntry
+            | Action::RenameEntry
+            | Action::ExportEntry
+            | Action::RevealEntry => {}
         }
         Ok(())
     }
@@ -1452,8 +1457,17 @@ impl Engine {
     /// It does not wait for the session.
     #[must_use]
     pub fn library(&self) -> Vec<LibraryEntry> {
+        self.library_search("")
+    }
+
+    /// The library entries whose summary or transcript contains `query`
+    /// ([`library::search`]: any case, whitespace runs as one space), newest
+    /// first; all of them when `query` is blank, none when the library is
+    /// off. It does not wait for the session.
+    #[must_use]
+    pub fn library_search(&self, query: &str) -> Vec<LibraryEntry> {
         if self.0.library {
-            library::list(&self.0.files)
+            library::search(&self.0.files, query)
         } else {
             Vec::new()
         }
@@ -1499,7 +1513,63 @@ impl Engine {
     /// [`DictationError::Trash`]: the folder could not be moved.
     /// [`EngineError::ShutDown`]: the engine has shut down.
     pub fn library_delete(&self, id: &str) -> Result<(), EngineError> {
-        match self.act(Action::DeleteEntry, id) {
+        self.library_act(Action::DeleteEntry, id)
+    }
+
+    /// Names library entry `id` `name` (on one line): it replaces the entry's
+    /// summary for good, so a model summary that lands later is dropped, and
+    /// an [`Event::State`] whose `library_revision` has grown is delivered.
+    /// Legal in every phase. It is [`Self::act`] with [`Action::RenameEntry`]
+    /// and a [`EntryRename`] as JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: the id names no entry the library
+    /// lists, or the library is off. [`EngineError::Refused`] with
+    /// [`DictationError::EmptyName`] (a blank name) or
+    /// [`DictationError::Rename`] (entry.json could not be rewritten).
+    /// [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_rename(&self, id: &str, name: &str) -> Result<(), EngineError> {
+        let text = serde_json::json!({ "id": id, "name": name }).to_string();
+        self.library_act(Action::RenameEntry, &text)
+    }
+
+    /// Writes library entry `id` as Markdown (its name as a `#` heading, then
+    /// its transcript) to `path`, an absolute path ending in `.md`, replacing
+    /// any file there. Legal in every phase; the library is untouched. It is
+    /// [`Self::act`] with [`Action::ExportEntry`] and a
+    /// [`EntryExport`] as JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: as for [`Self::library_rename`].
+    /// [`EngineError::Refused`] with [`DictationError::ExportPath`] (not an
+    /// absolute `.md` path) or [`DictationError::Export`] (the file could
+    /// not be written). [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_export(&self, id: &str, path: &str) -> Result<(), EngineError> {
+        let text = serde_json::json!({ "id": id, "path": path }).to_string();
+        self.library_act(Action::ExportEntry, &text)
+    }
+
+    /// Shows library entry `id`'s folder selected in the Finder, through
+    /// [`EngineConfig::editor`] (`open -R`). Legal in every phase. It is
+    /// [`Self::act`] with [`Action::RevealEntry`] and the id as text.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: as for [`Self::library_rename`].
+    /// [`EngineError::Refused`] with [`DictationError::Reveal`]: the Finder
+    /// could not show it. [`EngineError::ShutDown`]: the engine has shut
+    /// down.
+    pub fn library_reveal(&self, id: &str) -> Result<(), EngineError> {
+        self.library_act(Action::RevealEntry, id)
+    }
+
+    /// [`Self::act`] for a library action, answering nothing on success and
+    /// [`EngineError::NotInLibrary`] for the core's refusal of an entry it
+    /// does not list.
+    fn library_act(&self, action: Action, text: &str) -> Result<(), EngineError> {
+        match self.act(action, text) {
             Ok(_snapshot) => Ok(()),
             Err(EngineError::Refused(DictationError::NotInLibrary)) => {
                 Err(EngineError::NotInLibrary)

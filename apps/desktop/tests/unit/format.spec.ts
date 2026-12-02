@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { expect, test } from '@playwright/test';
 
 import {
@@ -39,6 +42,14 @@ import {
   COPIED_NOTICE,
   NEW_TITLE,
   statusAlert,
+  DELETE_SHORTCUT,
+  DELETE_TITLE,
+  deletesEntry,
+  entryMarkdown,
+  exportedNotice,
+  exportFileName,
+  exportRequest,
+  renameRequest,
 } from '../../src/lib/format';
 import type { InputDevices, Phase, Snapshot } from '../../src/lib/types';
 
@@ -490,4 +501,40 @@ test('capturing a shortcut reads the key code, not the character', () => {
   expect(capture({ altKey: true, metaKey: true }, 'Escape')).toEqual({ kind: 'cancel' });
   expect(capture({}, '')).toEqual({ kind: 'badKey' });
   expect(capture({ altKey: true }, 'ArrowLeft')).toEqual({ kind: 'badKey' });
+});
+
+test('⌘⌫ asks to move the shown entry to the Trash, and only ⌘⌫ alone', () => {
+  expect(deletesEntry(press('Backspace', { metaKey: true }))).toBe(true);
+  expect(deletesEntry(press('Backspace'))).toBe(false);
+  expect(deletesEntry(press('Delete', { metaKey: true }))).toBe(false);
+  for (const mod of ['ctrlKey', 'altKey', 'shiftKey'] as const) {
+    expect(deletesEntry(press('Backspace', { metaKey: true, [mod]: true })), mod).toBe(false);
+  }
+  expect(DELETE_SHORTCUT).toEqual({ aria: 'Meta+Backspace', hint: '⌘⌫' });
+  expect(DELETE_TITLE).toBe(`Move to Trash (${DELETE_SHORTCUT.hint})`);
+});
+
+test('an entry exports as the core writes it: name heading, blank line, transcript, one newline', () => {
+  expect(entryMarkdown('Board notes', 'First.\n\nSecond. \n\n')).toBe('# Board notes\n\nFirst.\n\nSecond.\n');
+  expect(entryMarkdown('x', 'kept\u00a0\u3000')).toBe('# x\n\nkept\n');
+  expect(entryMarkdown('x', 'zero width\uFEFF')).toBe('# x\n\nzero width\uFEFF\n');
+  expect(entryMarkdown('x', '')).toBe('# x\n\n\n');
+});
+
+test('Export suggests a file name from the entry name', () => {
+  expect(exportFileName('Board notes')).toBe('Board notes.md');
+  expect(exportFileName(' a/b: c ')).toBe('a-b- c.md');
+  expect(exportFileName('   ')).toBe('Recording.md');
+  expect(exportFileName('A dictated note.')).toBe('A dictated note.md');
+  expect(exportFileName(' ... ')).toBe('Recording.md');
+  expect(exportFileName('é'.repeat(120))).toBe(`${'é'.repeat(100)}.md`);
+  expect(exportFileName(`${'a'.repeat(99)} b`)).toBe(`${'a'.repeat(99)}.md`);
+  expect(exportedNotice('/Users/me/Board notes.md')).toBe('Exported to Board notes.md.');
+  expect(exportedNotice('Board notes.md')).toBe('Exported to Board notes.md.');
+});
+
+test('rename and export requests are the fixture shapes as JSON', () => {
+  const shapes = JSON.parse(readFileSync(resolve(process.cwd(), '../../crates/scriber-core/tests/fixtures/bridge-shapes.json'), 'utf8')) as Record<string, Record<string, unknown>>;
+  expect(JSON.parse(renameRequest('20261026-140309', 'Board notes'))).toEqual(shapes.entryRename);
+  expect(JSON.parse(exportRequest('20261026-140309', '/Users/me/Documents/Board notes.md'))).toEqual(shapes.entryExport);
 });

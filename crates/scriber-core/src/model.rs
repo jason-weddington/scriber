@@ -72,6 +72,15 @@ pub enum Action {
     /// Move the library entry whose id is the action's text to the Trash.
     /// Legal in every phase: an entry is apart from the session.
     DeleteEntry,
+    /// Rename a library entry: the action's text is an [`EntryRename`] as
+    /// JSON. Legal in every phase.
+    RenameEntry,
+    /// Write a library entry as Markdown to a file the user chose: the
+    /// action's text is an [`EntryExport`] as JSON. Legal in every phase.
+    ExportEntry,
+    /// Show the folder of the library entry whose id is the action's text
+    /// in the Finder. Legal in every phase.
+    RevealEntry,
 }
 
 impl fmt::Display for Action {
@@ -89,6 +98,9 @@ impl fmt::Display for Action {
             Self::DownloadModel => "download the speech model",
             Self::UndoLearn => "undo learning",
             Self::DeleteEntry => "delete the recording",
+            Self::RenameEntry => "rename the recording",
+            Self::ExportEntry => "export the recording",
+            Self::RevealEntry => "show the recording in the Finder",
         })
     }
 }
@@ -164,6 +176,28 @@ pub struct LibraryEntry {
     /// One sentence: the local model's summary, or an excerpt of the
     /// transcript.
     pub summary: String,
+}
+
+/// [`Action::RenameEntry`]'s text: which entry, and the name the user gave
+/// it (it replaces the entry's summary).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryRename {
+    /// The entry's id.
+    pub id: String,
+    /// The new name, as typed.
+    pub name: String,
+}
+
+/// [`Action::ExportEntry`]'s text: which entry, and the absolute path of the
+/// `.md` file to write it to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryExport {
+    /// The entry's id.
+    pub id: String,
+    /// Where the Markdown goes: an absolute path ending in `.md`.
+    pub path: String,
 }
 
 /// The user's settings.

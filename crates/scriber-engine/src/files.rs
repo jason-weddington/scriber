@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use scriber_core::ports::{Files, PortError, fail};
 
+use crate::editor::{OPEN, TextEditor};
+
 /// Moves a folder (given as an absolute path) to a Trash.
 pub type TrashFolder = fn(&Path) -> Result<(), PortError>;
 
@@ -14,11 +16,13 @@ pub type TrashFolder = fn(&Path) -> Result<(), PortError>;
 pub struct DataDir {
     root: PathBuf,
     trash: TrashFolder,
+    opener: TextEditor,
 }
 
 impl DataDir {
     /// The data folder at `root`, which need not exist yet; a trashed folder
-    /// goes to the user's Trash.
+    /// goes to the user's Trash, and a revealed one is shown by macOS's
+    /// `open -R` ([`OPEN`]).
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         Self::with_trash(root, crate::trash::to_trash)
@@ -28,7 +32,21 @@ impl DataDir {
     /// instead of to the user's Trash (a test's stand-in, say).
     #[must_use]
     pub fn with_trash(root: PathBuf, trash: TrashFolder) -> Self {
-        Self { root, trash }
+        Self {
+            root,
+            trash,
+            opener: TextEditor::new(PathBuf::from(OPEN)),
+        }
+    }
+
+    /// This data folder, revealing a path with the `open`-like program at
+    /// `binary` ([`TextEditor::reveal`]) instead of macOS's.
+    #[must_use]
+    pub fn with_opener(self, binary: PathBuf) -> Self {
+        Self {
+            opener: TextEditor::new(binary),
+            ..self
+        }
     }
 
     /// The folder's root.
@@ -76,5 +94,9 @@ impl Files for DataDir {
             return Err(PortError("no such folder".to_string()));
         }
         (self.trash)(&path)
+    }
+
+    fn reveal(&self, path: &str) -> Result<(), PortError> {
+        self.opener.reveal(&self.root.join(path))
     }
 }

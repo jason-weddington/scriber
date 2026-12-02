@@ -237,6 +237,14 @@ pub trait Files {
     ///
     /// The folder is missing or cannot be moved.
     fn trash(&self, folder: &str) -> Result<(), PortError>;
+
+    /// Shows the file or folder at `path` selected in the user's file
+    /// manager (the Finder on macOS), changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is at `path`, or the file manager cannot show it.
+    fn reveal(&self, path: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.

@@ -4,7 +4,9 @@
   // lives in the core; this file shows its snapshot and sends the user's
   // actions. Patterns: docs/tauri-design-notes.md. The library drawer on the
   // left lists past dictations; selecting one shows it in place of the
-  // recorder until New.
+  // recorder until New. A shown entry can be renamed (its pencil, or a
+  // double-click on its name), exported as Markdown, revealed in the Finder
+  // and moved to the Trash (its trash button, or ⌘⌫).
   import { onMount, tick, untrack } from 'svelte';
 
   import {
@@ -18,8 +20,11 @@
     isWebBackend,
     libraryCopy,
     libraryDelete,
+    libraryExport,
     libraryGet,
     libraryList,
+    libraryRename,
+    libraryReveal,
     learnedVocabularyOpen,
     observeWebConnectDecision,
     onDictationChanged,
@@ -49,6 +54,10 @@
     controlsFor,
     COPIED_MS,
     COPIED_NOTICE,
+    DELETE_SHORTCUT,
+    DELETE_TITLE,
+    deletesEntry,
+    exportedNotice,
     NEW_TITLE,
     DEFAULT_PAUSE_SHORTCUT,
     DEFAULT_TOGGLE_SHORTCUT,
@@ -132,11 +141,29 @@
   let listedRevision = -1;
   // Which fetch is the latest, so a slow earlier answer cannot overwrite it.
   let listing = 0;
-  // The library entry shown in place of the recorder, if any.
-  let entry = $state<{ id: string; title: string; transcript: string | null } | null>(null);
+  // The drawer's search: what is typed, the entries that match it (null
+  // while it is blank, so the drawer shows them all) and which search is the
+  // latest, so a slow earlier answer cannot overwrite it.
+  let query = $state('');
+  let matches = $state<LibraryEntry[] | null>(null);
+  let searching = 0;
+  // The library entry shown in place of the recorder, if any; `summary` is
+  // its name, kept up to date by each listing.
+  let entry = $state<{ id: string; title: string; summary: string; transcript: string | null } | null>(null);
   let entryError = $state<string | null>(null);
-  let entryCopied = $state(false);
-  let entryCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  // The shown entry's one-line status ("Copied to the clipboard.", "Exported
+  // to …"), which lets go after COPIED_MS.
+  let entryStatus = $state('');
+  let entryStatusTimer: ReturnType<typeof setTimeout> | undefined;
+  // Renaming the shown entry: whether its name is a text field, what it
+  // holds, and whether the rename is in flight.
+  let renaming = $state(false);
+  let renameDraft = $state('');
+  let renameBusy = $state(false);
+  let renameId = '';
+  let renameInput = $state<HTMLInputElement>();
+  // Whether an export is in flight (its save panel included).
+  let exporting = $state(false);
   // The recording the confirmation asks about, and whether its move to the
   // Trash is in flight.
   let deleteTarget = $state<DeleteTarget | null>(null);
@@ -241,9 +268,37 @@
       if (mine !== listing || gen !== sessionGeneration) return;
       entries = got;
       libraryError = null;
+      const current = entry;
+      if (current !== null) {
+        const shown = got.find((e) => e.id === current.id);
+        if (shown !== undefined) current.summary = shown.summary;
+      }
+      if (query.trim() !== '') search(query);
     } catch (e) {
       if (mine === listing && gen === sessionGeneration) libraryError = errorText(e);
     }
+  }
+
+  /** The drawer's search field: lists the matching entries; only the latest search is kept, and a blank one shows them all. */
+  function search(text: string): void {
+    query = text;
+    searching += 1;
+    if (text.trim() === '') {
+      matches = null;
+      return;
+    }
+    const mine = searching;
+    const gen = sessionGeneration;
+    libraryList(text).then(
+      (got) => {
+        if (mine !== searching || gen !== sessionGeneration) return;
+        matches = got;
+        libraryError = null;
+      },
+      (e: unknown) => {
+        if (mine === searching && gen === sessionGeneration) libraryError = errorText(e);
+      },
+    );
   }
 
   function saveSettings(next: Settings, onOk: () => void, onErr: (msg: string) => void): void {
@@ -536,13 +591,14 @@
   async function select(chosen: LibraryEntry): Promise<void> {
     const gen = sessionGeneration;
     const req = ++entryRequest;
-    entry = { id: chosen.id, title: chosen.title, transcript: null };
+    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, transcript: null };
     entryError = null;
-    entryCopied = false;
+    entryStatus = '';
+    renaming = false;
     try {
       const transcript = await libraryGet(chosen.id);
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
-        entry = { id: chosen.id, title: chosen.title, transcript };
+        entry = { ...(entry as { id: string; title: string; summary: string }), transcript };
       }
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
@@ -579,7 +635,8 @@
       if (showing(id)) {
         entry = null;
         entryError = null;
-        entryCopied = false;
+        entryStatus = '';
+        renaming = false;
       }
     } catch (e) {
       if (gen !== sessionGeneration) return;
@@ -591,19 +648,97 @@
     }
   }
 
+  /** Shows `text` in the entry's status row for COPIED_MS. */
+  function flashEntry(text: string): void {
+    entryError = null;
+    entryStatus = text;
+    clearTimeout(entryStatusTimer);
+    entryStatusTimer = setTimeout(() => {
+      entryStatus = '';
+    }, COPIED_MS);
+  }
+
+  /** The pencil (or a double-click on the name): the name becomes a text field holding it, selected. */
+  function startRename(id: string, name: string): void {
+    renameId = id;
+    renameDraft = name;
+    renaming = true;
+    void tick().then(() => {
+      renameInput?.focus();
+      renameInput?.select();
+    });
+  }
+
+  /** Escape, or leaving the field: the name stays as it was. */
+  function cancelRename(): void {
+    if (!renameBusy) renaming = false;
+  }
+
+  /** Return in the name field: the core renames the entry (refusing a blank name), and the drawer lists it again. */
+  async function saveRename(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    renameBusy = true;
+    try {
+      const next = await libraryRename(id, renameDraft);
+      if (gen !== sessionGeneration) return;
+      accept(next);
+      if (showing(id)) {
+        renaming = false;
+        entryError = null;
+      }
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) {
+        entryError = errorText(e);
+        renameInput?.focus();
+      }
+    } finally {
+      renameBusy = false;
+    }
+  }
+
+  function renameKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      if (!renameBusy) void saveRename(renameId);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelRename();
+    }
+  }
+
+  /** Export…: the save panel, then the core writes the entry's Markdown; a cancelled panel does nothing. */
+  async function exportEntry(id: string, name: string): Promise<void> {
+    const gen = sessionGeneration;
+    exporting = true;
+    try {
+      const path = await libraryExport(id, name);
+      if (path !== null && gen === sessionGeneration && showing(id)) flashEntry(exportedNotice(path));
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  /** Reveal in Finder: the Finder shows the entry's folder. */
+  async function revealEntry(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    try {
+      await libraryReveal(id);
+      if (gen === sessionGeneration && showing(id)) entryError = null;
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    }
+  }
+
   async function copyEntry(id: string): Promise<boolean> {
     const gen = sessionGeneration;
     const req = entryRequest;
-    entryCopied = false;
+    entryStatus = '';
     try {
       await libraryCopy(id);
       if (gen !== sessionGeneration || req !== entryRequest || !showing(id)) return false;
-      entryError = null;
-      entryCopied = true;
-      clearTimeout(entryCopiedTimer);
-      entryCopiedTimer = setTimeout(() => {
-        entryCopied = false;
-      }, COPIED_MS);
+      flashEntry(COPIED_NOTICE);
       return true;
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(id)) {
@@ -682,9 +817,13 @@
     entries = [];
     libraryError = null;
     listedRevision = -1;
+    query = '';
+    matches = null;
+    searching += 1;
     entry = null;
     entryError = null;
-    entryCopied = false;
+    entryStatus = '';
+    renaming = false;
     settingsError = null;
     toggleError = null;
     version = '';
@@ -1000,13 +1139,13 @@
   function settingsClosed(): void { settingsOpen = false; settingsButton?.focus(); focusFromPointer = settingsFromPointer; pointerDown = false; }
 
   // In-window shortcuts: ⌘, opens Settings (in every phase, unless Settings is open or the focus is in a menu); ⌘N is New, Space is Record, Pause and Resume, Return
-  // is Done. A key whose action the phase does not allow does nothing here.
+  // is Done; with an entry shown, ⌘⌫ asks to move it to the Trash. None acts while Settings, Connect or the Trash confirmation is open. A key whose action the phase does not allow does nothing here.
   // Handling one cancels its default, so a button that merely has focus from
   // a click is not clicked as well; a button reached with Tab keeps Space and
   // Return for itself. A held key's repeats are swallowed.
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === 'Tab') pointerDown = false;
-    if (settingsOpen || connectOpen) return;
+    if (settingsOpen || connectOpen || deleteTarget !== null) return;
     if (e.target instanceof Element && e.target.closest('[role="menu"]') !== null) return;
     if (opensSettings(e)) {
       e.preventDefault();
@@ -1014,10 +1153,14 @@
       return;
     }
     if (entry !== null) {
-      // An entry is shown: only ⌘N (back to the recorder) acts.
+      // An entry is shown: only ⌘N (back to the recorder) and ⌘⌫ (Move to
+      // Trash, unless the focus is in a field that edits text) act.
       if (shortcut(e, 'idle', true) === 'new') {
         e.preventDefault();
         if (!e.repeat) newPressed();
+      } else if (deletesEntry(e) && !editsText(e.target)) {
+        e.preventDefault();
+        if (!e.repeat && !deleting) askDelete(entry.id, entry.title);
       }
       return;
     }
@@ -1027,6 +1170,13 @@
     e.preventDefault();
     swallowSpaceUp = e.key === ' ';
     if (!e.repeat && can(action)) void run(action);
+  }
+
+  /** Where ⌘⌫ deletes text instead: a text field the user can type in. */
+  function editsText(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    return target.matches(TEXT_FIELDS) && !(target as HTMLInputElement).readOnly;
   }
 
   function onKeyup(e: KeyboardEvent): void {
@@ -1054,20 +1204,90 @@
   <main>
     {#if entry !== null}
       <div class="entry-head">
-        <h2 class="entry-heading">{entry.title}</h2>
-        <button
-          type="button"
-          class="icon quiet"
-          aria-label="Move to Trash"
-          title="Move to Trash"
-          disabled={deleting}
-          onclick={() => {
-            if (entry !== null) askDelete(entry.id, entry.title);
-          }}
-        >
-          <TrashIcon />
-        </button>
+        {#if renaming}
+          <input
+            class="entry-rename"
+            type="text"
+            aria-label="Name"
+            spellcheck="false"
+            bind:this={renameInput}
+            bind:value={renameDraft}
+            readonly={renameBusy}
+            onkeydown={renameKeydown}
+            onblur={cancelRename}
+          />
+        {:else}
+          <!-- A double-click renames too; the pencil is the keyboard's way. -->
+          <h2
+            class="entry-heading"
+            title={rowSummary(entry.summary)}
+            ondblclick={() => {
+              if (entry !== null) startRename(entry.id, entry.summary);
+            }}
+          >
+            {rowSummary(entry.summary)}
+          </h2>
+          <button
+            type="button"
+            class="icon entry-action"
+            aria-label="Rename"
+            title="Rename"
+            onclick={() => {
+              if (entry !== null) startRename(entry.id, entry.summary);
+            }}
+          >
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+              <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M11.3 2.2l2.5 2.5-7.9 7.9-3.2.7.7-3.2z" />
+              <path fill="none" stroke="currentColor" stroke-width="1.3" d="M9.8 3.7l2.5 2.5" />
+            </svg>
+          </button>
+        {/if}
+        <div class="entry-actions">
+          <button
+            type="button"
+            class="icon entry-action"
+            aria-label="Export…"
+            title="Export…"
+            disabled={exporting || entry.transcript === null}
+            onclick={() => {
+              if (entry !== null) void exportEntry(entry.id, entry.summary);
+            }}
+          >
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+              <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" d="M8 10V2.5M5 5.5l3-3 3 3M2.5 9.5v3a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3" />
+            </svg>
+          </button>
+          {#if !webBackend}
+            <button
+              type="button"
+              class="icon entry-action"
+              aria-label="Reveal in Finder"
+              title="Reveal in Finder"
+              onclick={() => {
+                if (entry !== null) void revealEntry(entry.id);
+              }}
+            >
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 4a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" />
+              </svg>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="icon entry-action entry-delete"
+            aria-label="Move to Trash"
+            title={DELETE_TITLE}
+            aria-keyshortcuts={DELETE_SHORTCUT.aria}
+            disabled={deleting}
+            onclick={() => {
+              if (entry !== null) askDelete(entry.id, entry.title);
+            }}
+          >
+            <TrashIcon size={16} />
+          </button>
+        </div>
       </div>
+      <p class="entry-when">{entry.title}</p>
       {#if entry.transcript !== null}
         <div class="transcript">
           <label for="entry-transcript">Transcript</label>
@@ -1078,7 +1298,7 @@
         </div>
       {/if}
       <div class="status-row">
-        <p class="entry-status" class:visually-hidden={entryError !== null} aria-live="polite">{entryCopied ? 'Copied to the clipboard.' : ''}</p>
+        <p class="entry-status" class:visually-hidden={entryError !== null} aria-live="polite">{entryStatus}</p>
         {#if entryError !== null}
           <p class="error" role="alert" title={entryError}>{entryError}</p>
         {/if}
@@ -1202,6 +1422,9 @@
 
   <LibraryDrawer
     {entries}
+    {matches}
+    {query}
+    onsearch={search}
     open={settings.libraryOpen}
     selected={entry?.id ?? null}
     error={libraryError}

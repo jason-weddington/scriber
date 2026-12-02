@@ -520,23 +520,112 @@ button.icon {
   outline-offset: -2px;
 }
 
-/* An entry shown in the main pane: its heading, with the trash button at the
-   end of the row. */
+/* An entry shown in the main pane: its name (a text field while renamed,
+   the same height, so nothing moves) and the pencil beside it, then Export,
+   Reveal in Finder and Move to Trash at the end of the row. Each is a
+   bordered 28 px icon button with a 16 px glyph, visible at rest. */
 .entry-head {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  height: 28px;
 }
 
-.entry-head button.icon {
-  padding: 4px 6px;
+.entry-heading,
+.entry-rename {
+  height: 28px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+.entry-heading {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.entry-rename {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+}
+
+.entry-rename:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.entry-actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+button.entry-action {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
   color: var(--muted);
 }
 
-.entry-head button.icon:hover:not(:disabled) {
+button.entry-action:hover:not(:disabled) {
+  color: var(--text);
+}
+
+button.entry-delete:hover:not(:disabled) {
   color: var(--error);
+}
+
+.entry-when {
+  flex-shrink: 0;
+  margin: -4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The drawer's search field, above the list. */
+.library-search {
+  flex-shrink: 0;
+  padding: 8px 8px 2px;
+}
+
+.library-search input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.library-search input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.library-search input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 /* The confirmation before a recording goes to the Trash. */
@@ -582,12 +671,6 @@ button.danger {
   border-color: var(--error);
 }
 
-.entry-heading {
-  flex-shrink: 0;
-  margin: 0;
-  font-size: 15px;
-  font-variant-numeric: tabular-nums;
-}
 
 /* Settings: a centred modal over a dimming overlay. */
 .settings {

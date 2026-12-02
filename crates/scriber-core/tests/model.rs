@@ -548,6 +548,21 @@ mod tests {
             "delete the recording",
             "delete name"
         );
+        assert_eq!(
+            Action::RenameEntry.to_string(),
+            "rename the recording",
+            "rename name"
+        );
+        assert_eq!(
+            Action::ExportEntry.to_string(),
+            "export the recording",
+            "export name"
+        );
+        assert_eq!(
+            Action::RevealEntry.to_string(),
+            "show the recording in the Finder",
+            "reveal name"
+        );
         assert_eq!(Action::Accept.to_string(), "accept", "accept name");
     }
 

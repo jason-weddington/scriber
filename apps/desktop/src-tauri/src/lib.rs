@@ -60,12 +60,13 @@ mod commands {
         engine.act(action, &text).map_err(|e| e.to_string())
     }
 
-    /// `library_list`: the recording library, newest first.
+    /// `library_list`: the library entries matching `query` (all when it is blank), newest first.
     #[tauri::command]
     pub(crate) async fn library_list(
         engine: State<'_, Engine>,
+        query: String,
     ) -> Result<Vec<LibraryEntry>, String> {
-        Ok(engine.library())
+        Ok(engine.library_search(&query))
     }
 
     /// `library_get`: one library entry's transcript.

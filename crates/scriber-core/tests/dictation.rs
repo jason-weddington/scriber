@@ -5234,7 +5234,10 @@ mod tests {
             | Action::Accept
             | Action::DownloadModel
             | Action::UndoLearn
-            | Action::DeleteEntry => Phase::Idle,
+            | Action::DeleteEntry
+            | Action::RenameEntry
+            | Action::ExportEntry
+            | Action::RevealEntry => Phase::Idle,
         };
         assert_eq!(
             admitted.phase, want_phase,

@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
+import type { Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -90,6 +90,9 @@ export function statusText(s: Snapshot): string {
 
 /** The New button's tooltip: it is an icon, so its name and shortcut live here. */
 export const NEW_TITLE = 'New (⌘N)';
+
+/** The shown entry's trash button's tooltip, with its shortcut. */
+export const DELETE_TITLE = 'Move to Trash (⌘⌫)';
 
 /** The core's notice after a successful copy (`dictation::COPIED`). */
 export const COPIED_NOTICE = 'Copied to the clipboard.';
@@ -180,6 +183,14 @@ export const SHORTCUTS: Readonly<Partial<Record<Action, { aria: string; hint: st
 
 /** The Settings shortcut, as `aria-keyshortcuts` names it and as the gear's tooltip shows it. */
 export const SETTINGS_SHORTCUT = { aria: 'Meta+Comma', hint: '⌘,' };
+
+/** The shown entry's Move to Trash shortcut, as `aria-keyshortcuts` names it and as its tooltip shows it. */
+export const DELETE_SHORTCUT = { aria: 'Meta+Backspace', hint: '⌘⌫' };
+
+/** Whether a key press is ⌘⌫ (and nothing else held): it asks to move the shown entry to the Trash. */
+export function deletesEntry(press: KeyPress): boolean {
+  return press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey && press.key === 'Backspace';
+}
 
 /** Whether a key press is ⌘, (and nothing else held): it opens Settings in every phase. */
 export function opensSettings(press: KeyPress): boolean {
@@ -415,6 +426,35 @@ export function timeLabel(title: string): string {
 /** A row's text: its summary, or `Untitled recording` when that is blank. */
 export function rowSummary(summary: string): string {
   return summary.trim() === '' ? 'Untitled recording' : summary;
+}
+
+/** Rust's `char::is_whitespace` (Unicode White_Space), for trimming like the core. */
+const TRAILING_SPACE = /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/u;
+
+/** The core's Markdown for an entry (`library::markdown`): its name as a `#` heading, a blank line, the transcript without trailing whitespace, one final newline. */
+export function entryMarkdown(name: string, transcript: string): string {
+  return `# ${name}\n\n${transcript.replace(TRAILING_SPACE, '')}\n`;
+}
+
+/** The file name Export… suggests for an entry named `name`: the name without `/` or `:` (each a `-`), at most 100 characters, without trailing dots or spaces, then `.md`; `Recording.md` when nothing is left. */
+export function exportFileName(name: string): string {
+  const base = Array.from(name.replace(/[/:]/g, '-').trim()).slice(0, 100).join('').replace(/[.\s]+$/u, '');
+  return `${base === '' ? 'Recording' : base}.md`;
+}
+
+/** The shown entry's status after Export…: the file's name, from the path written (or the web build's file name). */
+export function exportedNotice(path: string): string {
+  return `Exported to ${path.slice(path.lastIndexOf('/') + 1)}.`;
+}
+
+/** `renameEntry`'s text: an EntryRename as JSON. */
+export function renameRequest(id: string, name: string): string {
+  return JSON.stringify({ id, name } satisfies EntryRename);
+}
+
+/** `exportEntry`'s text: an EntryExport as JSON. */
+export function exportRequest(id: string, path: string): string {
+  return JSON.stringify({ id, path } satisfies EntryExport);
 }
 
 /** `entries` grouped by day label, in list order, the groups in order of first appearance. */

@@ -49,6 +49,34 @@ mod tests {
         std::fs::remove_dir_all(path).map_err(|e| scriber_engine::PortError(e.to_string()))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_revealed_by_the_opener_given() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        let log = bin.path().join("argv.txt");
+        let open = bin.path().join("open");
+        std::fs::write(
+            &open,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = DataDir::with_trash(tmp.path().to_path_buf(), remove).with_opener(open);
+        d.reveal("library/x").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("-R\n{}\n", tmp.path().join("library/x").display()),
+            "the path in the data folder"
+        );
+        let missing = DataDir::new(tmp.path().to_path_buf()).with_opener(bin.path().join("none"));
+        assert!(missing.reveal("library/x").is_err(), "a missing opener");
+    }
+
     #[test]
     fn a_folder_is_trashed_by_the_trash_given() {
         let tmp = TempDir::new().unwrap();

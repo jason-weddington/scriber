@@ -16,7 +16,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 
 import scowlWords from '../../../../crates/scriber-engine/data/scowl-en-60.txt?raw';
 
@@ -33,6 +33,7 @@ import {
   type WebConnectionConfig,
   type WebUiState,
 } from './bridge-web';
+import { exportFileName, exportRequest, renameRequest } from './format';
 import { Mock } from './mock';
 import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './types';
 
@@ -176,11 +177,42 @@ export async function libraryDelete(id: string): Promise<Snapshot> {
   return act('deleteEntry', id);
 }
 
-/** The recording library, newest first. */
-export async function libraryList(): Promise<LibraryEntry[]> {
-  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryList();
-  if (!underTauri()) return mock().libraryList();
-  return invoke<LibraryEntry[]>('library_list');
+/**
+ * Names library entry `id` `name`: `dictation_act` with `renameEntry` and an
+ * EntryRename as JSON. The name (on one line) replaces the entry's summary
+ * for good; the snapshot's `libraryRevision` has grown.
+ */
+export async function libraryRename(id: string, name: string): Promise<Snapshot> {
+  return act('renameEntry', renameRequest(id, name));
+}
+
+/**
+ * Export…: the native save panel, suggesting `<name>.md` (exportFileName),
+ * then `dictation_act` with `exportEntry` and an EntryExport as JSON, so the
+ * core writes the entry's Markdown there. Resolves to the path written, or
+ * null when the panel was cancelled. In the web build there is no save panel
+ * and the server must not write to its own disk: the browser downloads the
+ * Markdown instead, and this resolves to the file name.
+ */
+export async function libraryExport(id: string, name: string): Promise<string | null> {
+  const file = exportFileName(name);
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryExport(id, name, file);
+  const path = underTauri() ? await save({ defaultPath: file, filters: [{ name: 'Markdown', extensions: ['md'] }] }) : await mock().pickExportFile(file);
+  if (path === null) return null;
+  await act('exportEntry', exportRequest(id, path));
+  return path;
+}
+
+/** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */
+export async function libraryReveal(id: string): Promise<Snapshot> {
+  return act('revealEntry', id);
+}
+
+/** The recording library, newest first: only the entries whose summary or transcript contains `query` (any case) unless it is blank. */
+export async function libraryList(query = ''): Promise<LibraryEntry[]> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryList(query);
+  if (!underTauri()) return mock().libraryList(query);
+  return invoke<LibraryEntry[]>('library_list', { query });
 }
 
 /** One library entry's transcript. */

@@ -803,6 +803,15 @@ struct DictationActArgs {
     text: String,
 }
 
+/// `library_list`'s arguments: `{}` lists every entry, `{"query":<string>}`
+/// only the matching ones.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryListArgs {
+    #[serde(default)]
+    query: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LibraryIdArgs {
@@ -904,6 +913,28 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
     }
 }
 
+/// Whether `action` acts on the host's own desktop (a file the host's user
+/// chose, the host's Finder), so a web client is refused it: it would write
+/// to or show something on the server's machine, not the browser's.
+pub(crate) fn host_only(action: Action) -> bool {
+    match action {
+        Action::ExportEntry | Action::RevealEntry => true,
+        Action::New
+        | Action::Record
+        | Action::Pause
+        | Action::Resume
+        | Action::Done
+        | Action::Discard
+        | Action::Retry
+        | Action::Copy
+        | Action::Accept
+        | Action::DownloadModel
+        | Action::UndoLearn
+        | Action::DeleteEntry
+        | Action::RenameEntry => false,
+    }
+}
+
 pub(crate) fn action_name(action: Action) -> &'static str {
     match action {
         Action::New => "new",
@@ -918,6 +949,9 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::DownloadModel => "downloadModel",
         Action::UndoLearn => "undoLearn",
         Action::DeleteEntry => "deleteEntry",
+        Action::RenameEntry => "renameEntry",
+        Action::ExportEntry => "exportEntry",
+        Action::RevealEntry => "revealEntry",
     }
 }
 
@@ -1396,22 +1430,22 @@ async fn dispatch_engine_call(
             }
         }
         "dictation_act" => match serde_json::from_value::<DictationActArgs>(args) {
+            Ok(parsed) if host_only(parsed.action) => Err(NOT_AVAILABLE_ERR.to_string()),
             Ok(parsed) => run_dictation_act(state, conn_id, parsed.action, parsed.text)
                 .await
                 .map(|s| serialize_ok(id, s)),
             Err(_) => Err("Invalid arguments for dictation_act.".to_string()),
         },
-        "library_list" => {
-            if serde_json::from_value::<EmptyArgs>(args).is_err() {
-                Err("Invalid arguments for library_list.".to_string())
-            } else {
+        "library_list" => match serde_json::from_value::<LibraryListArgs>(args) {
+            Ok(parsed) => {
                 let engine = state.engine.clone();
-                run_blocking(Box::new(move || engine.library()))
+                run_blocking(Box::new(move || engine.library_search(&parsed.query)))
                     .await
                     .map(|entries| serialize_ok(id, entries))
                     .map_err(str::to_string)
             }
-        }
+            Err(_) => Err("Invalid arguments for library_list.".to_string()),
+        },
         "library_get" => match serde_json::from_value::<LibraryIdArgs>(args) {
             Ok(parsed) => {
                 let engine = state.engine.clone();

@@ -29,7 +29,7 @@ use crate::server::{
     CLOSE_UNAUTHORIZED, DICTATION_EVENT, EventHub, LEVEL_EVENT, MAX_WS_PAYLOAD, NOT_AVAILABLE_ERR,
     NoopHooks, SERVER_VERSION, SUBSCRIBER_QUEUE_CAPACITY, ServerHooks, ServerState, WsReadError,
     WsReader, action_name, constant_time_eq, dispatch_text_rpc, format_filtered_event,
-    handle_connection, handle_pcm, phase_name, read_static_asset, router, run_blocking,
+    handle_connection, handle_pcm, host_only, phase_name, read_static_asset, router, run_blocking,
     websocket_accept_key, ws_upgrade, ws_write_frame,
 };
 use crate::tests::fakes::{
@@ -1338,6 +1338,9 @@ fn wire_and_bridge_fixtures_and_enum_values_pinned() {
         (Action::DownloadModel, "downloadModel"),
         (Action::UndoLearn, "undoLearn"),
         (Action::DeleteEntry, "deleteEntry"),
+        (Action::RenameEntry, "renameEntry"),
+        (Action::ExportEntry, "exportEntry"),
+        (Action::RevealEntry, "revealEntry"),
     ] {
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -1492,6 +1495,63 @@ async fn rpc_fixed_values_unavailable_and_real_library() {
         miss_copy["err"], "That recording is no longer in the library.",
         "missing entry error on library_copy"
     );
+    let (found, _) = client
+        .call(
+            61,
+            "library_list",
+            json!({ "query": secret_transcript.to_uppercase() }),
+        )
+        .await;
+    assert_eq!(found["ok"], list_rep["ok"], "a query finds the entry");
+    let (none, _) = client
+        .call(62, "library_list", json!({ "query": "zzz no such words" }))
+        .await;
+    assert_eq!(none["ok"], json!([]), "a query that matches nothing");
+    let (rename_rep, _) = client
+        .call(
+            63,
+            "dictation_act",
+            json!({
+                "action": "renameEntry",
+                "text": json!({ "id": entry_id, "name": "Board notes" }).to_string(),
+            }),
+        )
+        .await;
+    assert!(
+        rename_rep["ok"]["libraryRevision"].is_u64(),
+        "renameEntry answers with a snapshot: {rename_rep}"
+    );
+    let (renamed, _) = client
+        .call(64, "library_list", json!({ "query": "board NOTES" }))
+        .await;
+    assert_eq!(
+        renamed["ok"][0]["summary"], "Board notes",
+        "listed by its new name"
+    );
+    let host = TempDir::new().unwrap();
+    let export_path = host.path().join("web-export.md");
+    for (idx, action, text) in [
+        (
+            65,
+            "exportEntry",
+            json!({ "id": entry_id, "path": export_path.to_str().unwrap() }).to_string(),
+        ),
+        (66, "revealEntry", entry_id.clone()),
+    ] {
+        let (rep, _) = client
+            .call(
+                idx,
+                "dictation_act",
+                json!({ "action": action, "text": text }),
+            )
+            .await;
+        assert_eq!(
+            rep,
+            json!({ "id": idx, "err": NOT_AVAILABLE_ERR }),
+            "{action} is not available over the web"
+        );
+    }
+    assert!(!export_path.exists(), "nothing written on the host");
     let (delete_rep, _) = client
         .call(
             19,
@@ -2871,8 +2931,16 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::DownloadModel, "downloadModel"),
         (Action::UndoLearn, "undoLearn"),
         (Action::DeleteEntry, "deleteEntry"),
+        (Action::RenameEntry, "renameEntry"),
+        (Action::ExportEntry, "exportEntry"),
+        (Action::RevealEntry, "revealEntry"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
+        assert_eq!(
+            host_only(action),
+            matches!(action, Action::ExportEntry | Action::RevealEntry),
+            "host_only {want}"
+        );
     }
 
     // run_blocking converts panic JoinError into shutdown error.

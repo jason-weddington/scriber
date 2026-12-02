@@ -3,7 +3,9 @@
   // Each row leads with its summary (up to two lines) and the local time
   // beneath it. Selecting one shows it in the main pane; the small trash
   // button at its top right (shown on hover, focus or selection) asks to move
-  // it to the Trash. The drawer's right
+  // it to the Trash. The search field at the top lists only the entries whose
+  // summary or transcript holds what is typed (the core matches it; Escape
+  // clears it), still grouped by day. The drawer's right
   // edge is a handle: drag it, or use the arrow keys, to resize.
   import {
     clampLibraryWidth,
@@ -18,7 +20,14 @@
   import type { LibraryEntry } from './types';
 
   interface Props {
+    /** Every entry, newest first. */
     entries: LibraryEntry[];
+    /** The entries matching the search, or null while it is blank. */
+    matches: LibraryEntry[] | null;
+    /** What the search field holds. */
+    query: string;
+    /** The search field changed. */
+    onsearch: (query: string) => void;
     open: boolean;
     selected: string | null;
     error: string | null;
@@ -34,14 +43,26 @@
     onresizeend: () => void;
   }
 
-  const { entries, open, selected, error, width, onselect, ondelete, deleting, onresize, onresizeend }: Props = $props();
+  const { entries, matches, query, onsearch, open, selected, error, width, onselect, ondelete, deleting, onresize, onresizeend }: Props = $props();
+
+  const shown = $derived(matches ?? entries);
+
+  function searchInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    onsearch(e.currentTarget.value);
+  }
+
+  function searchKeydown(e: KeyboardEvent): void {
+    if (e.key !== 'Escape' || query === '') return;
+    e.preventDefault();
+    onsearch('');
+  }
 
   // The day groups relabel when the clock passes midnight: `tick` moves every
   // minute, and any change to `entries` re-reads the clock too.
   let tick = $state(0);
   const groups = $derived.by(() => {
     // Reading `tick` makes the clock re-read each minute (it is never negative).
-    return groupByDay(entries, new Date(Date.now() + Math.min(0, tick)));
+    return groupByDay(shown, new Date(Date.now() + Math.min(0, tick)));
   });
 
   $effect(() => {
@@ -110,10 +131,25 @@
 </script>
 
 <nav id="library" class="library" aria-label="Recordings" hidden={!open} style:width="{width}px" bind:this={nav}>
+  <div class="library-search">
+    <input
+      type="search"
+      aria-label="Search recordings"
+      placeholder="Search recordings"
+      autocomplete="off"
+      spellcheck="false"
+      value={query}
+      oninput={searchInput}
+      onkeydown={searchKeydown}
+    />
+  </div>
   {#if error === null && entries.length === 0}
     <p class="empty">No recordings yet.</p>
   {/if}
   <div class="library-scroll">
+    {#if error === null && entries.length > 0 && shown.length === 0}
+      <p class="empty">No recordings match.</p>
+    {/if}
     {#each groups as group, i (group.label)}
       <p class="day" id="library-day-{i}">{group.label}</p>
       <ul aria-labelledby="library-day-{i}">

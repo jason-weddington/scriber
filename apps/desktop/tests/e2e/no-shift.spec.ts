@@ -186,6 +186,53 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('entry rename field and its refusal', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await expectNoShift(page, page.locator('.entry-actions'), async () => {
+              await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+              await expect(page.getByRole('textbox', { name: 'Name' })).toBeFocused();
+            });
+            await expectNoShift(page, page.getByRole('textbox', { name: 'Name' }), async () => {
+              await page.getByRole('textbox', { name: 'Name' }).fill(' ');
+              await page.getByRole('textbox', { name: 'Name' }).press('Enter');
+              await expect(page.getByRole('main').getByRole('alert')).toHaveText('A recording needs a name.');
+            });
+          });
+          await rowHeight(page);
+        });
+
+        test('entry exported', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
+            await expect(page.locator('.entry-status')).toHaveText('Exported to Preloaded recording number 1.md.');
+          });
+          await rowHeight(page);
+        });
+
+        test('library search', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '12' });
+          const field = page.getByRole('searchbox', { name: 'Search recordings' });
+          await expectNoShift(page, field, async () => {
+            await expectNoShift(page, page.locator('.library-scroll'), async () => {
+              await expectNoShift(page, page.locator('#library li').first(), async () => {
+                await field.fill('number 1');
+                await expect(page.locator('#library li')).toHaveCount(4);
+              });
+              await field.fill('nowhere');
+              await expect(page.locator('#library')).toContainText('No recordings match.');
+              await field.press('Escape');
+              await expect(page.locator('#library li')).toHaveCount(12);
+            });
+          });
+        });
+
         test('settings note', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page, { ollama: 'down', hold: 'ollama_models' });

@@ -1857,6 +1857,177 @@ mod tests {
         assert_eq!(engine.library().len(), 1, "still listed");
     }
 
+    fn put_entry(dir: &TempDir, id: &str, summary: &str, transcript: &str) {
+        write(
+            dir,
+            &format!("library/{id}/entry.json"),
+            json!({"title": "2026-10-26 09:00:00", "summary": summary})
+                .to_string()
+                .as_bytes(),
+        );
+        write(
+            dir,
+            &format!("library/{id}/transcript.txt"),
+            transcript.as_bytes(),
+        );
+    }
+
+    #[test]
+    fn library_search_finds_summaries_and_transcripts() {
+        let dir = TempDir::new().unwrap();
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.");
+        put_entry(&dir, "20261026-100000", "Standup", "The budget\nis fine.");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let ids = |q: &str| -> Vec<String> {
+            engine.library_search(q).into_iter().map(|e| e.id).collect()
+        };
+        assert_eq!(
+            ids("BUDGET"),
+            ["20261026-100000", "20261026-090000"],
+            "both"
+        );
+        assert_eq!(ids("budget is"), ["20261026-100000"], "transcript");
+        assert_eq!(ids("nothing"), Vec::<String>::new(), "none");
+        assert_eq!(ids(""), ids(" "), "blank is all");
+        assert_eq!(engine.library().len(), 2, "library lists all");
+        let _off = engine.shutdown();
+        let (off, _off_rx) = fakes.open(config(&dir));
+        assert_eq!(off.library_search(""), [], "library off");
+    }
+
+    #[test]
+    fn library_rename_names_an_entry_and_relists() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let _recording = engine.record().unwrap();
+        let _text = engine.stop_and_wait(PATIENCE).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        engine
+            .library_rename("20261026-140309", "  Board\n notes ")
+            .unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 3).unwrap();
+        assert_eq!(
+            scriber_engine::Snapshot {
+                revision: summarized.revision,
+                library_revision: summarized.library_revision,
+                ..relisted
+            },
+            summarized,
+            "only the revisions move"
+        );
+        assert_eq!(
+            engine
+                .library()
+                .into_iter()
+                .map(|e| e.summary)
+                .collect::<Vec<_>>(),
+            ["Board notes"],
+            "listed by its name"
+        );
+        let entry: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("library/20261026-140309/entry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry["summary_source"], "user", "named by the user");
+        assert_eq!(
+            engine.library_rename("20261026-140309", " "),
+            Err(EngineError::Refused(DictationError::EmptyName)),
+            "blank"
+        );
+        assert_eq!(
+            engine.library_rename("20261026-150000", "x"),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        let _report = engine.shutdown();
+        assert_eq!(
+            engine.library_rename("20261026-140309", "x"),
+            Err(EngineError::ShutDown),
+            "shut down"
+        );
+    }
+
+    #[test]
+    fn library_export_writes_markdown_where_asked() {
+        let dir = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.\n");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let path = out.path().join("Budget review.md");
+        let path = path.to_str().unwrap();
+        engine.library_export("20261026-090000", path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "# Budget review\n\nNumbers.\n",
+            "the markdown"
+        );
+        assert_eq!(
+            engine.library_export("20261026-090000", "notes.md"),
+            Err(EngineError::Refused(DictationError::ExportPath)),
+            "relative"
+        );
+        assert_eq!(
+            engine.library_export("20261026-100000", path),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        let blocked = out.path().join("file.md");
+        std::fs::write(&blocked, b"x").unwrap();
+        let inside = blocked.join("x.md");
+        assert!(
+            matches!(
+                engine.library_export("20261026-090000", inside.to_str().unwrap()),
+                Err(EngineError::Refused(DictationError::Export(_)))
+            ),
+            "unwritable"
+        );
+    }
+
+    #[test]
+    fn library_reveal_shows_the_entry_folder_with_open_dash_r() {
+        let dir = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        let (stub, log) = editor(&bin, 0);
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(EngineConfig {
+            editor: stub,
+            ..library_config(&dir)
+        });
+        engine.library_reveal("20261026-090000").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "-R\n{}\n",
+                dir.path().join("library/20261026-090000").display()
+            ),
+            "open -R <folder>"
+        );
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(
+            engine.library_reveal("20261026-100000"),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        assert!(!log.exists(), "open never ran");
+        let failing = TempDir::new().unwrap();
+        let (bad, _bad_log) = editor(&failing, 1);
+        let (refused, _refused_rx) = fakes.open(EngineConfig {
+            editor: bad,
+            ..library_config(&dir)
+        });
+        assert_eq!(
+            refused.library_reveal("20261026-090000"),
+            Err(EngineError::Refused(DictationError::Reveal(PortError(
+                "open failed (exit status: 1): nope".to_string()
+            )))),
+            "the opener's failure"
+        );
+    }
+
     /// The default glossary's absolute path in `dir`.
     fn default_vocabulary(dir: &TempDir) -> String {
         dir.path()

@@ -1,5 +1,10 @@
-<!-- A small trash can, for the buttons that move a recording to the Trash. -->
-<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14">
+<script lang="ts">
+  // A trash can, for the buttons that move a recording to the Trash: 14 px
+  // in the drawer's rows, 16 px on the shown entry and in the confirmation.
+  const { size = 14 }: { size?: number } = $props();
+</script>
+
+<svg aria-hidden="true" viewBox="0 0 16 16" width={size} height={size}>
   <path
     fill="none"
     stroke="currentColor"

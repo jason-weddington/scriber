@@ -40,6 +40,9 @@ import {
   NO_INPUT,
   NOT_IN_LIBRARY,
   NOTHING_HEARD,
+  EMPTY_NAME,
+  EXPORT_PATH,
+  badRequest,
   partFailed,
   storedPauseShortcut,
   storedShortcut,
@@ -107,6 +110,9 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
   deleteEntry: 'delete the recording',
+  renameEntry: 'rename the recording',
+  exportEntry: 'export the recording',
+  revealEntry: 'show the recording in the Finder',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */
@@ -168,6 +174,102 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
     expect((await mock.libraryList()).map((e) => e.id), 'the other stays').toEqual([second?.id]);
     await expect(mock.act('deleteEntry', first?.id ?? ''), 'gone').rejects.toThrow(NOT_IN_LIBRARY);
     await expect(mock.act('deleteEntry', '../segments'), 'not an id').rejects.toThrow(NOT_IN_LIBRARY);
+  });
+
+  test('renameEntry, legal in every phase, names an entry for good and bumps the library like the core', async () => {
+    const mock = new Mock('?library=2');
+    const [first, second] = await mock.libraryList();
+    const id = first?.id ?? '';
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('renameEntry', JSON.stringify({ id, name: '  Board\n notes ' }));
+    expect(after.phase, 'still recording').toBe('recording');
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'the core bumps twice').toBe(before.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.summary), 'one line').toEqual(['Board notes', second?.summary]);
+    for (const [text, sentence] of [
+      ['not json', badRequest('renameEntry')],
+      ['5', badRequest('renameEntry')],
+      ['[]', badRequest('renameEntry')],
+      [JSON.stringify({ id }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: 'x', extra: 1 }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: 3 }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: ' \n ' }), EMPTY_NAME],
+      [JSON.stringify({ id: '../segments', name: 'x' }), NOT_IN_LIBRARY],
+    ] as const) {
+      await expect(mock.act('renameEntry', text), text).rejects.toThrow(sentence);
+    }
+    expect(badRequest('renameEntry')).toBe('That request to rename the recording is not valid.');
+    expect(EMPTY_NAME).toBe('A recording needs a name.');
+  });
+
+  test('a renamed entry keeps its name when the summary lands later', async () => {
+    const mock = new Mock('');
+    mock.handle.hold('summarize');
+    for (const step of ['new', 'record', 'done'] as const) await mock.act(step, '');
+    await settled();
+    const [entry] = await mock.libraryList();
+    await mock.act('renameEntry', JSON.stringify({ id: entry?.id ?? '', name: 'Mine' }));
+    const before = await mock.state();
+    mock.handle.release('summarize');
+    await settled();
+    expect((await mock.libraryList())[0]?.summary, 'the name stays').toBe('Mine');
+    expect((await mock.state()).libraryRevision, 'not bumped').toBe(before.libraryRevision);
+  });
+
+  test('exportEntry writes the core markdown to an absolute .md path, legal in every phase', async () => {
+    const mock = new Mock('?library=1');
+    const [entry] = await mock.libraryList();
+    const id = entry?.id ?? '';
+    await mock.act('new', '');
+    const before = await mock.state();
+    const after = await mock.act('exportEntry', JSON.stringify({ id, path: '/Users/me/A.MD' }));
+    expect(after.revision, 'one bump').toBe(before.revision + 1);
+    expect(after.libraryRevision, 'the library is untouched').toBe(before.libraryRevision);
+    expect(mock.handle.exported).toEqual([{ path: '/Users/me/A.MD', markdown: '# Preloaded recording number 1.\n\nThis is preloaded recording number 1.\n' }]);
+    for (const [text, sentence] of [
+      ['{}', badRequest('exportEntry')],
+      [JSON.stringify({ id, path: 'A.md' }), EXPORT_PATH],
+      [JSON.stringify({ id, path: '/A.txt' }), EXPORT_PATH],
+      [JSON.stringify({ id: 'nope', path: '/A.md' }), NOT_IN_LIBRARY],
+    ] as const) {
+      await expect(mock.act('exportEntry', text), text).rejects.toThrow(sentence);
+    }
+    expect(mock.handle.exported).toHaveLength(1);
+    expect(EXPORT_PATH).toBe('A recording is exported to a Markdown file (.md).');
+  });
+
+  test('revealEntry shows the entry folder, legal in every phase', async () => {
+    const mock = new Mock('?library=1');
+    const [entry] = await mock.libraryList();
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('revealEntry', entry?.id ?? '');
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.phase).toBe('recording');
+    expect(mock.handle.revealed).toEqual([`library/${entry?.id ?? ''}`]);
+    await expect(mock.act('revealEntry', '../segments')).rejects.toThrow(NOT_IN_LIBRARY);
+  });
+
+  test('the save panel suggests the name and answers ?save=, a default, or a cancel', async () => {
+    const mock = new Mock('');
+    expect(await mock.pickExportFile('A.md')).toBe('/mock/Documents/A.md');
+    expect(await new Mock('?save=/x/B.md').pickExportFile('A.md')).toBe('/x/B.md');
+    expect(await new Mock('?save=cancel').pickExportFile('A.md')).toBeNull();
+    expect(mock.handle.exportPanels).toEqual(['A.md']);
+  });
+
+  test('library_list with a query matches summaries and transcripts like library::search', async () => {
+    const mock = new Mock('?library=12');
+    const ids = async (q: string): Promise<string[]> => (await mock.libraryList(q)).map((e) => e.id);
+    const all = await ids('');
+    expect(await ids('   '), 'blank is all').toEqual(all);
+    expect(await ids('NUMBER 12.'), 'summary, any case').toEqual([all[11]]);
+    expect(await ids('this  is\tpreloaded recording number 3.'), 'transcript, whitespace runs').toEqual([all[2]]);
+    expect(await ids('number 1'), 'every match, newest first').toEqual([all[0], all[9], all[10], all[11]]);
+    expect(await ids('nowhere')).toEqual([]);
   });
 
   test('a library entry and the settings have the fixture keys and types', async () => {

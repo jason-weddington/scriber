@@ -263,6 +263,18 @@ export async function startStandInServer(options) {
    */
   function runDefaultAction(connId, action, text) {
     const phase = snapshot.phase;
+    if (action === 'renameEntry') {
+      // Like the core: the name replaces the summary and the library relists.
+      /** @type {unknown} */
+      const request = JSON.parse(text);
+      const id = isRecord(request) ? request.id : undefined;
+      const name = isRecord(request) && typeof request.name === 'string' ? request.name : '';
+      const item = library.find((i) => i.entry.id === id);
+      if (item === undefined) return { err: 'That recording is no longer in the library.' };
+      item.entry = { ...item.entry, summary: name.trim() };
+      snapshot = { ...snapshot, revision: snapshot.revision + 2, libraryRevision: snapshot.libraryRevision + 1 };
+      return { ok: snapshot };
+    }
     if (action === 'new') {
       if (phase !== 'idle' && phase !== 'finished' && phase !== 'failed') {
         return { err: `Cannot start a new session in phase ${phase}.` };
@@ -633,9 +645,16 @@ export async function startStandInServer(options) {
             }
             return;
           }
-          case 'library_list':
-            replyOk(library.map((item) => item.entry));
+          case 'library_list': {
+            // Like the engine's library_search: summary or transcript, any case.
+            const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+            replyOk(
+              library
+                .filter((item) => `${item.entry.summary}\n${item.transcript}`.toLowerCase().includes(query))
+                .map((item) => item.entry),
+            );
             return;
+          }
           case 'library_get': {
             const entryId = typeof args.id === 'string' ? args.id : '';
             const found = library.find((item) => item.entry.id === entryId);

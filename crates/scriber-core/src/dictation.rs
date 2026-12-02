@@ -39,7 +39,7 @@ use crate::download::{self, Source};
 use crate::learn;
 use crate::level::silence_profile;
 use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
-use crate::model::{Action, Download, Phase, Snapshot};
+use crate::model::{Action, Download, EntryExport, EntryRename, Phase, Snapshot};
 use crate::ports::{Captured, Library, PortError, Ports};
 use crate::settings;
 use crate::store;
@@ -108,6 +108,25 @@ pub enum DictationError {
     /// A library entry could not be moved to the Trash.
     #[error("Could not move the recording to the Trash: {0}")]
     Trash(PortError),
+    /// The action's text is not the JSON the action takes
+    /// ([`crate::model::EntryRename`], [`crate::model::EntryExport`]).
+    #[error("That request to {0} is not valid.")]
+    BadRequest(Action),
+    /// A rename to a name with nothing in it but whitespace.
+    #[error("A recording needs a name.")]
+    EmptyName,
+    /// A library entry could not be renamed.
+    #[error("Could not rename the recording: {0}")]
+    Rename(PortError),
+    /// An export to a path that is not absolute or does not end in `.md`.
+    #[error("A recording is exported to a Markdown file (.md).")]
+    ExportPath,
+    /// A library entry's Markdown could not be written.
+    #[error("Could not export the recording: {0}")]
+    Export(PortError),
+    /// A library entry's folder could not be shown in the Finder.
+    #[error("Could not show the recording in the Finder: {0}")]
+    Reveal(PortError),
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -369,6 +388,57 @@ fn summarize(id: &str, text: &str, ports: &Ports<'_>) -> Result<String, String> 
     Ok(summary)
 }
 
+/// Parses an action's JSON `text`, refusing anything else as a bad request
+/// for `action`.
+fn request<T: serde::de::DeserializeOwned>(
+    action: Action,
+    text: &str,
+) -> Result<T, DictationError> {
+    serde_json::from_str(text).map_err(|_| DictationError::BadRequest(action))
+}
+
+/// [`Action::ExportEntry`]: writes the entry `text` names as Markdown
+/// ([`library::markdown`]) to the absolute `.md` path it names, replacing
+/// any file there. The library and the session are untouched.
+///
+/// # Errors
+///
+/// [`DictationError::BadRequest`]: `text` is not an [`EntryExport`];
+/// [`DictationError::ExportPath`]: the path is not absolute or does not end
+/// in `.md` (any case); [`DictationError::NotInLibrary`]: the library is off
+/// or lists no such entry; [`DictationError::Export`]: the file cannot be
+/// written.
+fn export_entry(text: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+    let export: EntryExport = request(Action::ExportEntry, text)?;
+    if !export.path.starts_with('/') || !export.path.to_lowercase().ends_with(".md") {
+        return Err(DictationError::ExportPath);
+    }
+    let markdown = ports
+        .library
+        .and_then(|_| library::markdown(ports.files, &export.id))
+        .ok_or(DictationError::NotInLibrary)?;
+    ports
+        .files
+        .write(&export.path, markdown.as_bytes())
+        .map_err(DictationError::Export)
+}
+
+/// [`Action::RevealEntry`]: shows entry `id`'s folder in the Finder.
+///
+/// # Errors
+///
+/// [`DictationError::NotInLibrary`]: the library is off or lists no such
+/// entry; [`DictationError::Reveal`]: the Finder cannot show it.
+fn reveal_entry(id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+    if ports.library.is_none() || !library::listed(ports.files, id) {
+        return Err(DictationError::NotInLibrary);
+    }
+    ports
+        .files
+        .reveal(&library::folder(id))
+        .map_err(DictationError::Reveal)
+}
+
 /// A job's result, for [`Dictation::complete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -610,7 +680,9 @@ pub struct Dictation {
 impl Dictation {
     /// Runs one action from the window and answers with the new snapshot.
     /// `text` is the edited transcript for [`Action::Copy`] and [`Action::Accept`], the
-    /// entry's id for [`Action::DeleteEntry`], and ignored otherwise. Segments the action closes go to the queue; one the queue
+    /// entry's id for [`Action::DeleteEntry`] and [`Action::RevealEntry`], an
+    /// [`EntryRename`] or [`EntryExport`] as JSON for [`Action::RenameEntry`] and
+    /// [`Action::ExportEntry`], and ignored otherwise. Segments the action closes go to the queue; one the queue
     /// refuses fails at once, so it can be retried.
     ///
     /// # Errors
@@ -635,6 +707,9 @@ impl Dictation {
             Action::DownloadModel => self.download_model(ports).map(|job| vec![job]),
             Action::UndoLearn => self.undo_learn(ports).map(|()| Vec::new()),
             Action::DeleteEntry => self.delete_entry(text, ports).map(|()| Vec::new()),
+            Action::RenameEntry => self.rename_entry(text, ports).map(|()| Vec::new()),
+            Action::ExportEntry => export_entry(text, ports).map(|()| Vec::new()),
+            Action::RevealEntry => reveal_entry(text, ports).map(|()| Vec::new()),
         }?;
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
@@ -1585,6 +1660,31 @@ impl Dictation {
     pub fn delete_entry(&mut self, id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
         if ports.library.is_none()
             || !library::trash(ports.files, id).map_err(DictationError::Trash)?
+        {
+            return Err(DictationError::NotInLibrary);
+        }
+        self.bump_library();
+        Ok(())
+    }
+
+    /// Renames a library entry: `text` is an [`EntryRename`] as JSON. Its
+    /// name, on one line ([`library::clean_name`]), replaces the entry's
+    /// summary for good (a model summary that lands later is dropped), and
+    /// the library revision is bumped. Legal in every phase; the session is
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// Each touching nothing: [`DictationError::BadRequest`]: `text` is not an
+    /// [`EntryRename`]; [`DictationError::EmptyName`]: the name is blank;
+    /// [`DictationError::NotInLibrary`]: the library is off or the id names no
+    /// entry it lists; [`DictationError::Rename`]: entry.json cannot be
+    /// rewritten.
+    pub fn rename_entry(&mut self, text: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+        let rename: EntryRename = request(Action::RenameEntry, text)?;
+        let name = library::clean_name(&rename.name).ok_or(DictationError::EmptyName)?;
+        if ports.library.is_none()
+            || !library::rename(ports.files, &rename.id, &name).map_err(DictationError::Rename)?
         {
             return Err(DictationError::NotInLibrary);
         }

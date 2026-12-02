@@ -207,6 +207,9 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_trash: Cell<bool>,
     /// Folders moved to the Trash via [`Files::trash`], in order.
     pub(crate) trashed: RefCell<Vec<String>>,
+    pub(crate) fail_reveal: Cell<bool>,
+    /// Paths shown in the file manager via [`Files::reveal`], in order.
+    pub(crate) revealed: RefCell<Vec<String>>,
     /// Makes a write fail when its path ends with this.
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
@@ -341,6 +344,23 @@ impl Files for FakeFiles {
             return Err(PortError("no such folder".to_string()));
         }
         self.trashed.borrow_mut().push(folder.to_string());
+        Ok(())
+    }
+
+    fn reveal(&self, path: &str) -> Result<(), PortError> {
+        if self.fail_reveal.get() {
+            return Err(PortError("the Finder is unavailable".to_string()));
+        }
+        let prefix = format!("{path}/");
+        let there = self
+            .files
+            .borrow()
+            .keys()
+            .any(|k| k == path || k.starts_with(&prefix));
+        if !there {
+            return Err(PortError("nothing is there".to_string()));
+        }
+        self.revealed.borrow_mut().push(path.to_string());
         Ok(())
     }
 }

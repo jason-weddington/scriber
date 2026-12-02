@@ -42,6 +42,13 @@
 //   ?toggleShortcut=<value>   the toggle shortcut starts as that Scriber form (else DEFAULT_TOGGLE_SHORTCUT)
 //   ?pauseShortcut=<value>   the pause shortcut starts as that Scriber form (else DEFAULT_PAUSE_SHORTCUT), answered by the read rule storedPauseShortcut
 //   ?picked=<path>        the model folder panel picks that folder (default /mock/Models); ?picked=cancel cancels it
+//   ?save=<path>          Export…'s save panel answers that path (default /mock/Documents/<suggested name>);
+//                         ?save=cancel cancels it
+// Export… appends each save panel's suggested name to window.__mockBridge.exportPanels and each file
+// the core would write ({ path, markdown }) to window.__mockBridge.exported; Reveal in Finder appends the
+// folder the core would show (library/<id>) to window.__mockBridge.revealed. renameEntry, exportEntry and
+// revealEntry answer like the core (legal in every phase; the same sentences; a rename bumps the library
+// and keeps the name from a later summary); library_list(query) filters like the core's library::search.
 // window.__mockBridge.split() is the fake microphone closing the running part at a silence: with the
 // split read at the last Record or Resume non-zero and the session recording, it closes the part
 // (queued for transcription like a Pause) while recording goes on; otherwise it does nothing.
@@ -84,6 +91,7 @@ import {
   clampLibraryWidth,
   DEFAULT_PAUSE_SHORTCUT,
   DEFAULT_TOGGLE_SHORTCUT,
+  entryMarkdown,
   isShortcut,
   LIBRARY_WIDTH_DEFAULT,
   shortcutAria,
@@ -129,6 +137,9 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
   deleteEntry: 'delete the recording',
+  renameEntry: 'rename the recording',
+  exportEntry: 'export the recording',
+  revealEntry: 'show the recording in the Finder',
 };
 
 /** The core's legal actions per phase. */
@@ -144,6 +155,20 @@ const LEGAL: Readonly<Record<Phase, readonly Action[]>> = {
 
 /** The core's NotInLibrary sentence (crates/scriber-engine/src/lib.rs). */
 export const NOT_IN_LIBRARY = 'That recording is no longer in the library.';
+
+/** The core's EmptyName sentence (dictation.rs). */
+export const EMPTY_NAME = 'A recording needs a name.';
+
+/** The core's ExportPath sentence (dictation.rs). */
+export const EXPORT_PATH = 'A recording is exported to a Markdown file (.md).';
+
+/** The core's BadRequest sentence for `action` (dictation.rs). */
+export function badRequest(action: Action): string {
+  return `That request to ${ACTION_NAMES[action]} is not valid.`;
+}
+
+/** Where the mock save panel puts an export without ?save=. */
+export const MOCK_SAVE_FOLDER = '/mock/Documents';
 
 /** The default glossary's absolute path, as the engine answers it. */
 export const MOCK_VOCABULARY = '/mock/data/vocabulary.txt';
@@ -576,6 +601,12 @@ export interface MockHandle {
   setFullscreen(on: boolean): void;
   /** The fake microphone closes the running part at a silence. */
   split(): void;
+  /** The name each Export… save panel suggested, in order. */
+  readonly exportPanels: string[];
+  /** Every file an export wrote, in order. */
+  readonly exported: { path: string; markdown: string }[];
+  /** Every folder shown in the Finder (library/<id>), in order. */
+  readonly revealed: string[];
 }
 
 declare global {
@@ -601,9 +632,14 @@ export class Mock {
   private readonly browsed: string[] = [];
   private readonly pick: string | null;
   private readonly picked: string | null;
+  private readonly save: string | null;
+  private readonly exportPanels: string[] = [];
+  private readonly exported: { path: string; markdown: string }[] = [];
+  private readonly revealed: string[] = [];
   private readonly attempts = new Map<number, number>();
   private readonly ollamaDown: boolean;
-  private entries: (LibraryEntry & { transcript: string })[] = [];
+  /** The library; `named` once the user renamed an entry, so a later summary leaves it. */
+  private entries: (LibraryEntry & { transcript: string; named?: boolean })[] = [];
   private libraryRevision = 0;
   private modelListings = 0;
   private inputListings = 0;
@@ -696,6 +732,7 @@ export class Mock {
     const pick = params.get('pick') ?? MOCK_PICK;
     this.pick = pick === 'cancel' ? null : pick;
     this.picked = params.get('picked') ?? null;
+    this.save = params.get('save');
     this.entries = Array.from({ length: Number(params.get('library') ?? '0') }, (_, k) => preloaded(k));
     const left = Number(params.get('leftover') ?? '0');
     if (left > 0) {
@@ -743,6 +780,9 @@ export class Mock {
       split: () => {
         this.split();
       },
+      exportPanels: this.exportPanels,
+      exported: this.exported,
+      revealed: this.revealed,
     };
   }
 
@@ -794,10 +834,16 @@ export class Mock {
     if (this.failing === name) throw new Error(`Mock failure: ${name}`);
   }
 
-  async libraryList(): Promise<LibraryEntry[]> {
+  /** The core's library::search: summary or transcript contains `query`, any case, whitespace runs as one space; all when blank. */
+  async libraryList(query = ''): Promise<LibraryEntry[]> {
     await this.gate('library_list');
     this.check('library_list');
-    return [...this.entries].sort(newestFirst).map(({ id, title: t, summary }) => ({ id, title: t, summary }));
+    const needle = collapse(query.toLowerCase());
+    const found = (text: string): boolean => collapse(text.toLowerCase()).includes(needle);
+    return [...this.entries]
+      .sort(newestFirst)
+      .filter((e) => found(e.summary) || found(e.transcript))
+      .map(({ id, title: t, summary }) => ({ id, title: t, summary }));
   }
 
   async libraryGet(id: string): Promise<string> {
@@ -902,6 +948,14 @@ export class Mock {
     return this.picked === 'cancel' ? null : this.picked ?? '/mock/Models';
   }
 
+  /** Export…'s save panel, suggesting `name`: the ?save= path, else MOCK_SAVE_FOLDER/<name>; null when cancelled. */
+  async pickExportFile(name: string): Promise<string | null> {
+    await this.gate('save_panel');
+    this.exportPanels.push(name);
+    if (this.save === 'cancel') return null;
+    return this.save ?? `${MOCK_SAVE_FOLDER}/${name}`;
+  }
+
   /** Opens the glossary in the text editor (the engine creates it first). */
   async vocabularyOpen(): Promise<void> {
     await this.gate('vocabulary_open');
@@ -955,6 +1009,9 @@ export class Mock {
       return this.snapshot();
     }
     if (action === 'deleteEntry') return this.deleteEntry(text);
+    if (action === 'renameEntry') return this.renameEntry(text);
+    if (action === 'exportEntry') return this.exportEntry(text);
+    if (action === 'revealEntry') return this.revealEntry(text);
     if (!LEGAL[this.phase].includes(action)) throw new Error(refusal(action, this.phase));
     const closed: number[] = [];
     switch (action) {
@@ -1190,6 +1247,58 @@ export class Mock {
     return this.snapshot();
   }
 
+  /** The core's request parsing: `text` must be a JSON object with exactly `keys`, each a string. */
+  private request(action: Action, text: string, keys: readonly [string, string]): [string, string] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(badRequest(action));
+    }
+    const fields = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const exact = Object.keys(fields).sort().join() === [...keys].sort().join();
+    if (!exact || !keys.every((k) => typeof fields[k] === 'string')) throw new Error(badRequest(action));
+    return keys.map((k) => fields[k]) as [string, string];
+  }
+
+  /** The library entry `id`, or the core's NotInLibrary. */
+  private listed(id: string): LibraryEntry & { transcript: string; named?: boolean } {
+    const entry = this.entries.find((e) => e.id === id);
+    if (entry === undefined) throw new Error(NOT_IN_LIBRARY);
+    return entry;
+  }
+
+  /** The core's renameEntry, legal in every phase: the name on one line replaces the summary for good; the library revision grows. */
+  private renameEntry(text: string): Snapshot {
+    const [id, name] = this.request('renameEntry', text, ['id', 'name']);
+    const clean = collapse(name);
+    if (clean === '') throw new Error(EMPTY_NAME);
+    const entry = this.listed(id);
+    entry.summary = clean;
+    entry.named = true;
+    this.libraryRevision += 1;
+    this.revision += 2;
+    return this.snapshot();
+  }
+
+  /** The core's exportEntry, legal in every phase: the entry's Markdown to an absolute .md path; the library is untouched. */
+  private exportEntry(text: string): Snapshot {
+    const [id, path] = this.request('exportEntry', text, ['id', 'path']);
+    if (!path.startsWith('/') || !path.toLowerCase().endsWith('.md')) throw new Error(EXPORT_PATH);
+    const entry = this.listed(id);
+    this.exported.push({ path, markdown: entryMarkdown(entry.summary, entry.transcript) });
+    this.revision += 1;
+    return this.snapshot();
+  }
+
+  /** The core's revealEntry, legal in every phase: shows library/<id> in the Finder. */
+  private revealEntry(id: string): Snapshot {
+    this.listed(id);
+    this.revealed.push(`library/${id}`);
+    this.revision += 1;
+    return this.snapshot();
+  }
+
   /** The core's archive: a new entry titled by the session's start, with the excerpt; then the summary. */
   private archive(): void {
     const t = title(new Date(this.started ?? Date.now()));
@@ -1207,7 +1316,7 @@ export class Mock {
     await Promise.resolve();
     await this.gate('summarize');
     const entry = this.entries.find((e) => e.id === id);
-    if (this.ollamaDown || entry === undefined) return;
+    if (this.ollamaDown || entry === undefined || entry.named === true) return;
     entry.summary = MOCK_SUMMARY;
     this.libraryRevision += 1;
     this.revision += 1;

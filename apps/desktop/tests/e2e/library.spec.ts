@@ -108,7 +108,8 @@ test('selecting an entry shows its transcript read-only, Copy copies it, New goe
   await expect(rows(page).locator('.entry-time')).toHaveText(['9:00 AM', '8:59 AM', '8:58 AM']);
   await rows(page).nth(1).getByRole('button').first().click();
   await expect(rows(page).nth(1).getByRole('button').first()).toHaveAttribute('aria-current', 'true');
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 08:59:00');
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('Preloaded recording number 2.');
+  await expect(page.locator('.entry-when')).toHaveText('2026-10-26 08:59:00');
   const transcript = page.getByRole('textbox', { name: 'Transcript' });
   await expect(transcript).toHaveValue('This is preloaded recording number 2.');
   await expect(transcript).not.toBeEditable();
@@ -288,7 +289,7 @@ test('Move to Trash deletes the row and nothing else', async ({ page }) => {
 test('the trash button on a shown entry deletes it and goes back to the recorder', async ({ page }) => {
   await open(page, { library: '2' });
   await rows(page).first().getByRole('button').first().click();
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('Preloaded recording number 1.');
   const rowTrash = rows(page).first().getByRole('button', { name: 'Move to Trash' });
   await expect(rowTrash).toHaveCSS('opacity', '1');
   await page.getByRole('main').getByRole('button', { name: 'Move to Trash' }).click();
@@ -305,7 +306,7 @@ test('deleting another entry keeps the one shown', async ({ page }) => {
   await rows(page).nth(1).getByRole('button', { name: 'Move to Trash' }).click();
   await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
   await expect(rows(page)).toHaveCount(1);
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('Preloaded recording number 1.');
 });
 
 test('every trash button waits while a move is in flight', async ({ page }) => {
@@ -339,7 +340,7 @@ test('a delete that fails on a shown entry says why in its pane', async ({ page 
   await page.getByRole('main').getByRole('button', { name: 'Move to Trash' }).click();
   await confirmation(page).getByRole('button', { name: 'Move to Trash' }).click();
   await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: deleteEntry');
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-10-26 09:00:00');
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText('Preloaded recording number 1.');
 });
 
 test('every row and its trash button stay reachable in a long library', async ({ page }) => {

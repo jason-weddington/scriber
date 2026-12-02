@@ -13,7 +13,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use scriber_core::model::{
-        Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
+        Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Settings,
+        Snapshot,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -313,6 +314,42 @@ mod tests {
     }
 
     #[test]
+    fn entry_rename_and_export_requests() {
+        round_trip(
+            "entryRename",
+            &EntryRename {
+                id: "20261026-140309".to_string(),
+                name: "Board notes".to_string(),
+            },
+        );
+        round_trip(
+            "entryExport",
+            &EntryExport {
+                id: "20261026-140309".to_string(),
+                path: "/Users/me/Documents/Board notes.md".to_string(),
+            },
+        );
+        let (extra, missing) = altered("entryRename", "name");
+        assert!(
+            serde_json::from_value::<EntryRename>(extra).is_err(),
+            "rename: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryRename>(missing).is_err(),
+            "rename: missing field"
+        );
+        let (export_extra, export_missing) = altered("entryExport", "path");
+        assert!(
+            serde_json::from_value::<EntryExport>(export_extra).is_err(),
+            "export: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryExport>(export_missing).is_err(),
+            "export: missing field"
+        );
+    }
+
+    #[test]
     fn library_entry_and_settings_refuse_unknown_and_missing_fields() {
         let (extra, missing) = altered("libraryEntry", "summary");
         assert!(
@@ -405,6 +442,9 @@ mod tests {
             (Action::DownloadModel, "downloadModel"),
             (Action::UndoLearn, "undoLearn"),
             (Action::DeleteEntry, "deleteEntry"),
+            (Action::RenameEntry, "renameEntry"),
+            (Action::ExportEntry, "exportEntry"),
+            (Action::RevealEntry, "revealEntry"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(

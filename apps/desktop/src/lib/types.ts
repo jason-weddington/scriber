@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -54,6 +54,18 @@ export interface LibraryEntry {
   title: string;
   /** One sentence: the local model's summary, or an excerpt of the transcript. */
   summary: string;
+}
+
+/** `renameEntry`'s text, as JSON: which entry, and the name the user gave it (it replaces the summary). */
+export interface EntryRename {
+  id: string;
+  name: string;
+}
+
+/** `exportEntry`'s text, as JSON: which entry, and the absolute path of the `.md` file to write. */
+export interface EntryExport {
+  id: string;
+  path: string;
 }
 
 /** The user's settings. */
