@@ -533,12 +533,15 @@ impl Clock for FakeClock {
     }
 }
 
-/// Records every encode asked for; fails while `fail` is set. Writes
-/// nothing.
+/// Records every encode and decode asked for; fails while `fail` (an
+/// encode) or `fail_decode` (a decode) is set. Writes nothing: a test that
+/// wants a decode's output puts it at the WAV path itself.
 #[derive(Default)]
 pub(crate) struct FakeEncoder {
     pub(crate) calls: RefCell<Vec<(String, String)>>,
     pub(crate) fail: Cell<bool>,
+    pub(crate) decodes: RefCell<Vec<(String, String)>>,
+    pub(crate) fail_decode: Cell<bool>,
 }
 
 impl Encoder for FakeEncoder {
@@ -548,6 +551,17 @@ impl Encoder for FakeEncoder {
             .push((wav.to_string(), m4a.to_string()));
         if self.fail.get() {
             Err(PortError("afconvert is missing".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn to_wav(&self, m4a: &str, wav: &str) -> Result<(), PortError> {
+        self.decodes
+            .borrow_mut()
+            .push((m4a.to_string(), wav.to_string()));
+        if self.fail_decode.get() {
+            Err(PortError("afconvert could not decode it".to_string()))
         } else {
             Ok(())
         }

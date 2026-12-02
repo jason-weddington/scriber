@@ -331,6 +331,69 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('a library entry being edited', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Edit transcript' }).click();
+      await expect(page.locator('#entry-transcript')).toBeFocused();
+      await page.locator('#entry-transcript').fill('Edited words.');
+      await expectNoViolations(page);
+    });
+
+    test('a library entry just saved, having learned a word', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Edit transcript' }).click();
+      await page.locator('#entry-transcript').fill('This is Preloaded recording number 2.');
+      await page.keyboard.press('Meta+s');
+      await expect(page.locator('.entry-status')).toHaveText('Saved. Learned: Preloaded.');
+      await expectNoViolations(page);
+    });
+
+    test('the discard confirmation open', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Edit transcript' }).click();
+      await page.locator('#entry-transcript').fill('Unsaved.');
+      await page.locator('#library li').nth(0).getByRole('button').first().click();
+      await expect(page.getByRole('dialog', { name: 'Discard your edits?' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('a library entry showing its changes, the toggle focused', async ({ page }) => {
+      await open(page, { library: '3', raw: '1' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Show changes' }).click();
+      await expect(page.getByRole('region', { name: "Changes from Whisper's text" }).locator('ins')).toHaveCount(2);
+      await expectNoViolations(page);
+    });
+
+    test('a library entry being transcribed again', async ({ page }) => {
+      await open(page, { library: '3', hold: 'transcribe' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Transcribe again' }).click();
+      await expect(page.locator('.entry-status')).toHaveText('Transcribing this recording again…');
+      await expectNoViolations(page);
+    });
+
+    test('a library entry whose redo failed', async ({ page }) => {
+      await open(page, { library: '3', redo: 'fail' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Clean up again with local AI' }).click();
+      await expect(page.getByRole('main').getByRole('alert')).toHaveText('Could not clean up this recording again: connection refused.');
+      await expectNoViolations(page);
+    });
+
+    test('the finished session showing its changes', async ({ page }) => {
+      await open(page);
+      await press(page, 'New', 'Record', 'Done');
+      await page.locator('#transcript').fill('This is part one of the dictation, edited.');
+      await press(page, 'Copy');
+      await press(page, 'Show changes');
+      await expect(page.getByRole('region', { name: "Changes from Whisper's text" }).locator('del')).toHaveCount(2);
+      await expectNoViolations(page);
+    });
+
     test('a library entry being renamed', async ({ page }) => {
       await open(page, { library: '3' });
       await page.locator('#library li').nth(1).getByRole('button').first().click();

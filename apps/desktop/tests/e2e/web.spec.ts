@@ -787,7 +787,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
     initialSettings: { ...makeDefaultSettings(), summaries: true },
     initialLibrary: [
       {
-        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a' },
+        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a', raw: false },
         transcript: 'Old text.',
       },
     ],
@@ -816,7 +816,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
       initialSettings: { ...makeDefaultSettings(), summaries: false },
       initialLibrary: [
         {
-          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a' },
+          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a', raw: false },
           transcript: 'Fresh text.',
         },
       ],
@@ -2346,6 +2346,7 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     title: '2026-11-22 11:00:00',
     summary: 'Library clipboard test',
     audio: 'audio.m4a',
+    raw: false,
   };
   const server = await startStandInServer({
     distDir: testDistDir,
@@ -2413,8 +2414,8 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
 test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal and the player are not offered', async ({
   page,
 }) => {
-  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a' };
-  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null };
+  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a', raw: false };
+  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null, raw: false };
   const server = await startStandInServer({
     distDir: testDistDir,
     initialLibrary: [
@@ -3473,7 +3474,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsA,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a', raw: false },
         transcript: 'Transcript from Server A.',
       },
     ],
@@ -3484,7 +3485,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsB,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a', raw: false },
         transcript: 'Transcript from Server B.',
       },
     ],

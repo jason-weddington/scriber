@@ -253,6 +253,8 @@ function snapshotsEqual(a: Snapshot, b: Snapshot): boolean {
     a.partial === b.partial &&
     a.rawText === b.rawText &&
     a.postProcessing === b.postProcessing &&
+    JSON.stringify(a.entryStatus) === JSON.stringify(b.entryStatus) &&
+    JSON.stringify(a.changes) === JSON.stringify(b.changes) &&
     JSON.stringify(a.download) === JSON.stringify(b.download) &&
     JSON.stringify(a.learned) === JSON.stringify(b.learned)
   );

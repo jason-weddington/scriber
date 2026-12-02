@@ -159,6 +159,7 @@ mod tests {
             title: title.to_string(),
             summary: summary.to_string(),
             audio: None,
+            raw: false,
         }
     }
 

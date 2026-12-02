@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
+import type { Action, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -225,6 +225,24 @@ export const DELETE_SHORTCUT = { aria: 'Meta+Backspace', hint: '⌘⌫' };
 /** Whether a key press is ⌘⌫ (and nothing else held): it asks to move the shown entry to the Trash. */
 export function deletesEntry(press: KeyPress): boolean {
   return press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey && press.key === 'Backspace';
+}
+
+/** Save's shortcut while a saved transcript is edited (⌘↩ saves too). */
+export const SAVE_SHORTCUT = { aria: 'Meta+S', hint: '⌘S' } as const;
+
+/** Cancel's shortcut while a saved transcript is edited. */
+export const CANCEL_SHORTCUT = { aria: 'Escape', hint: 'esc' } as const;
+
+/**
+ * What a key press does while a saved transcript is edited: ⌘S or ⌘↩ (and
+ * nothing else held) save, Escape (with nothing held) cancels, anything else
+ * types or does what it does elsewhere.
+ */
+export function editKey(press: KeyPress): 'save' | 'cancel' | null {
+  const onlyMeta = press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  if (onlyMeta && (press.key === 's' || press.key === 'S' || press.key === 'Enter')) return 'save';
+  const nothing = !press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  return nothing && press.key === 'Escape' ? 'cancel' : null;
 }
 
 /** Whether a key press is ⌘, (and nothing else held): it opens Settings in every phase. */
@@ -486,6 +504,14 @@ export function exportedNotice(path: string): string {
 export function renameRequest(id: string, name: string): string {
   return JSON.stringify({ id, name } satisfies EntryRename);
 }
+
+/** `editEntry`'s text: an EntryEdit as JSON. */
+export function editRequest(id: string, text: string): string {
+  return JSON.stringify({ id, text } satisfies EntryEdit);
+}
+
+/** `showChanges`'s text for the finished session's changes (an entry's are asked for by its id). */
+export const SESSION_CHANGES = 'session';
 
 /** `exportEntry`'s text: an EntryExport as JSON. */
 export function exportRequest(id: string, path: string): string {

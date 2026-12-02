@@ -34,7 +34,7 @@ import {
   type WebConnectionConfig,
   type WebUiState,
 } from './bridge-web';
-import { exportFileName, exportRequest, renameRequest } from './format';
+import { editRequest, exportFileName, exportRequest, renameRequest } from './format';
 import { Mock } from './mock';
 import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './types';
 
@@ -228,6 +228,31 @@ export async function libraryExport(id: string, name: string): Promise<string | 
   if (path === null) return null;
   await act('exportEntry', exportRequest(id, path));
   return path;
+}
+
+/**
+ * Saves library entry `id`'s transcript as edited (`text`, the whole of it):
+ * `dictation_act` with `editEntry` and an EntryEdit as JSON. The core writes
+ * it atomically, keeps the text before the first edit in transcript.raw.txt,
+ * learns from the edit like Copy, and says so in the snapshot's entryStatus.
+ */
+export async function libraryEdit(id: string, text: string): Promise<Snapshot> {
+  return act('editEntry', editRequest(id, text));
+}
+
+/** Clean up again with local AI: `dictation_act` with `cleanEntry` and the id; the snapshot's entryStatus follows the background job. */
+export async function libraryCleanAgain(id: string): Promise<Snapshot> {
+  return act('cleanEntry', id);
+}
+
+/** Transcribe again: `dictation_act` with `transcribeEntry` and the id; Whisper hears the entry's kept audio again (then cleanup, when on). */
+export async function libraryTranscribeAgain(id: string): Promise<Snapshot> {
+  return act('transcribeEntry', id);
+}
+
+/** Show changes: `dictation_act` with `showChanges` and an entry's id, `session` (SESSION_CHANGES) or '' for none; the snapshot's changes then follow the texts. */
+export async function showChanges(target: string): Promise<Snapshot> {
+  return act('showChanges', target);
 }
 
 /** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */

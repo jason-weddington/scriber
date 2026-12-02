@@ -7,7 +7,11 @@
   // recorder until New. A shown entry can be renamed (its pencil, or a
   // double-click on its name), exported as Markdown, revealed in the Finder
   // and moved to the Trash (its trash button, or ⌘⌫), and its audio played
-  // (AudioPlayer, desktop only).
+  // (AudioPlayer, desktop only). Its transcript can be edited (Edit, then Save
+  // or ⌘S / ⌘↩, Cancel or Escape; leaving an unsaved edit asks first,
+  // ConfirmDiscard), cleaned up or transcribed again in the background (the
+  // core's entryStatus says how it goes), and, when Whisper's text is kept,
+  // shown as the changes from it (ChangesView); so can the finished session's.
   import { onMount, tick, untrack } from 'svelte';
 
   import {
@@ -32,6 +36,9 @@
     libraryShow,
     libraryUndoDelete,
     learnedVocabularyOpen,
+    libraryCleanAgain,
+    libraryEdit,
+    libraryTranscribeAgain,
     observeWebConnectDecision,
     onDictationChanged,
     ollamaModels,
@@ -45,6 +52,7 @@
     retryWebConnection,
     settingsGet,
     settingsSet,
+    showChanges,
     vocabularyOpen,
     WebCopyError,
     windowFullscreen,
@@ -58,6 +66,10 @@
     AUDIO_FAILED,
     bars,
     barCount,
+    CANCEL_SHORTCUT,
+    editKey,
+    SAVE_SHORTCUT,
+    SESSION_CHANGES,
     controlsFor,
     COPIED_MS,
     COPIED_NOTICE,
@@ -85,14 +97,16 @@
     statusLine,
   } from './lib/format';
   import AudioPlayer from './lib/AudioPlayer.svelte';
+  import ChangesView from './lib/ChangesView.svelte';
   import ConfirmDelete from './lib/ConfirmDelete.svelte';
+  import ConfirmDiscard from './lib/ConfirmDiscard.svelte';
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
   import LibraryDrawer from './lib/LibraryDrawer.svelte';
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
   import TrashIcon from './lib/TrashIcon.svelte';
-  import type { Action, DeleteTarget, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
+  import type { Action, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -159,8 +173,23 @@
   let matches = $state<LibraryEntry[] | null>(null);
   let searching = 0;
   // The library entry shown in place of the recorder, if any; `summary` is
-  // its name and `audio` its audio file, kept up to date by each listing.
-  let entry = $state<{ id: string; title: string; summary: string; audio: string | null; transcript: string | null } | null>(null);
+  // its name, `audio` its audio file and `raw` whether it keeps Whisper's
+  // text, kept up to date by each listing.
+  let entry = $state<{ id: string; title: string; summary: string; audio: string | null; raw: boolean; transcript: string | null } | null>(null);
+  // Editing the shown entry's transcript: whether its box is editable, what
+  // it holds, and whether the save is in flight.
+  let editing = $state(false);
+  let editDraft = $state('');
+  let editBusy = $state(false);
+  let editBox = $state<HTMLTextAreaElement>();
+  // What leaving an unsaved edit would go on to do, while the window asks first.
+  let leaving = $state<(() => void) | null>(null);
+  // Whether the shown entry's, and the finished session's, changes from
+  // Whisper's text are shown in place of the transcript.
+  let entryChangesOn = $state(false);
+  let sessionChangesOn = $state(false);
+  // The last entryStatus the window has shown, so each is shown once.
+  let statusSeen = '';
   // Where the webview reads the shown entry's audio: null until the bridge
   // answers, and when the entry keeps none. Asked again whenever the shown
   // entry or its audio file changes (audio.wav becomes audio.m4a once encoded).
@@ -168,6 +197,13 @@
   let audioRequest = 0;
   const shownId = $derived(entry?.id ?? null);
   const shownAudio = $derived(entry?.audio ?? null);
+  const dirty = $derived(editing && editDraft !== entry?.transcript);
+  // A redo runs (the core refuses another until it ends).
+  const redoWorking = $derived(snapshot?.entryStatus?.state === 'working');
+  const entryChanges = $derived(entryChangesOn && snapshot?.changes?.id === shownId ? snapshot.changes.parts : null);
+  const sessionChanges = $derived(sessionChangesOn && snapshot?.changes?.id === SESSION_CHANGES ? snapshot.changes.parts : null);
+  // The finished session's transcript is not what Whisper heard, so there are changes to show.
+  const sessionChanged = $derived(snapshot?.phase === 'finished' && snapshot.rawText !== null && snapshot.rawText !== snapshot.text);
   let entryError = $state<string | null>(null);
   // The shown entry's one-line status ("Copied to the clipboard.", "Exported
   // to …"), which lets go after COPIED_MS.
@@ -272,6 +308,7 @@
     else recordingSince = null;
     if (next.phase !== 'recording' && next.phase !== 'paused') levels = [];
     if (next.phase === 'finished' && (snapshot?.phase !== 'finished' || snapshot.text !== next.text)) draft = next.text;
+    if (next.phase !== 'finished') sessionChangesOn = false;
     const becameReady = next.phase === 'ready' && snapshot?.phase !== 'ready';
     snapshot = next;
     if (pendingRecorderFocus) {
@@ -299,6 +336,7 @@
         if (shown !== undefined) {
           current.summary = shown.summary;
           current.audio = shown.audio;
+          current.raw = shown.raw;
         }
       }
       if (query.trim() !== '') search(query);
@@ -636,7 +674,7 @@
     const mine = ++audioRequest;
     audioSrc = null;
     try {
-      const src = await libraryAudio({ id, title: '', summary: '', audio });
+      const src = await libraryAudio({ id, title: '', summary: '', audio, raw: false });
       if (mine === audioRequest && showing(id)) audioSrc = src;
     } catch (e) {
       if (mine === audioRequest && showing(id)) entryError = errorText(e);
@@ -652,14 +690,17 @@
   async function select(chosen: LibraryEntry): Promise<void> {
     const gen = sessionGeneration;
     const req = ++entryRequest;
-    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, audio: chosen.audio, transcript: null };
+    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, audio: chosen.audio, raw: chosen.raw, transcript: null };
     entryError = null;
     entryStatus = '';
     renaming = false;
+    editing = false;
+    hideEntryChanges();
+    if (snapshot?.entryStatus?.id === chosen.id && redoWorking) entryStatus = snapshot.entryStatus.text;
     try {
       const transcript = await libraryGet(chosen.id);
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
-        entry = { ...(entry as { id: string; title: string; summary: string; audio: string | null }), transcript };
+        entry = { ...(entry as { id: string; title: string; summary: string; audio: string | null; raw: boolean }), transcript };
       }
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
@@ -669,7 +710,146 @@
   }
 
   function pick(chosen: LibraryEntry): void {
-    void select(chosen);
+    leaveEdit(() => {
+      void select(chosen);
+    });
+  }
+
+  /** Does `then` now, or, with an unsaved edit, once the user agrees to discard it (ConfirmDiscard). */
+  function leaveEdit(then: () => void): void {
+    if (dirty) {
+      leaving = then;
+      return;
+    }
+    editing = false;
+    then();
+  }
+
+  /** ConfirmDiscard's Discard: the edit goes, and the window goes on where the user was going. */
+  function discardConfirmed(): void {
+    const then = leaving as () => void;
+    leaving = null;
+    editing = false;
+    then();
+  }
+
+  /** Edit: the transcript box becomes editable, holding the transcript, focused. */
+  function startEdit(text: string): void {
+    hideEntryChanges();
+    editDraft = text;
+    editing = true;
+    void tick().then(() => editBox?.focus());
+  }
+
+  /** Cancel or Escape: the edit goes, the transcript stays as it was. */
+  function cancelEdit(): void {
+    if (!editBusy) editing = false;
+  }
+
+  /** Save, ⌘S or ⌘↩: the core writes the transcript (keeping Whisper's text), learns from the edit and says so in the status row. */
+  async function saveEdit(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    const text = editDraft;
+    editBusy = true;
+    try {
+      const next = await libraryEdit(id, text);
+      if (gen === sessionGeneration) saved(id, text, next);
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    } finally {
+      editBusy = false;
+    }
+  }
+
+  /** An edit of entry `id` to `text` was saved: the box shows it, read-only again, and the status row what the core said. */
+  function saved(id: string, text: string, next: Snapshot): void {
+    accept(next);
+    const current = entry;
+    if (current?.id === id) {
+      current.transcript = text;
+      editing = false;
+      if (next.entryStatus !== null) showEntryStatus(next.entryStatus);
+    }
+  }
+
+  /** Clean up again or Transcribe again (`again`): the core starts the redo in the background; its entryStatus follows. */
+  async function redo(id: string, again: (id: string) => Promise<Snapshot>): Promise<void> {
+    const gen = sessionGeneration;
+    try {
+      const next = await again(id);
+      if (gen === sessionGeneration) accept(next);
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    }
+  }
+
+  // The core's word on the last edit or redo, in the shown entry's status row:
+  // working and done as its status (done reads the new transcript), failed
+  // as its error. Each status is shown once, when it first arrives.
+  $effect(() => {
+    const status = snapshot?.entryStatus ?? null;
+    const key = JSON.stringify(status);
+    if (key === statusSeen) return;
+    statusSeen = key;
+    if (status !== null)
+      untrack(() => {
+        showEntryStatus(status);
+      });
+  });
+
+  function showEntryStatus(status: EntryStatus): void {
+    if (!showing(status.id)) return;
+    clearTimeout(entryStatusTimer);
+    if (status.state === 'failed') {
+      entryStatus = '';
+      entryError = status.text;
+      return;
+    }
+    entryError = null;
+    entryStatus = status.text;
+    if (status.state === 'done' && !editing) void reloadTranscript(status.id);
+  }
+
+  /** Reads entry `id`'s transcript again after a redo wrote it; only the latest read for the shown entry is kept. */
+  async function reloadTranscript(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    const req = entryRequest;
+    try {
+      const transcript = await libraryGet(id);
+      const current = entry;
+      if (gen === sessionGeneration && req === entryRequest && current?.id === id) current.transcript = transcript;
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    }
+  }
+
+  /** Show changes on the shown entry, or off: the core keeps them in the snapshot while on. */
+  function toggleEntryChanges(id: string): void {
+    entryChangesOn = !entryChangesOn;
+    void tellChanges(entryChangesOn ? id : '');
+  }
+
+  /** The shown entry's changes go (another entry is chosen, New, Edit). */
+  function hideEntryChanges(): void {
+    if (!entryChangesOn) return;
+    entryChangesOn = false;
+    void tellChanges('');
+  }
+
+  /** Show changes on the finished session, or off. */
+  function toggleSessionChanges(): void {
+    sessionChangesOn = !sessionChangesOn;
+    void tellChanges(sessionChangesOn ? SESSION_CHANGES : '');
+  }
+
+  async function tellChanges(target: string): Promise<void> {
+    try {
+      accept(await showChanges(target));
+    } catch (e) {
+      entryChangesOn = false;
+      sessionChangesOn = false;
+      showError(errorText(e));
+    }
   }
 
   /** Asks before entry `id` goes to the Trash, naming it by its summary (or `fallback`). */
@@ -759,13 +939,15 @@
     void confirmDelete(ids);
   }
 
-  /** The shown entry goes back to the recorder when it is among `ids`. */
+  /** The shown entry goes back to the recorder when it is among `ids` (an unsaved edit goes with it: the delete was asked about). */
   function leaveDeleted(ids: string[]): void {
     if (entry !== null && ids.includes(entry.id)) {
       entry = null;
       entryError = null;
       entryStatus = '';
       renaming = false;
+      editing = false;
+      entryChangesOn = false;
     }
   }
 
@@ -899,10 +1081,13 @@
     }
   }
 
-  /** New: back to the recorder from an entry, and a new session when the phase allows one. */
+  /** New: back to the recorder from an entry (asking first about an unsaved edit), and a new session when the phase allows one. */
   function newPressed(): void {
-    entry = null;
-    if (can('new')) void run('new');
+    leaveEdit(() => {
+      hideEntryChanges();
+      entry = null;
+      if (can('new')) void run('new');
+    });
   }
 
   /** A level from the microphone; one that arrives after Pause is dropped, so the waveform freezes. */
@@ -1296,7 +1481,7 @@
   // Return for itself. A held key's repeats are swallowed.
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === 'Tab') pointerDown = false;
-    if (settingsOpen || connectOpen || deleteTarget !== null) return;
+    if (settingsOpen || connectOpen || deleteTarget !== null || leaving !== null) return;
     if (e.target instanceof Element && e.target.closest('[role="menu"]') !== null) return;
     if (opensSettings(e)) {
       e.preventDefault();
@@ -1305,8 +1490,14 @@
     }
     if (entry !== null) {
       // An entry is shown: only ⌘N (back to the recorder) and ⌘⌫ (Move to
-      // Trash, unless the focus is in a field that edits text) act.
-      if (shortcut(e, 'idle', true) === 'new') {
+      // Trash, unless the focus is in a field that edits text) act, and while
+      // its transcript is edited ⌘S or ⌘↩ save and Escape cancels.
+      const edit = editing ? editKey(e) : null;
+      if (edit !== null) {
+        e.preventDefault();
+        if (!e.repeat && edit === 'cancel') cancelEdit();
+        else if (!e.repeat && !editBusy) void saveEdit(entry.id);
+      } else if (shortcut(e, 'idle', true) === 'new') {
         e.preventDefault();
         if (!e.repeat) newPressed();
       } else if (deletesEntry(e) && !editsText(e.target)) {
@@ -1447,10 +1638,99 @@
         {/key}
       {/if}
       {#if entry.transcript !== null}
+        {@const transcript = entry.transcript}
         <div class="transcript">
-          <label for="entry-transcript">Transcript</label>
+          <div class="transcript-head">
+            {#if entryChanges === null}
+              <label for="entry-transcript">Transcript</label>
+            {:else}
+              <span class="transcript-name">Changes</span>
+            {/if}
+            <div class="transcript-tools">
+              {#if editing}
+                <button type="button" class="tool" disabled={editBusy} aria-keyshortcuts={CANCEL_SHORTCUT.aria} title={`Cancel (${CANCEL_SHORTCUT.hint})`} onclick={cancelEdit}>Cancel</button>
+                <button
+                  type="button"
+                  class="tool primary"
+                  disabled={editBusy}
+                  aria-keyshortcuts={`${SAVE_SHORTCUT.aria} Meta+Enter`}
+                  title={`Save (${SAVE_SHORTCUT.hint})`}
+                  onclick={() => {
+                    if (entry !== null) void saveEdit(entry.id);
+                  }}
+                >
+                  Save
+                </button>
+              {:else}
+                {#if entry.raw}
+                  <button
+                    type="button"
+                    class="icon entry-action"
+                    aria-label="Show changes"
+                    title="Show changes from Whisper's text"
+                    aria-pressed={entryChangesOn}
+                    onclick={() => {
+                      if (entry !== null) toggleEntryChanges(entry.id);
+                    }}
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                      <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" d="M2.5 4.5h5M2.5 8h11M2.5 11.5h7M10.5 3v3M9 4.5h3" />
+                    </svg>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="icon entry-action"
+                  aria-label="Clean up again with local AI"
+                  title="Clean up again with local AI"
+                  disabled={redoWorking}
+                  onclick={() => {
+                    if (entry !== null) void redo(entry.id, libraryCleanAgain);
+                  }}
+                >
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                    <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M6.5 2l1.2 3.3L11 6.5 7.7 7.7 6.5 11 5.3 7.7 2 6.5l3.3-1.2zM12 9.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="icon entry-action"
+                  aria-label="Transcribe again"
+                  title="Transcribe again"
+                  disabled={redoWorking || entry.audio === null}
+                  onclick={() => {
+                    if (entry !== null) void redo(entry.id, libraryTranscribeAgain);
+                  }}
+                >
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                    <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.5h-2.5" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="icon entry-action"
+                  aria-label="Edit transcript"
+                  title="Edit transcript"
+                  disabled={redoWorking}
+                  onclick={() => {
+                    startEdit(transcript);
+                  }}
+                >
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                    <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" d="M2.5 13.5h11M10.2 2.8l2 2-6.4 6.4-2.6.6.6-2.6z" />
+                  </svg>
+                </button>
+              {/if}
+            </div>
+          </div>
           <div class="transcript-box">
-            <textarea id="entry-transcript" readonly value={entry.transcript}></textarea>
+            {#if entryChanges !== null}
+              <ChangesView parts={entryChanges} />
+            {:else if editing}
+              <textarea id="entry-transcript" bind:this={editBox} bind:value={editDraft} readonly={editBusy} spellcheck="true"></textarea>
+            {:else}
+              <textarea id="entry-transcript" readonly value={transcript}></textarea>
+            {/if}
             {#key entry.id}<CopyButton copy={() => copyEntry(entry?.id ?? '')} />{/key}
           </div>
         </div>
@@ -1565,9 +1845,28 @@
 
       {#if snapshot.phase === 'finished'}
         <div class="transcript">
-          <label for="transcript">Transcript</label>
+          <div class="transcript-head">
+            {#if sessionChanges === null}
+              <label for="transcript">Transcript</label>
+            {:else}
+              <span class="transcript-name">Changes</span>
+            {/if}
+            {#if sessionChanged}
+              <div class="transcript-tools">
+                <button type="button" class="icon entry-action" aria-label="Show changes" title="Show changes from Whisper's text" aria-pressed={sessionChangesOn} onclick={toggleSessionChanges}>
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                    <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" d="M2.5 4.5h5M2.5 8h11M2.5 11.5h7M10.5 3v3M9 4.5h3" />
+                  </svg>
+                </button>
+              </div>
+            {/if}
+          </div>
           <div class="transcript-box">
-            <textarea id="transcript" bind:value={draft} spellcheck="true"></textarea>
+            {#if sessionChanges !== null}
+              <ChangesView parts={sessionChanges} />
+            {:else}
+              <textarea id="transcript" bind:value={draft} spellcheck="true"></textarea>
+            {/if}
             <CopyButton disabled={!can('copy') || draft === ''} copy={() => run('copy')} />
           </div>
         </div>
@@ -1696,6 +1995,14 @@
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
     onclose={settingsClosed}
+  />
+
+  <ConfirmDiscard
+    open={leaving !== null}
+    ondiscard={discardConfirmed}
+    oncancel={() => {
+      leaving = null;
+    }}
   />
 
   <ConfirmDelete

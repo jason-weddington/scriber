@@ -13,8 +13,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use scriber_core::model::{
-        Action, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Settings,
-        Snapshot,
+        Action, Change, ChangeKind, Changes, Download, EntryEdit, EntryExport, EntryRename,
+        EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -61,6 +61,8 @@ mod tests {
                 partial: "First thought.\n\nSecond thought.".to_string(),
                 raw_text: None,
                 post_processing: true,
+                entry_status: None,
+                changes: None,
             },
         );
     }
@@ -86,8 +88,34 @@ mod tests {
                 partial: "First thought.\n\nsecond thought".to_string(),
                 raw_text: Some("First thought.\n\nsecond thought".to_string()),
                 post_processing: false,
+                entry_status: Some(EntryStatus {
+                    id: "20261026-140309".to_string(),
+                    state: EntryState::Done,
+                    text: "Saved. Learned: Tightbeam.".to_string(),
+                }),
+                changes: Some(Changes {
+                    id: "session".to_string(),
+                    parts: vec![
+                        Change {
+                            kind: ChangeKind::Same,
+                            text: "First thought.\n\n".to_string(),
+                        },
+                        Change {
+                            kind: ChangeKind::Deleted,
+                            text: "second thought ".to_string(),
+                        },
+                        Change {
+                            kind: ChangeKind::Inserted,
+                            text: "Second thought.".to_string(),
+                        },
+                    ],
+                }),
             },
         );
+    }
+
+    #[test]
+    fn snapshot_failed_downloading_and_paused() {
         round_trip(
             "snapshotFailed",
             &Snapshot {
@@ -112,6 +140,8 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
             },
         );
         round_trip(
@@ -136,6 +166,8 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
             },
         );
         round_trip(
@@ -157,6 +189,8 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
             },
         );
     }
@@ -170,6 +204,7 @@ mod tests {
                 title: "2026-10-26 14:03:09".to_string(),
                 summary: "A note about the board.".to_string(),
                 audio: Some("audio.m4a".to_string()),
+                raw: true,
             },
         );
         round_trip(
@@ -340,6 +375,22 @@ mod tests {
                 path: "/Users/me/Documents/Board notes.md".to_string(),
             },
         );
+        round_trip(
+            "entryEdit",
+            &EntryEdit {
+                id: "20261026-140309".to_string(),
+                text: "First thought.\n\nSecond thought.".to_string(),
+            },
+        );
+        let (edit_extra, edit_missing) = altered("entryEdit", "text");
+        assert!(
+            serde_json::from_value::<EntryEdit>(edit_extra).is_err(),
+            "edit: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryEdit>(edit_missing).is_err(),
+            "edit: missing field"
+        );
         let (extra, missing) = altered("entryRename", "name");
         assert!(
             serde_json::from_value::<EntryRename>(extra).is_err(),
@@ -460,6 +511,10 @@ mod tests {
             (Action::RenameEntry, "renameEntry"),
             (Action::ExportEntry, "exportEntry"),
             (Action::RevealEntry, "revealEntry"),
+            (Action::EditEntry, "editEntry"),
+            (Action::CleanEntry, "cleanEntry"),
+            (Action::TranscribeEntry, "transcribeEntry"),
+            (Action::ShowChanges, "showChanges"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(
@@ -504,6 +559,41 @@ mod tests {
             serde_json::from_value::<Snapshot>(no_post).is_err(),
             "a missing postProcessing is refused"
         );
+        let (_, no_status) = altered("snapshot", "entryStatus");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(no_status)
+                .unwrap()
+                .entry_status,
+            None,
+            "a missing entryStatus reads as none"
+        );
+        let (_, no_changes) = altered("snapshot", "changes");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(no_changes)
+                .unwrap()
+                .changes,
+            None,
+            "a missing changes reads as none"
+        );
+        let (_, no_entry_raw) = altered("libraryEntry", "raw");
+        assert!(
+            serde_json::from_value::<LibraryEntry>(no_entry_raw).is_err(),
+            "a library entry without raw is refused"
+        );
+        for (state, name) in [
+            (EntryState::Working, "working"),
+            (EntryState::Done, "done"),
+            (EntryState::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(name), "{name}");
+        }
+        for (kind, name) in [
+            (ChangeKind::Same, "same"),
+            (ChangeKind::Inserted, "inserted"),
+            (ChangeKind::Deleted, "deleted"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(name), "{name}");
+        }
         let (_, no_raw) = altered("snapshot", "rawText");
         assert_eq!(
             serde_json::from_value::<Snapshot>(no_raw).unwrap().raw_text,

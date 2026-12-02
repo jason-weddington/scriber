@@ -88,6 +88,8 @@ mod tests {
             partial: String::new(),
             raw_text: None,
             post_processing: false,
+            entry_status: None,
+            changes: None,
         }
     }
 

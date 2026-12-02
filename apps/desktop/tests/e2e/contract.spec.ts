@@ -99,6 +99,11 @@ const CALLS: Call[] = [
   // The stubbed save panel answers SAVED; the core then writes there.
   { fn: 'libraryExport', args: ['20261026-140309', 'Board: notes.'], command: 'dictation_act', sent: { action: 'exportEntry', text: '{"id":"20261026-140309","path":"/saved/Board notes.md"}' } },
   { fn: 'libraryReveal', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'revealEntry', text: '20261026-140309' } },
+  { fn: 'libraryEdit', args: ['20261026-140309', 'Edited.\n\nText.'], command: 'dictation_act', sent: { action: 'editEntry', text: '{"id":"20261026-140309","text":"Edited.\\n\\nText."}' } },
+  { fn: 'libraryCleanAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'cleanEntry', text: '20261026-140309' } },
+  { fn: 'libraryTranscribeAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'transcribeEntry', text: '20261026-140309' } },
+  { fn: 'showChanges', args: ['session'], command: 'dictation_act', sent: { action: 'showChanges', text: 'session' } },
+  { fn: 'showChanges', args: [''], command: 'dictation_act', sent: { action: 'showChanges', text: '' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
@@ -129,6 +134,8 @@ const SNAPSHOT = {
   partial: '',
   rawText: null,
   postProcessing: false,
+  entryStatus: null,
+  changes: null,
 };
 
 test.describe('bridge.ts against the Rust command signatures', () => {

@@ -42,6 +42,65 @@ mod tests {
     }
 
     #[test]
+    fn the_decoding_arguments_are_pinned() {
+        let want: Vec<OsString> = [
+            "-f",
+            "WAVE",
+            "-d",
+            "LEI16@16000",
+            "-c",
+            "1",
+            "/in/audio.m4a",
+            "/out/audio.wav",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            Afconvert::wav_args(Path::new("/in/audio.m4a"), Path::new("/out/audio.wav")),
+            want,
+            "16 kHz mono 16-bit PCM in WAV"
+        );
+    }
+
+    #[test]
+    fn a_decode_passes_paths_under_the_root_and_reports_failure() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("argv.txt");
+        let binary = stub(
+            &dir,
+            "afconvert",
+            &format!(
+                "for a in \"$@\"; do echo \"$a\"; done > '{}'",
+                log.display()
+            ),
+        );
+        let root = dir.path().join("data");
+        let encoder = Afconvert::new(binary, root.clone());
+        encoder
+            .to_wav("library/x/audio.m4a", "library/x/audio.decoded.wav")
+            .unwrap();
+        let argv: Vec<OsString> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            argv,
+            Afconvert::wav_args(
+                &root.join("library/x/audio.m4a"),
+                &root.join("library/x/audio.decoded.wav")
+            ),
+            "the arguments"
+        );
+        let failing = stub(&dir, "failing", "echo 'no such file' >&2; exit 1");
+        let error = Afconvert::new(failing, root)
+            .to_wav("a.m4a", "a.wav")
+            .unwrap_err();
+        assert!(error.0.ends_with(": no such file"), "{error}");
+    }
+
+    #[test]
     fn a_missing_binary_is_an_error() {
         let dir = TempDir::new().unwrap();
         let encoder = Afconvert::new(dir.path().join("no-such-afconvert"), dir.path().into());

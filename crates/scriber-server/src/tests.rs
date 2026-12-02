@@ -1274,6 +1274,46 @@ async fn hello_handshake_control_frames_and_4401_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bridge_action_names_are_pinned() {
+    for (action, name) in [
+        (Action::New, "new"),
+        (Action::Record, "record"),
+        (Action::Pause, "pause"),
+        (Action::Resume, "resume"),
+        (Action::Done, "done"),
+        (Action::Discard, "discard"),
+        (Action::Retry, "retry"),
+        (Action::Copy, "copy"),
+        (Action::Accept, "accept"),
+        (Action::DownloadModel, "downloadModel"),
+        (Action::UndoLearn, "undoLearn"),
+        (Action::DeleteEntry, "deleteEntry"),
+        (Action::DeleteEntries, "deleteEntries"),
+        (Action::UndoDelete, "undoDelete"),
+        (Action::FinishDelete, "finishDelete"),
+        (Action::ShowEntry, "showEntry"),
+        (Action::RenameEntry, "renameEntry"),
+        (Action::ExportEntry, "exportEntry"),
+        (Action::RevealEntry, "revealEntry"),
+        (Action::EditEntry, "editEntry"),
+        (Action::CleanEntry, "cleanEntry"),
+        (Action::TranscribeEntry, "transcribeEntry"),
+        (Action::ShowChanges, "showChanges"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(action).unwrap(),
+            json!(name),
+            "Action {name}"
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(json!(name)).unwrap(),
+            action,
+            "Action {name} parses"
+        );
+    }
+}
+
+#[test]
 fn wire_and_bridge_fixtures_and_enum_values_pinned() {
     let wire: Value = serde_json::from_str(WIRE_FIXTURE).unwrap();
     let bridge: Value = serde_json::from_str(BRIDGE_FIXTURE).unwrap();
@@ -1324,39 +1364,6 @@ fn wire_and_bridge_fixtures_and_enum_values_pinned() {
         bridge["settings"],
         "nested Settings fixture round-trips"
     );
-
-    for (action, name) in [
-        (Action::New, "new"),
-        (Action::Record, "record"),
-        (Action::Pause, "pause"),
-        (Action::Resume, "resume"),
-        (Action::Done, "done"),
-        (Action::Discard, "discard"),
-        (Action::Retry, "retry"),
-        (Action::Copy, "copy"),
-        (Action::Accept, "accept"),
-        (Action::DownloadModel, "downloadModel"),
-        (Action::UndoLearn, "undoLearn"),
-        (Action::DeleteEntry, "deleteEntry"),
-        (Action::DeleteEntries, "deleteEntries"),
-        (Action::UndoDelete, "undoDelete"),
-        (Action::FinishDelete, "finishDelete"),
-        (Action::ShowEntry, "showEntry"),
-        (Action::RenameEntry, "renameEntry"),
-        (Action::ExportEntry, "exportEntry"),
-        (Action::RevealEntry, "revealEntry"),
-    ] {
-        assert_eq!(
-            serde_json::to_value(action).unwrap(),
-            json!(name),
-            "Action {name}"
-        );
-        assert_eq!(
-            serde_json::from_value::<Action>(json!(name)).unwrap(),
-            action,
-            "Action {name} parses"
-        );
-    }
 
     for (phase, name) in [
         (Phase::Idle, "idle"),
@@ -1812,6 +1819,8 @@ impl ServerHooks for BootstrapHook {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
             };
             hub.publish(Event::Level(0.42));
             hub.publish(Event::Level(0.43));
@@ -2942,6 +2951,10 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::RenameEntry, "renameEntry"),
         (Action::ExportEntry, "exportEntry"),
         (Action::RevealEntry, "revealEntry"),
+        (Action::EditEntry, "editEntry"),
+        (Action::CleanEntry, "cleanEntry"),
+        (Action::TranscribeEntry, "transcribeEntry"),
+        (Action::ShowChanges, "showChanges"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
         assert_eq!(

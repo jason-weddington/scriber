@@ -96,6 +96,21 @@ pub enum Action {
     /// Show the folder of the library entry whose id is the action's text
     /// in the Finder. Legal in every phase.
     RevealEntry,
+    /// Save a library entry's transcript as the user edited it, learning
+    /// from the edits as Copy does: the action's text is an [`EntryEdit`] as
+    /// JSON. Legal in every phase.
+    EditEntry,
+    /// Clean up the library entry whose id is the action's text again with
+    /// the local model, as a background job. Refused while dictating.
+    CleanEntry,
+    /// Transcribe the kept audio of the library entry whose id is the
+    /// action's text again, then clean it up when cleanup is on, as a
+    /// background job. Refused while dictating.
+    TranscribeEntry,
+    /// Show the word-level changes from Whisper's text to the transcript:
+    /// the action's text is an entry's id, `session` for the finished
+    /// session, or `""` for none. Legal in every phase.
+    ShowChanges,
 }
 
 impl fmt::Display for Action {
@@ -120,6 +135,10 @@ impl fmt::Display for Action {
             Self::RenameEntry => "rename the recording",
             Self::ExportEntry => "export the recording",
             Self::RevealEntry => "show the recording in the Finder",
+            Self::EditEntry => "edit the recording",
+            Self::CleanEntry => "clean up the recording again",
+            Self::TranscribeEntry => "transcribe the recording again",
+            Self::ShowChanges => "show the changes",
         })
     }
 }
@@ -171,6 +190,70 @@ pub struct Snapshot {
     /// True exactly while the phase is `transcribing` and the local-AI
     /// cleanup pass is outstanding; false in every other state.
     pub post_processing: bool,
+    /// What the last edit of a library entry, or the last redo of one
+    /// ([`Action::CleanEntry`], [`Action::TranscribeEntry`]), did or is
+    /// doing; `None` until there is one. It lives in memory only.
+    pub entry_status: Option<EntryStatus>,
+    /// The changes [`Action::ShowChanges`] asked for, kept up to date as
+    /// the text they compare changes; `None` when none are asked for.
+    pub changes: Option<Changes>,
+}
+
+/// What an edit or a redo did, or is doing, to one library entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryStatus {
+    /// The entry's id.
+    pub id: String,
+    /// Whether it is still running, finished or failed.
+    pub state: EntryState,
+    /// One sentence for the entry's status row.
+    pub text: String,
+}
+
+/// Where an edit or a redo of a library entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryState {
+    /// The redo's job is running; another redo is refused until it ends.
+    Working,
+    /// It finished: the text says what changed and what was learned.
+    Done,
+    /// It failed and changed nothing: the text says why.
+    Failed,
+}
+
+/// The word-level changes from Whisper's text to the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Changes {
+    /// The library entry's id, or `session` for the finished session.
+    pub id: String,
+    /// The words in order, each run with its kind; joined, the kept and
+    /// inserted runs give the transcript.
+    pub parts: Vec<Change>,
+}
+
+/// One run of words in [`Changes`], with the whitespace after each word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    /// Kept, inserted or deleted.
+    pub kind: ChangeKind,
+    /// The run's text.
+    pub text: String,
+}
+
+/// Whether a run of words was kept, inserted or deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeKind {
+    /// In both texts.
+    Same,
+    /// Only in the transcript.
+    Inserted,
+    /// Only in Whisper's text.
+    Deleted,
 }
 
 /// How far the speech model's download has got.
@@ -199,6 +282,20 @@ pub struct LibraryEntry {
     /// encoded (and for good when encoding fails), then `audio.m4a`; `None`
     /// when it keeps neither.
     pub audio: Option<String>,
+    /// Whether its folder keeps `transcript.raw.txt`, Whisper's text from
+    /// before cleanup, an edit or the learned spellings changed it.
+    pub raw: bool,
+}
+
+/// [`Action::EditEntry`]'s text: which entry, and its transcript as the user
+/// edited it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryEdit {
+    /// The entry's id.
+    pub id: String,
+    /// The whole transcript, as edited.
+    pub text: String,
 }
 
 /// [`Action::RenameEntry`]'s text: which entry, and the name the user gave

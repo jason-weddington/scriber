@@ -167,6 +167,10 @@ impl Encoder for FakeEncoder {
     fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
         Ok(())
     }
+
+    fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// Deterministic summarizer.

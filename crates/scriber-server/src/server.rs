@@ -935,7 +935,11 @@ pub(crate) fn host_only(action: Action) -> bool {
         | Action::UndoDelete
         | Action::FinishDelete
         | Action::ShowEntry
-        | Action::RenameEntry => false,
+        | Action::RenameEntry
+        | Action::EditEntry
+        | Action::CleanEntry
+        | Action::TranscribeEntry
+        | Action::ShowChanges => false,
     }
 }
 
@@ -960,6 +964,10 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::RenameEntry => "renameEntry",
         Action::ExportEntry => "exportEntry",
         Action::RevealEntry => "revealEntry",
+        Action::EditEntry => "editEntry",
+        Action::CleanEntry => "cleanEntry",
+        Action::TranscribeEntry => "transcribeEntry",
+        Action::ShowChanges => "showChanges",
     }
 }
 

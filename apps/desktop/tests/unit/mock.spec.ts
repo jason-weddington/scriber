@@ -126,6 +126,10 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   renameEntry: 'rename the recording',
   exportEntry: 'export the recording',
   revealEntry: 'show the recording in the Finder',
+  editEntry: 'edit the recording',
+  cleanEntry: 'clean up the recording again',
+  transcribeEntry: 'transcribe the recording again',
+  showChanges: 'show the changes',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */
@@ -526,6 +530,7 @@ test('titles are local time, zero-padded', () => {
     title: '2026-10-26 08:59:00',
     summary: 'Preloaded recording number 2.',
     audio: 'audio.wav',
+    raw: false,
     transcript: 'This is preloaded recording number 2.',
   });
 });
@@ -1603,9 +1608,9 @@ test.describe('the automatic clearing like the core', () => {
   test('expiredIds: a second past the cutoff goes; exactly at it, and a bad title, stay', () => {
     const now = new Date(2026, 9, 26, 14, 3, 9);
     const entries = [
-      { id: 'a', title: '2026-09-26 14:03:09', summary: '', audio: null },
-      { id: 'b', title: '2026-09-26 14:03:08', summary: '', audio: null },
-      { id: 'c', title: 'not a moment', summary: '', audio: null },
+      { id: 'a', title: '2026-09-26 14:03:09', summary: '', audio: null, raw: false },
+      { id: 'b', title: '2026-09-26 14:03:08', summary: '', audio: null, raw: false },
+      { id: 'c', title: 'not a moment', summary: '', audio: null, raw: false },
     ];
     expect(expiredIds(entries, now, 30)).toEqual(['b']);
     expect(expiredIds(entries, now, 90)).toEqual([]);

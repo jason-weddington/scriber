@@ -786,6 +786,7 @@ mod tests {
                 summary: "A dictated note.".to_string(),
                 // The fake encoder writes no m4a, and the encode removed the wav.
                 audio: None,
+                raw: false,
             }],
             "the summary"
         );
@@ -6017,5 +6018,117 @@ mod tests {
             );
             let _report = engine.shutdown();
         }
+    }
+
+    /// A shell script at `dir/afconvert` that copies `wav` to its last
+    /// argument, like a decode to WAV.
+    #[cfg(unix)]
+    fn decoding_afconvert(dir: &TempDir, wav: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.path().join("afconvert");
+        let body = format!(
+            "#!/bin/sh\nfor last in \"$@\"; do :; done\ncp '{}' \"$last\"\n",
+            wav.display()
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_recording_is_transcribed_again_edited_and_cleaned_up_again() {
+        use scriber_core::audio::encode_wav;
+        use scriber_core::model::EntryState;
+        let dir = TempDir::new().unwrap();
+        let tools = TempDir::new().unwrap();
+        let id = "20261026-090000";
+        let entry = json!({"id": id, "title": "2026-10-26 09:00:00", "summary": "the old...", "summary_source": "excerpt", "cleanup": "off", "duration_ms": 1000});
+        write(
+            &dir,
+            &format!("library/{id}/entry.json"),
+            entry.to_string().as_bytes(),
+        );
+        write(
+            &dir,
+            &format!("library/{id}/transcript.txt"),
+            b"the old text",
+        );
+        write(&dir, &format!("library/{id}/audio.m4a"), b"aac");
+        let loud: Vec<f32> = (0..16_000)
+            .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+            .collect();
+        let wav = tools.path().join("decoded.wav");
+        std::fs::write(&wav, encode_wav(&loud)).unwrap();
+        let fakes = Fakes {
+            afconvert: Some(decoding_afconvert(&tools, &wav)),
+            ..Fakes::with(FakeTranscriber::answering(&[Ok("the new words")]))
+        };
+        *fakes.cleaner.reply.lock().unwrap() = Ok("the new words, cleaned".to_string());
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let working = engine.act(Action::TranscribeEntry, id).unwrap();
+        assert_eq!(
+            working.entry_status.map(|s| s.state),
+            Some(EntryState::Working),
+            "working"
+        );
+        let done = until(&rx, |s| {
+            s.entry_status
+                .as_ref()
+                .is_some_and(|e| e.state == EntryState::Done)
+        })
+        .unwrap();
+        assert_eq!(
+            done.entry_status.unwrap().text,
+            "Transcribed again.",
+            "done: {:?}",
+            engine.state().entry_status
+        );
+        assert_eq!(
+            engine.library_transcript(id).unwrap(),
+            "the new words",
+            "replaced"
+        );
+        let folder = dir.path().join("library").join(id);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("transcript.raw.txt")).unwrap(),
+            "the new words",
+            "Whisper's latest text"
+        );
+        assert!(
+            !folder.join("audio.decoded.wav").exists(),
+            "the decoded audio is removed"
+        );
+        assert!(folder.join("audio.m4a").exists(), "the kept audio stays");
+        assert!(engine.library()[0].raw, "listed with raw text");
+
+        let edit = json!({"id": id, "text": "the new words here"}).to_string();
+        let saved = engine.act(Action::EditEntry, &edit).unwrap();
+        assert_eq!(saved.entry_status.unwrap().text, "Saved.", "saved");
+        let shown = engine.act(Action::ShowChanges, id).unwrap();
+        assert_eq!(
+            shown.changes.map(|c| c.parts.len()),
+            Some(2),
+            "kept, then inserted"
+        );
+
+        let _cleaning = engine.act(Action::CleanEntry, id).unwrap();
+        let cleaned = until(&rx, |s| {
+            s.entry_status
+                .as_ref()
+                .is_some_and(|e| e.state != EntryState::Working && e.text != "Saved.")
+        })
+        .unwrap();
+        assert_eq!(
+            cleaned.entry_status.unwrap().text,
+            "Cleaned up again.",
+            "cleaned from Whisper's text"
+        );
+        assert_eq!(
+            engine.library_transcript(id).unwrap(),
+            "the new words, cleaned",
+            "the cleaned text"
+        );
+        let _report = engine.shutdown();
     }
 }

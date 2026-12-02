@@ -325,6 +325,15 @@ pub trait Encoder {
     ///
     /// The encoder is missing or fails.
     fn to_m4a(&self, wav: &str, m4a: &str) -> Result<(), PortError>;
+
+    /// Decodes the M4A file at `m4a` as a 16 kHz mono 16-bit PCM WAV file at
+    /// `wav`, so a library entry's audio can be transcribed again; both paths
+    /// are relative to the data folder.
+    ///
+    /// # Errors
+    ///
+    /// The decoder is missing or fails.
+    fn to_wav(&self, m4a: &str, wav: &str) -> Result<(), PortError>;
 }
 
 /// A local language model, for a library entry's one-sentence summary.

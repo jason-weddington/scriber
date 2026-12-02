@@ -293,7 +293,7 @@ pub(crate) fn archive(
     }
     files.write(&entry_path(&id, "transcript.txt"), text.as_bytes())?;
     if let Some(raw) = &cleanup.raw {
-        files.write(&entry_path(&id, "transcript.raw.txt"), raw.as_bytes())?;
+        files.write(&entry_path(&id, RAW), raw.as_bytes())?;
     }
     if let Some(reply) = &cleanup.reply {
         files.write(&entry_path(&id, "cleanup.reply.txt"), reply.as_bytes())?;
@@ -430,27 +430,91 @@ pub fn markdown(files: &dyn Files, id: &str) -> Option<String> {
 /// The audio files an entry can keep, in the order [`audio`] prefers them.
 const AUDIO_FILES: [&str; 2] = ["audio.wav", "audio.m4a"];
 
-/// The file in entry `id`'s folder that holds its audio: `audio.wav` while it
-/// is there (until the encode succeeds, an `audio.m4a` beside it may be half
-/// written), else `audio.m4a`; `None` when the folder holds neither or cannot
-/// be listed.
-fn audio(files: &dyn Files, id: &str) -> Option<String> {
-    let names = files.list(&folder(id)).ok()?;
+/// An entry's Whisper transcript as spoken, kept when cleanup, the shortcut
+/// glyphs, the learned spellings or an edit changed the text.
+pub(crate) const RAW: &str = "transcript.raw.txt";
+
+/// Where a redo decodes an entry's `audio.m4a` to read it, removed once read.
+pub(crate) const DECODED: &str = "audio.decoded.wav";
+
+/// The file among `names` (an entry folder's listing) that holds its audio:
+/// `audio.wav` while it is there (until the encode succeeds, an `audio.m4a`
+/// beside it may be half written), else `audio.m4a`; `None` when it holds
+/// neither.
+fn audio_in(names: &[String]) -> Option<String> {
     AUDIO_FILES
         .into_iter()
         .find(|file| names.iter().any(|name| name == file))
         .map(str::to_string)
 }
 
+/// The file in entry `id`'s folder that holds its audio ([`audio_in`]);
+/// `None` when the folder cannot be listed.
+pub(crate) fn audio(files: &dyn Files, id: &str) -> Option<String> {
+    audio_in(&files.list(&folder(id)).ok()?)
+}
+
 /// Entry `id` as listed, if its entry.json has a string title and summary.
 fn read_entry(files: &dyn Files, id: &str) -> Option<LibraryEntry> {
     let bytes = files.read(&entry_path(id, "entry.json")).ok()?;
     let entry: Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
+    let names = files.list(&folder(id)).unwrap_or_default();
     Some(LibraryEntry {
         id: id.to_string(),
         title: entry.get("title")?.as_str()?.to_string(),
         summary: entry.get("summary")?.as_str()?.to_string(),
-        audio: audio(files, id),
+        audio: audio_in(&names),
+        raw: names.iter().any(|name| name == RAW),
+    })
+}
+
+/// Entry `id`'s Whisper text from before it changed ([`RAW`]), or `None`
+/// when it keeps none (or it is not UTF-8).
+pub(crate) fn raw(files: &dyn Files, id: &str) -> Option<String> {
+    String::from_utf8(files.read(&entry_path(id, RAW)).ok()?).ok()
+}
+
+/// Writes `text` as `name` in entry `id`'s folder through `<name>.partial`
+/// and a rename, so a reader sees the old file or the new one, never part of
+/// it.
+///
+/// # Errors
+///
+/// The file cannot be written or renamed into place.
+pub(crate) fn save_text(
+    files: &dyn Files,
+    id: &str,
+    name: &str,
+    text: &str,
+) -> Result<(), PortError> {
+    let partial = entry_path(id, &format!("{name}.partial"));
+    files.write(&partial, text.as_bytes())?;
+    files.rename(&partial, &entry_path(id, name))
+}
+
+/// After entry `id`'s transcript became `text`: its summary becomes the
+/// [`excerpt`] of `text` while it is still an excerpt (a model summary or
+/// the user's name stays), and with `label` its `cleanup` outcome becomes
+/// `label` and any `cleanup_error` goes; every other key is kept.
+///
+/// # Errors
+///
+/// entry.json cannot be read, is not a JSON object, or cannot be rewritten.
+pub(crate) fn retranscribed(
+    files: &dyn Files,
+    id: &str,
+    text: &str,
+    label: Option<&str>,
+) -> Result<(), PortError> {
+    rewrite(files, id, |entry| {
+        if entry.get("summary_source").and_then(Value::as_str) == Some(EXCERPT) {
+            let _summary = entry.insert("summary".to_string(), Value::from(excerpt(text)));
+        }
+        if let Some(label) = label {
+            let _label = entry.insert("cleanup".to_string(), Value::from(label));
+            let _error = entry.remove("cleanup_error");
+        }
+        Ok(())
     })
 }
 
@@ -497,7 +561,16 @@ pub fn search(files: &dyn Files, query: &str) -> Vec<LibraryEntry> {
 /// Whether [`list`] shows entry `id`: a valid id whose entry.json is there
 /// and valid.
 pub(crate) fn listed(files: &dyn Files, id: &str) -> bool {
-    valid_id(id) && read_entry(files, id).is_some()
+    entry(files, id).is_some()
+}
+
+/// Entry `id` as [`list`] shows it, or `None` when it does not.
+pub(crate) fn entry(files: &dyn Files, id: &str) -> Option<LibraryEntry> {
+    if valid_id(id) {
+        read_entry(files, id)
+    } else {
+        None
+    }
 }
 
 /// Entry `id`'s folder, relative to the data folder.

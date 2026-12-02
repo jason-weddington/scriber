@@ -210,6 +210,8 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
             },
             "idle"
         );
@@ -5150,7 +5152,11 @@ mod tests {
             | Action::ShowEntry
             | Action::RenameEntry
             | Action::ExportEntry
-            | Action::RevealEntry => Phase::Idle,
+            | Action::RevealEntry
+            | Action::EditEntry
+            | Action::CleanEntry
+            | Action::TranscribeEntry
+            | Action::ShowChanges => Phase::Idle,
         }
     }
 

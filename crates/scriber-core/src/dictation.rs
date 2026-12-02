@@ -25,7 +25,9 @@
 //! ([`learn::enforce`]). Copy, Accept and an accepted cleanup learn the user's
 //! corrections and the words the speaker spelled out into the learned list
 //! ([`store::learned_path`]); Undo learning forgets them. An illegal
-//! action returns [`DictationError::Illegal`] and changes nothing.
+//! action returns [`DictationError::Illegal`] and changes nothing. A saved
+//! recording's transcript can be edited, cleaned up or transcribed again
+//! apart from the session (`redo`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -39,7 +41,9 @@ use crate::download::{self, Source};
 use crate::learn;
 use crate::level::silence_profile;
 use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
-use crate::model::{Action, Download, EntryExport, EntryRename, Phase, Snapshot};
+use crate::model::{
+    Action, Changes, Download, EntryEdit, EntryExport, EntryRename, EntryStatus, Phase, Snapshot,
+};
 use crate::ports::{Captured, Library, PortError, Ports};
 use crate::settings;
 use crate::store;
@@ -47,6 +51,14 @@ use crate::sync::lock;
 use crate::transcript::{is_silent, join, kept_text, trim_trailing_silence};
 use crate::vocabulary::{self, VocabularyOrder};
 use serde::Serialize;
+
+mod redo;
+
+pub use redo::{
+    CLEANED_AGAIN, CLEANING_AGAIN, CLEANUP_UNCHANGED, NO_EDIT, NO_SPEECH_AGAIN, SAVED, SESSION,
+    TRANSCRIBED_AGAIN, TRANSCRIBING_AGAIN, clean_failed, cleanup_not_used, save_failed,
+    transcribe_failed, with_learned,
+};
 
 /// Who owns preparing, loading and releasing the speech model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,6 +159,25 @@ pub enum DictationError {
     /// A library entry's folder could not be shown in the Finder.
     #[error("Could not show the recording in the Finder: {0}")]
     Reveal(PortError),
+    /// An edited transcript could not be written into its entry.
+    #[error("Could not save the transcript: {0}")]
+    EditSave(PortError),
+    /// A redo was asked for while another one runs.
+    #[error("A recording is already being redone. Try again once it is finished.")]
+    EntryBusy,
+    /// A redo was asked for while recording, paused or transcribing.
+    #[error("Finish or discard the dictation first, then {0}.")]
+    Dictating(Action),
+    /// A cleanup redo was asked for with no cleanup model in the ports.
+    #[error("Cleanup with local AI is not available.")]
+    NoCleaner,
+    /// A transcription redo was asked for an entry that keeps no audio.
+    #[error("This recording keeps no audio to transcribe.")]
+    NoAudio,
+    /// Changes were asked for where there is no Whisper text from before
+    /// the transcript changed.
+    #[error("There is no text from before cleanup to compare with.")]
+    NoRaw,
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -212,6 +243,20 @@ enum Work {
         terms: Vec<String>,
         app_terms: Vec<AppTerm>,
     },
+    /// Transcribe library entry `id`'s kept audio again, for redo `token`.
+    EntryTranscribe {
+        token: u64,
+        id: String,
+        prompt: Option<String>,
+        loaded_only: bool,
+    },
+    /// Clean up a library entry's text `text` with glossary `terms` again,
+    /// for redo `token`.
+    EntryCleanup {
+        token: u64,
+        text: String,
+        terms: Vec<String>,
+    },
 }
 
 /// Which job an outcome is for.
@@ -223,6 +268,8 @@ enum Mark {
     Encode,
     Summary,
     Cleanup { session: u64 },
+    EntryTranscribe { token: u64 },
+    EntryCleanup { token: u64 },
 }
 
 impl Job {
@@ -246,7 +293,10 @@ impl Job {
     /// tracking outstanding speech work across lifecycle operations.
     #[must_use]
     pub fn uses_speech_model(&self) -> bool {
-        matches!(self.0, Work::Warm | Work::Segment { .. })
+        matches!(
+            self.0,
+            Work::Warm | Work::Segment { .. } | Work::EntryTranscribe { .. }
+        )
     }
 
     fn mark(&self) -> Mark {
@@ -260,6 +310,8 @@ impl Job {
             Work::Encode { .. } => Mark::Encode,
             Work::Summary { .. } => Mark::Summary,
             Work::Cleanup { session, .. } => Mark::Cleanup { session: *session },
+            Work::EntryTranscribe { token, .. } => Mark::EntryTranscribe { token: *token },
+            Work::EntryCleanup { token, .. } => Mark::EntryCleanup { token: *token },
         }
     }
 
@@ -337,22 +389,40 @@ impl Job {
                 terms,
                 app_terms,
                 ..
-            } => match ports.cleaner {
-                None => Err(CLEANUP_OFF.to_string()),
-                Some(cleaner) => cleaner
-                    .clean(
-                        &settings::load(ports.files).cleanup_model,
-                        cleanup::PROMPT,
-                        &cleanup::request(text, terms, app_terms),
-                    )
-                    .map(Some)
-                    .map_err(|e| e.to_string()),
-            },
+            } => clean(text, terms, app_terms, ports),
+            Work::EntryTranscribe {
+                id,
+                prompt,
+                loaded_only,
+                ..
+            } => redo::heard_again(id, prompt.as_deref(), *loaded_only, ports),
+            Work::EntryCleanup { text, terms, .. } => clean(text, terms, &[], ports),
         };
         Outcome {
             mark: self.mark(),
             result,
         }
+    }
+}
+
+/// Asks the cleanup model for its structured reply to `text` with glossary
+/// `terms` and the app terms `app_terms`.
+fn clean(
+    text: &str,
+    terms: &[String],
+    app_terms: &[AppTerm],
+    ports: &Ports<'_>,
+) -> Result<Option<cleanup::Reply>, String> {
+    match ports.cleaner {
+        None => Err(CLEANUP_OFF.to_string()),
+        Some(cleaner) => cleaner
+            .clean(
+                &settings::load(ports.files).cleanup_model,
+                cleanup::PROMPT,
+                &cleanup::request(text, terms, app_terms),
+            )
+            .map(Some)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -590,6 +660,54 @@ fn log_model(ports: &Ports<'_>, line: &impl Serialize) {
     }
 }
 
+/// Learns `found` (the terms an edit or a cleanup qualified for) under
+/// `terms` (the spellings to save) into the learned list
+/// ([`store::learned_path`]) and logs it with `started`. Nothing happens when
+/// there is no correction. Answers the terms placed at the list's head and
+/// the list as it was before, when it was saved.
+fn remember_terms(
+    found: &[String],
+    terms: &[String],
+    started: Option<&str>,
+    ports: &Ports<'_>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    if found.is_empty() {
+        return None;
+    }
+    let mut saved = None;
+    let mut error = None;
+    let outcome = if found.len() > learn::MAX_RUNS {
+        "capped"
+    } else if let Some(list) = store::learned(ports.files) {
+        let (new, placed) = learn::remember(&list, terms, &vocabulary_terms(ports));
+        if placed.is_empty() {
+            "nothing_added"
+        } else if let Err(e) = store::save_learned(ports.files, &new) {
+            error = Some(e.to_string());
+            "write_failed"
+        } else {
+            saved = Some((placed, list));
+            "saved"
+        }
+    } else {
+        "unreadable"
+    };
+    let path = store::learned_path(ports.files);
+    log_learning(
+        ports,
+        &LearnLine {
+            event: "learn",
+            started,
+            path: &path,
+            found,
+            added: saved.as_ref().map_or(&[], |(placed, _)| placed.as_slice()),
+            outcome,
+            error,
+        },
+    );
+    saved
+}
+
 /// The glossary's terms ordered by `order` ([`vocabulary::glossary_ordered`]).
 fn glossary(order: VocabularyOrder, ports: &Ports<'_>) -> Vec<String> {
     let learned = store::learned(ports.files).unwrap_or_default();
@@ -701,17 +819,29 @@ pub struct Dictation {
     /// The library entry the window shows ([`Action::ShowEntry`]), which
     /// the automatic clearing never moves.
     shown: Option<String>,
+    /// The redo running on a library entry, if any: only one at a time.
+    redo: Option<redo::Redo>,
+    /// Counts the redos started, so an outcome is matched to its own.
+    redos: u64,
+    /// What the last edit or redo of an entry did or is doing.
+    entry_status: Option<EntryStatus>,
+    /// The changes [`Action::ShowChanges`] asked for, kept up to date.
+    changes: Option<Changes>,
 }
 
 impl Dictation {
     /// Runs one action from the window and answers with the new snapshot.
     /// `text` is the edited transcript for [`Action::Copy`] and [`Action::Accept`], the
-    /// entry's id for [`Action::DeleteEntry`], [`Action::RevealEntry`] and
-    /// [`Action::ShowEntry`], a JSON array of ids for
-    /// [`Action::DeleteEntries`], an
-    /// [`EntryRename`] or [`EntryExport`] as JSON for [`Action::RenameEntry`] and
-    /// [`Action::ExportEntry`], and ignored otherwise. Segments the action closes go to the queue; one the queue
-    /// refuses fails at once, so it can be retried.
+    /// entry's id for [`Action::DeleteEntry`], [`Action::RevealEntry`],
+    /// [`Action::ShowEntry`], [`Action::CleanEntry`] and
+    /// [`Action::TranscribeEntry`], a JSON array of ids for
+    /// [`Action::DeleteEntries`], an [`EntryRename`], [`EntryExport`] or
+    /// [`EntryEdit`] as JSON for [`Action::RenameEntry`],
+    /// [`Action::ExportEntry`] and [`Action::EditEntry`], an id, [`SESSION`]
+    /// or `""` for [`Action::ShowChanges`], and ignored otherwise. Segments
+    /// the action closes go to the queue; one the queue refuses fails at
+    /// once, so it can be retried. The changes shown ([`Action::ShowChanges`])
+    /// are computed again after every applied action.
     ///
     /// # Errors
     ///
@@ -747,9 +877,16 @@ impl Dictation {
             Action::RenameEntry => self.rename_entry(text, ports).map(|()| Vec::new()),
             Action::ExportEntry => export_entry(text, ports).map(|()| Vec::new()),
             Action::RevealEntry => reveal_entry(text, ports).map(|()| Vec::new()),
+            Action::EditEntry => request::<EntryEdit>(Action::EditEntry, text)
+                .and_then(|edit| self.edit_entry(&edit, ports))
+                .map(|()| Vec::new()),
+            Action::CleanEntry => self.clean_entry(text, ports).map(|job| vec![job]),
+            Action::TranscribeEntry => self.transcribe_entry(text, ports).map(|job| vec![job]),
+            Action::ShowChanges => self.show_changes(text, ports).map(|()| Vec::new()),
         }?;
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
+        self.refresh_changes(ports);
         Ok(self.snapshot(ports))
     }
 
@@ -1014,6 +1151,8 @@ impl Dictation {
                 None
             },
             post_processing: self.phase == Phase::Transcribing && self.cleaning.is_some(),
+            entry_status: self.entry_status.clone(),
+            changes: self.changes.clone(),
         }
     }
 
@@ -1447,6 +1586,8 @@ impl Dictation {
                 }
             }
             Mark::Cleanup { session } => self.cleaned(session, outcome.result, ports),
+            Mark::EntryTranscribe { token } => self.heard_entry(token, outcome.result, ports),
+            Mark::EntryCleanup { token } => self.cleaned_entry(token, outcome.result, ports),
         }
     }
 
@@ -1484,9 +1625,7 @@ impl Dictation {
                     ports.lexicon,
                 ) {
                     Ok((clean, learned)) => {
-                        if !learned.is_empty() {
-                            self.learn_terms(&learned, &learned, ports);
-                        }
+                        self.learn_terms(&learned, &learned, ports);
                         if clean == raw {
                             (clean, record(cleanup::UNCHANGED, None, None, None))
                         } else {
@@ -1940,42 +2079,10 @@ impl Dictation {
     /// the learned terms and the undo list change only when the list is
     /// saved.
     fn learn_terms(&mut self, found: &[String], terms: &[String], ports: &Ports<'_>) {
-        if found.is_empty() {
-            return;
+        if let Some((placed, list)) = remember_terms(found, terms, self.started.as_deref(), ports) {
+            self.learned = placed;
+            self.undo = Some(list);
         }
-        let mut added = Vec::new();
-        let mut error = None;
-        let outcome = if found.len() > learn::MAX_RUNS {
-            "capped"
-        } else if let Some(list) = store::learned(ports.files) {
-            let (new, placed) = learn::remember(&list, terms, &vocabulary_terms(ports));
-            if placed.is_empty() {
-                "nothing_added"
-            } else if let Err(e) = store::save_learned(ports.files, &new) {
-                error = Some(e.to_string());
-                "write_failed"
-            } else {
-                added.clone_from(&placed);
-                self.learned = placed;
-                self.undo = Some(list);
-                "saved"
-            }
-        } else {
-            "unreadable"
-        };
-        let path = store::learned_path(ports.files);
-        log_learning(
-            ports,
-            &LearnLine {
-                event: "learn",
-                started: self.started.as_deref(),
-                path: &path,
-                found,
-                added: &added,
-                outcome,
-                error,
-            },
-        );
     }
 
     /// Undo learning: restores the learned list ([`store::learned_path`]) as

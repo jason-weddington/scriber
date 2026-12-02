@@ -298,9 +298,71 @@ progress {
   gap: 8px;
 }
 
-.transcript > label {
+/* The transcript's name and its tools (Show changes, the redos, Edit; Save
+   and Cancel while editing), at one height whatever tools it has, so none
+   coming or going moves the box below. */
+.transcript-head {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+}
+
+.transcript-head > label,
+.transcript-name {
   font-weight: 600;
+}
+
+.transcript-tools {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+button.tool {
+  height: 28px;
+  padding: 0 12px;
+}
+
+button.entry-action[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* The changes from Whisper's text, in the transcript box's place: inserted
+   words underlined, deleted ones struck through, each tinted too. */
+.changes {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 52px 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.changes:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.changes ins {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+}
+
+.changes del {
+  color: inherit;
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+  background: color-mix(in srgb, var(--error) 16%, transparent);
 }
 
 .transcript-box {
@@ -722,8 +784,9 @@ button.entry-delete:hover:not(:disabled) {
   outline-offset: -1px;
 }
 
-/* The confirmation before a recording goes to the Trash. */
-.confirm {
+/* The confirmation before a recording goes to the Trash, and the one before an unsaved edit is discarded. */
+.confirm,
+.ask {
   margin: auto;
   padding: 16px;
   width: min(380px, calc(100vw - 32px));
@@ -734,16 +797,19 @@ button.entry-delete:hover:not(:disabled) {
   box-shadow: 0 8px 32px rgb(0 0 0 / 30%);
 }
 
-.confirm::backdrop {
+.confirm::backdrop,
+.ask::backdrop {
   background: rgb(0 0 0 / 45%);
 }
 
-.confirm h2 {
+.confirm h2,
+.ask h2 {
   margin: 0 0 8px;
   font-size: 15px;
 }
 
-.confirm p {
+.confirm p,
+.ask p {
   margin: 0 0 16px;
   font-size: 13px;
   overflow-wrap: anywhere;

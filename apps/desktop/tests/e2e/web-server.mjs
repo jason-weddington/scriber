@@ -137,6 +137,8 @@ export function makeDefaultSnapshot() {
     partial: '',
     rawText: null,
     postProcessing: false,
+    entryStatus: null,
+    changes: null,
   };
 }
 

@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -44,6 +44,31 @@ export interface Snapshot {
   rawText: string | null;
   /** True exactly while phase is 'transcribing' and the local-AI cleanup pass is outstanding; false in every other state. */
   postProcessing: boolean;
+  /** What the last edit or redo of a library entry did or is doing; null until there is one (memory only). */
+  entryStatus: EntryStatus | null;
+  /** The changes `showChanges` asked for, kept up to date as the texts change; null when none are asked for. */
+  changes: Changes | null;
+}
+
+/** What an edit or a redo (`cleanEntry`, `transcribeEntry`) did, or is doing, to one library entry. */
+export interface EntryStatus {
+  id: string;
+  /** `working` while its job runs (another redo is refused), then `done` or `failed` (nothing changed). */
+  state: 'working' | 'done' | 'failed';
+  /** One sentence for the entry's status row. */
+  text: string;
+}
+
+/** The word-level changes from Whisper's text to the transcript of an entry (its id) or the finished session (`session`). */
+export interface Changes {
+  id: string;
+  parts: Change[];
+}
+
+/** One run of words, with the whitespace after each: kept, inserted (only in the transcript) or deleted (only in Whisper's text). */
+export interface Change {
+  kind: 'same' | 'inserted' | 'deleted';
+  text: string;
 }
 
 /** One recording in the library, as the drawer lists it. */
@@ -56,6 +81,14 @@ export interface LibraryEntry {
   summary: string;
   /** The file in its folder that holds its audio: `audio.wav` until encoded (or when encoding failed), then `audio.m4a`; null when it keeps neither. */
   audio: string | null;
+  /** Whether its folder keeps transcript.raw.txt, Whisper's text from before cleanup, an edit or the learned spellings changed it. */
+  raw: boolean;
+}
+
+/** `editEntry`'s text, as JSON: which entry, and its whole transcript as the user edited it. */
+export interface EntryEdit {
+  id: string;
+  text: string;
 }
 
 /** `renameEntry`'s text, as JSON: which entry, and the name the user gave it (it replaces the summary). */

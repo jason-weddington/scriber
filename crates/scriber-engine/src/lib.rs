@@ -994,7 +994,7 @@ impl Engine {
         ports: &Ports<'_>,
     ) -> Result<(), EngineError> {
         match action {
-            Action::Record | Action::Resume | Action::Retry => {
+            Action::Record | Action::Resume | Action::Retry | Action::TranscribeEntry => {
                 if session.releasing {
                     return Err(EngineError::ModelBusy);
                 }
@@ -1019,7 +1019,10 @@ impl Engine {
             | Action::ShowEntry
             | Action::RenameEntry
             | Action::ExportEntry
-            | Action::RevealEntry => {}
+            | Action::RevealEntry
+            | Action::EditEntry
+            | Action::CleanEntry
+            | Action::ShowChanges => {}
         }
         Ok(())
     }
@@ -1873,6 +1876,10 @@ mod tests {
         fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
             Ok(())
         }
+
+        fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+            Ok(())
+        }
     }
 
     impl Summarizer for StubAdapters {
@@ -1938,6 +1945,7 @@ mod tests {
         );
         assert!(!Transcriber::release(stub), "stub transcriber release");
         assert!(stub.open("").is_err(), "stub downloader open");
+        assert!(stub.to_wav("", "").is_ok(), "stub encoder to_wav");
         assert!(Warmer::warm(stub, "").is_ok(), "stub warmer warm");
         assert!(Warmer::release(stub, "").is_ok(), "stub warmer release");
         assert!(stub_trash(std::path::Path::new("/x")).is_ok(), "stub trash");

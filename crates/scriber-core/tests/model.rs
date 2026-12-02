@@ -553,6 +553,10 @@ mod tests {
             (Action::UndoDelete, "undo the move to the Trash"),
             (Action::FinishDelete, "finish the move to the Trash"),
             (Action::ShowEntry, "show the recording"),
+            (Action::EditEntry, "edit the recording"),
+            (Action::CleanEntry, "clean up the recording again"),
+            (Action::TranscribeEntry, "transcribe the recording again"),
+            (Action::ShowChanges, "show the changes"),
         ] {
             assert_eq!(action.to_string(), name, "{action:?} name");
         }

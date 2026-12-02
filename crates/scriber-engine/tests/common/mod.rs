@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
-    Adapters, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine, EngineConfig,
-    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
+    Adapters, Afconvert, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine,
+    EngineConfig, Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
     StreamRecorder, Summarizer, Transcriber, TrashFolder, Warmer,
 };
 
@@ -485,15 +485,22 @@ impl Clock for FakeClock {
     }
 }
 
-/// An encoder that counts its calls and writes nothing.
+/// An encoder that counts its calls and writes nothing (so a decode leaves
+/// no WAV to read).
 #[derive(Clone, Default)]
 pub(crate) struct FakeEncoder {
     pub(crate) calls: Arc<AtomicU32>,
+    pub(crate) decodes: Arc<AtomicU32>,
 }
 
 impl Encoder for FakeEncoder {
     fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
         let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+        let _before = self.decodes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -688,6 +695,9 @@ pub(crate) struct Fakes {
     pub(crate) warmer: FakeWarmer,
     /// Makes the Trash refuse every folder ([`broken_trash`]).
     pub(crate) trash_broken: bool,
+    /// The real `afconvert` adapter over this binary (a stub script) in
+    /// place of the fake encoder.
+    pub(crate) afconvert: Option<PathBuf>,
 }
 
 impl Fakes {
@@ -739,6 +749,10 @@ impl Fakes {
             self.cleaner.clone(),
         );
         let warmer = self.warmer.clone();
+        let encoder: Box<dyn Encoder + Send + Sync> = match &self.afconvert {
+            Some(binary) => Box::new(Afconvert::new(binary.clone(), config.data_dir.clone())),
+            None => Box::new(encoder),
+        };
         let trash: TrashFolder = if self.trash_broken {
             broken_trash
         } else {
@@ -751,7 +765,7 @@ impl Fakes {
                 transcriber: Box::new(transcriber),
                 downloader: Box::new(downloader),
                 clock: Box::new(FakeClock),
-                encoder: Box::new(encoder),
+                encoder,
                 summarizer: Box::new(summarizer),
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
