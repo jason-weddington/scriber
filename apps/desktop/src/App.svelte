@@ -15,6 +15,7 @@
   import { onMount, tick, untrack } from 'svelte';
 
   import {
+    accessibilityOpen,
     act,
     appVersion,
     configureWebConnection,
@@ -142,7 +143,7 @@
     'textarea, select, input:not([type=button], [type=checkbox], [type=radio], [type=submit], [type=reset]), input[role=switch]';
 
   // The settings, as last read or chosen; the defaults until they load.
-  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0 });
+  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   let settingsOpen = $state(false);
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
@@ -442,6 +443,40 @@
       (msg) => {
         settingsError = msg;
       },
+    );
+  }
+
+  function setPasteIntoApp(on: boolean): void {
+    saveSettings(
+      { ...settings, pasteIntoApp: on },
+      () => {
+        settingsError = null;
+      },
+      (msg) => {
+        settingsError = msg;
+      },
+    );
+  }
+
+  /** Open System Settings…: the Accessibility pane, where the user lets Scriber paste; a failure is the Settings alert. */
+  function openAccessibility(): void {
+    accessibilityOpen().then(
+      () => {
+        settingsError = null;
+      },
+      (e: unknown) => {
+        settingsError = errorText(e);
+      },
+    );
+  }
+
+  /** Whether macOS lets Scriber paste now, read again each time the Mac app's Settings opens (the user may have just changed it); unreadable leaves the last answer. */
+  function checkPastePermission(): void {
+    settingsGet().then(
+      (s) => {
+        settings = { ...settings, pastePermission: s.pastePermission };
+      },
+      () => undefined,
     );
   }
 
@@ -1522,6 +1557,7 @@
     settingsInitialFocus = 'default';
     settingsOpen = true;
     listModels();
+    if (!webBackend) checkPastePermission();
     settingsFromPointer = fromPointer;
   }
 
@@ -2048,6 +2084,8 @@
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
+    onpasteintoapp={setPasteIntoApp}
+    onopenaccessibility={openAccessibility}
     onclose={settingsClosed}
   />
 

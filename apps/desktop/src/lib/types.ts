@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm' | 'openAccessibility';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -168,6 +168,10 @@ export interface Settings {
   copySound: boolean;
   /** Move recordings older than this many days to the Trash automatically (at launch and after each new one); 0 is off. The core keeps only 0, 30, 90 and 365. */
   trashAfterDays: number;
+  /** Whether a dictation finished from the global shortcut or the menu bar is pasted into the app the user was using (⌘V after the copy); off by default. */
+  pasteIntoApp: boolean;
+  /** Read-only: whether macOS lets Scriber post the paste keystroke (Accessibility), as the engine found it when it answered; never saved. */
+  pastePermission: boolean;
 }
 
 /** The input devices the microphone menu offers. */

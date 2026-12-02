@@ -58,6 +58,22 @@ mod tests {
     }
 
     #[test]
+    fn open_url_runs_the_opener_with_the_url_alone() {
+        let dir = TempDir::new().unwrap();
+        let (binary, log) = logging(&dir, "");
+        let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        TextEditor::new(binary).open_url(url).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{url}\n"),
+            "open <url>"
+        );
+        let failing = stub(&dir, "fails", "echo 'no app' >&2\nexit 1");
+        let err = TextEditor::new(failing).open_url(url).unwrap_err();
+        assert!(err.0.contains("no app"), "{err:?}");
+    }
+
+    #[test]
     fn a_failing_reveal_is_an_error() {
         let dir = TempDir::new().unwrap();
         let binary = stub(&dir, "open", "echo 'no such file' >&2\nexit 1");

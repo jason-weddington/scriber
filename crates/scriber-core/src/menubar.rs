@@ -1,7 +1,8 @@
 //! The menu bar's decisions, with no I/O: the tray menu's six items and which
 //! of them each phase enables, what a press of each of the two global
 //! shortcuts does in each phase, the three icons and the busy icon's pulse
-//! frames, the notification rule, the copy sound's rule, the shortcut grammar
+//! frames, the notification rule, the copy sound's rule, the paste rule
+//! ([`should_paste`], [`may_post`]), the shortcut grammar
 //! and the log line every decision writes. The desktop shell
 //! (`apps/desktop/src-tauri`) only applies them; every rule lives here.
 //!
@@ -339,6 +340,142 @@ pub fn sound(previous: Phase, now: &Snapshot, copy_sound: bool) -> Sound {
     Sound::Notice
 }
 
+/// Where the gesture that finished a session came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Finish {
+    /// Done in Scriber's own window (or any other caller of `Engine::act`):
+    /// the default, which never pastes.
+    #[default]
+    Window,
+    /// A press of the global toggle shortcut (`Engine::toggle`).
+    Shortcut,
+    /// The menu bar's Done (`Engine::menu_done`).
+    Menu,
+}
+
+impl Finish {
+    /// The `menubar-log.jsonl` name: `"window"`, `"shortcut"` or `"menu"`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Shortcut => "shortcut",
+            Self::Menu => "menu",
+        }
+    }
+}
+
+/// How long the engine waits after the clipboard write before posting ⌘V,
+/// so the pasteboard has settled and the shortcut's own keys are up.
+pub const PASTE_DELAY_MS: u64 = 150;
+
+/// The Accessibility pane of System Settings, where the user lets Scriber
+/// post the paste keystroke ([`crate::model::Action::OpenAccessibility`]).
+pub const ACCESSIBILITY_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// What the paste into the app the user was using should do, one variant per
+/// clause of the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paste {
+    /// ⌘V is due.
+    Paste,
+    /// The setting is off.
+    Off,
+    /// The snapshot is not finished.
+    NotFinished,
+    /// The finish transition already happened.
+    AlreadyFinished,
+    /// The session was finished from Scriber's own window.
+    Window,
+    /// The notice is not exactly the copied notice (nothing heard, the copy
+    /// failed, or a note was added to it).
+    Notice,
+    /// The cleanup pass failed or its reply was refused, so the clipboard
+    /// holds Whisper's raw text.
+    Cleanup,
+    /// macOS does not let Scriber post keystrokes (Accessibility).
+    Permission,
+    /// Scriber itself is the frontmost app.
+    Frontmost,
+}
+
+impl Paste {
+    /// The `menubar-log.jsonl` reason: `"paste"`, `"off"`, `"not_finished"`,
+    /// `"already_finished"`, `"window"`, `"notice"`, `"cleanup"`,
+    /// `"permission"` or `"frontmost"`.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Paste => "paste",
+            Self::Off => "off",
+            Self::NotFinished => "not_finished",
+            Self::AlreadyFinished => "already_finished",
+            Self::Window => "window",
+            Self::Notice => "notice",
+            Self::Cleanup => "cleanup",
+            Self::Permission => "permission",
+            Self::Frontmost => "frontmost",
+        }
+    }
+}
+
+/// Whether the paste is due when `now` arrives after `previous`, with the
+/// setting at `on`, the session finished `from` there and its cleanup pass
+/// labelled `cleanup` (`Dictation::cleanup_outcome`): only on the transition
+/// into `finished`, only for the global shortcut or the menu bar, only when
+/// the notice is exactly [`crate::dictation::COPIED`] and only when the
+/// clipboard holds the cleanup's answer or there was none to wait for.
+/// Clauses are checked in the order of the variants.
+#[must_use]
+pub fn should_paste(
+    previous: Phase,
+    now: &Snapshot,
+    on: bool,
+    from: Finish,
+    cleanup: &str,
+) -> Paste {
+    if now.phase != Phase::Finished {
+        return Paste::NotFinished;
+    }
+    if previous == Phase::Finished {
+        return Paste::AlreadyFinished;
+    }
+    if !on {
+        return Paste::Off;
+    }
+    if from == Finish::Window {
+        return Paste::Window;
+    }
+    if now.notice.as_deref() != Some(crate::dictation::COPIED) {
+        return Paste::Notice;
+    }
+    if ![
+        crate::cleanup::OFF,
+        crate::cleanup::UNCHANGED,
+        crate::cleanup::CLEANED,
+    ]
+    .contains(&cleanup)
+    {
+        return Paste::Cleanup;
+    }
+    Paste::Paste
+}
+
+/// Whether ⌘V may be posted now, after [`PASTE_DELAY_MS`]: only with the
+/// Accessibility permission (`allowed`) and only while another app than
+/// Scriber is frontmost.
+#[must_use]
+pub fn may_post(allowed: bool, scriber_frontmost: bool) -> Paste {
+    if !allowed {
+        Paste::Permission
+    } else if scriber_frontmost {
+        Paste::Frontmost
+    } else {
+        Paste::Paste
+    }
+}
+
 /// One line of `menubar-log.jsonl`: what each decision did, in the compact
 /// `snake_case` shape `SettingsLine` already uses. The phase and outcome strings
 /// are the values the shell passes (`Phase::Display`, `"ok"`, `"refused"`, and
@@ -426,6 +563,24 @@ pub enum Log<'a> {
         /// `"played"`, `"skipped"`, `"failed"` or `"cached"`.
         outcome: &'a str,
         /// Why the sound failed, when it did.
+        error: Option<&'a str>,
+    },
+    /// One decision about pasting into the app the user was using, never
+    /// carrying the transcript or the notice.
+    Paste {
+        /// A [`Finish::name`] value: where the finishing gesture came from.
+        from: &'a str,
+        /// The phase that produced the decision.
+        phase: &'a str,
+        /// The phase before it.
+        previous: &'a str,
+        /// The setting the decision read.
+        paste_into_app: bool,
+        /// A [`Paste::reason`] value.
+        reason: &'a str,
+        /// `"pasted"`, `"skipped"` or `"failed"`.
+        outcome: &'a str,
+        /// Why posting the keystroke failed, when it did.
         error: Option<&'a str>,
     },
     /// One transcribing episode's pulse: a start or a stop line, never one per tick.

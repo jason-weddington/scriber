@@ -906,11 +906,14 @@ mod tests {
             !off.contains("trash_after_days"),
             "off leaves it out: {off}"
         );
-        assert!(off.ends_with(r#""copy_sound":true}"#), "as before: {off}");
+        assert!(
+            off.ends_with(r#""copy_sound":true,"paste_into_app":false}"#),
+            "as before: {off}"
+        );
         set_days(&w, 365);
         let on = String::from_utf8(w.files.read("settings.json").unwrap()).unwrap();
         assert!(
-            on.ends_with(r#""copy_sound":true,"trash_after_days":365}"#),
+            on.ends_with(r#""copy_sound":true,"paste_into_app":false,"trash_after_days":365}"#),
             "last: {on}"
         );
         assert_eq!(load(&w.files).trash_after_days, 365, "read back");

@@ -1,5 +1,6 @@
-//! Opening the glossary in the user's text editor, and showing a library
-//! entry's folder in the Finder, through macOS's `open`.
+//! Opening the glossary in the user's text editor, showing a library
+//! entry's folder in the Finder, and opening a URL (System Settings'
+//! Accessibility pane), through macOS's `open`.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -47,6 +48,16 @@ impl TextEditor {
     /// does when nothing is at `path`).
     pub fn reveal(&self, path: &Path) -> Result<(), PortError> {
         self.run(Self::reveal_args(path))
+    }
+
+    /// Opens `url` in the app registered for it, as `open <url>` does
+    /// (System Settings for an `x-apple.systempreferences:` URL).
+    ///
+    /// # Errors
+    ///
+    /// The opener cannot be started, or it exits with a failure.
+    pub fn open_url(&self, url: &str) -> Result<(), PortError> {
+        self.run(vec![OsString::from(url)])
     }
 
     /// Opens `path` in the default text editor, first creating it (and its

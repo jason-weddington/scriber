@@ -40,6 +40,11 @@
 //   ?silenceSplitMs=<n>   the silence split starts as n ms in the settings (else 0, off)
 //   ?keepSegments=1       the hidden keep_segments setting starts true (else false)
 //   ?copySound=off        the menu bar's copy sound starts off (else it is on)
+//   ?pasteIntoApp=on      pasting into the app the user was using starts on (else it is off)
+//   ?pastePermission=granted   macOS lets Scriber paste (Accessibility); else it does not, like a fresh install.
+//                         settings_get answers it as pastePermission; turning the paste on while it is not
+//                         granted asks macOS once (counted in pasteRequests), like Engine::set_settings
+//   openAccessibility     legal in every phase, one revision bump; opens ACCESSIBILITY_PANE (kept in `panes`)
 //   ?learnedVocabulary=<path>  the learned list starts at that absolute path (else DEFAULT_LEARNED_VOCABULARY)
 //   ?modelFolder=<path>   the model folder starts at that absolute path (else DEFAULT_MODEL_FOLDER)
 //   ?toggleShortcut=<value>   the toggle shortcut starts as that Scriber form (else DEFAULT_TOGGLE_SHORTCUT)
@@ -191,7 +196,11 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   addTerm: 'add the term',
   removeTerm: 'remove the term',
   promoteTerm: 'move the term to the vocabulary',
+  openAccessibility: 'open System Settings',
 };
+
+/** The Accessibility pane of System Settings (menubar::ACCESSIBILITY_PANE). */
+export const ACCESSIBILITY_PANE = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
 
 /** ?terms=some: a hand-edited glossary, and a learned list. */
 export const SOME_VOCABULARY = '# Project names\n\nTauri\nSQL (spoken: sequel)\nScriber\n';
@@ -886,6 +895,12 @@ export interface MockHandle {
   readonly exported: { path: string; markdown: string }[];
   /** Every folder shown in the Finder (library/<id>), in order. */
   readonly revealed: string[];
+  /** Every System Settings pane openAccessibility opened, in order. */
+  readonly panes: string[];
+  /** How many times turning the paste on asked macOS for the permission. */
+  readonly pasteRequests: number;
+  /** Grants or withdraws the Accessibility permission, as the user would in System Settings. */
+  setPastePermission(granted: boolean): void;
   /** Every folder sent on to the Trash (library-trash/<id>, or library/<id> for the automatic clearing), in order. */
   readonly trashed: string[];
   /**
@@ -923,6 +938,10 @@ export class Mock {
   private readonly exportPanels: string[] = [];
   private readonly exported: { path: string; markdown: string }[] = [];
   private readonly revealed: string[] = [];
+  private readonly panes: string[] = [];
+  private pasteRequests = 0;
+  /** Whether macOS lets Scriber paste (?pastePermission=granted). */
+  private pasteGranted: boolean;
   private readonly trashed: string[] = [];
   /** The entries the last delete holds for Undo (the core's library-trash/). */
   private holding: MockEntry[] = [];
@@ -1026,7 +1045,10 @@ export class Mock {
       pauseShortcut: (params.get('pauseShortcut') ?? '').replaceAll(' ', '+'),
       copySound: params.get('copySound') !== 'off',
       trashAfterDays: Number(params.get('trashAfterDays') ?? '0'),
+      pasteIntoApp: params.get('pasteIntoApp') === 'on',
+      pastePermission: false,
     };
+    this.pasteGranted = params.get('pastePermission') === 'granted';
     this.refuseMove = params.get('refuseMove');
     this.redoFails = params.get('redo') === 'fail';
     const terms = params.get('terms');
@@ -1076,6 +1098,7 @@ export class Mock {
   get handle(): MockHandle {
     const listings = (): number => this.modelListings;
     const inputListings = (): number => this.inputListings;
+    const pasteRequests = (): number => this.pasteRequests;
     return {
       hold: (name) => {
         let open = (): void => undefined;
@@ -1115,6 +1138,13 @@ export class Mock {
       exportPanels: this.exportPanels,
       exported: this.exported,
       revealed: this.revealed,
+      panes: this.panes,
+      get pasteRequests() {
+        return pasteRequests();
+      },
+      setPastePermission: (granted) => {
+        this.pasteGranted = granted;
+      },
       trashed: this.trashed,
       menuRecord: async () => {
         if (this.phase === 'idle' || this.phase === 'finished') await this.act('new', '');
@@ -1237,6 +1267,7 @@ export class Mock {
       modelFolder: this.settings.modelFolder || DEFAULT_MODEL_FOLDER,
       toggleShortcut: storedShortcut(this.settings.toggleShortcut),
       pauseShortcut: storedPauseShortcut(this.settings.pauseShortcut, storedShortcut(this.settings.toggleShortcut)),
+      pastePermission: this.pasteGranted,
     };
   }
 
@@ -1251,6 +1282,8 @@ export class Mock {
       settings.learnedVocabulary === '' ? this.settings.learnedVocabulary : settings.learnedVocabulary === DEFAULT_LEARNED_VOCABULARY ? '' : settings.learnedVocabulary;
     const modelFolder =
       settings.modelFolder === '' ? this.settings.modelFolder : settings.modelFolder === DEFAULT_MODEL_FOLDER ? '' : settings.modelFolder;
+    // Turning the paste on asks macOS once while it does not let Scriber paste; the mock's macOS never grants it.
+    if (settings.pasteIntoApp && !this.settings.pasteIntoApp && !this.pasteGranted) this.pasteRequests += 1;
     this.settings = {
       ...settings,
       vocabulary,
@@ -1403,6 +1436,11 @@ export class Mock {
     }
     if (action === 'revealEntry') {
       this.revealEntry(text);
+      return;
+    }
+    if (action === 'openAccessibility') {
+      this.panes.push(ACCESSIBILITY_PANE);
+      this.revision += 1;
       return;
     }
     if (action === 'editEntry') {

@@ -73,6 +73,12 @@ mod tests {
             format!("-R\n{}\n", tmp.path().join("library/x").display()),
             "the path in the data folder"
         );
+        d.open_url("x-apple.systempreferences:pane").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "x-apple.systempreferences:pane\n",
+            "a URL as it is, outside the data folder"
+        );
         let missing = DataDir::new(tmp.path().to_path_buf()).with_opener(bin.path().join("none"));
         assert!(missing.reveal("library/x").is_err(), "a missing opener");
     }

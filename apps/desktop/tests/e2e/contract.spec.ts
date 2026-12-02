@@ -99,6 +99,7 @@ const CALLS: Call[] = [
   // The stubbed save panel answers SAVED; the core then writes there.
   { fn: 'libraryExport', args: ['20261026-140309', 'Board: notes.'], command: 'dictation_act', sent: { action: 'exportEntry', text: '{"id":"20261026-140309","path":"/saved/Board notes.md"}' } },
   { fn: 'libraryReveal', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'revealEntry', text: '20261026-140309' } },
+  { fn: 'accessibilityOpen', args: [], command: 'dictation_act', sent: { action: 'openAccessibility', text: '' } },
   { fn: 'libraryEdit', args: ['20261026-140309', 'Edited.\n\nText.'], command: 'dictation_act', sent: { action: 'editEntry', text: '{"id":"20261026-140309","text":"Edited.\\n\\nText."}' } },
   { fn: 'libraryCleanAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'cleanEntry', text: '20261026-140309' } },
   { fn: 'libraryTranscribeAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'transcribeEntry', text: '20261026-140309' } },
@@ -112,9 +113,9 @@ const CALLS: Call[] = [
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
-    args: [{ summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 }],
+    args: [{ summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false }],
     command: 'settings_set',
-    sent: { settings: { summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 } },
+    sent: { settings: { summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false } },
   },
   { fn: 'vocabularyOpen', args: [], command: 'vocabulary_open', sent: {} },
   { fn: 'learnedVocabularyOpen', args: [], command: 'learned_vocabulary_open', sent: {} },

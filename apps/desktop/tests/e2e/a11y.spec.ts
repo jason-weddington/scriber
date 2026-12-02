@@ -446,8 +446,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the settings modal open', async ({ page }) => {
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(3);
+      await expect(page.getByRole('switch')).toHaveCount(4);
       await expect(page.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toBeVisible();
+      await expect(page.getByText('Scriber needs Accessibility permission to paste.')).toBeVisible();
       await expect(page.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).toBeVisible();
       await expect(page.getByText('Version 0.0.0-mock')).toBeVisible();
       await expectNoViolations(page);
@@ -521,11 +522,20 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('the settings modal with the paste on and the permission granted', async ({ page }) => {
+      await open(page, { pasteIntoApp: 'on', pastePermission: 'granted' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await expect(page.getByRole('switch', { name: 'Paste into the app you were using' })).toBeChecked();
+      await expect(page.getByText('Scriber has Accessibility permission to paste.')).toBeVisible();
+      await page.getByRole('button', { name: 'Open System Settings…' }).hover();
+      await expectNoViolations(page);
+    });
+
     test('the settings modal over a recording', async ({ page }) => {
       await open(page);
       await press(page, 'New', 'Record');
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(3);
+      await expect(page.getByRole('switch')).toHaveCount(4);
       await expectNoViolations(page);
     });
 

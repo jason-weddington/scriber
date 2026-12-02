@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 
 import { expect, test } from './fixtures';
 
-import { button, copied, nextFrame, open, press, release, status } from './helpers';
+import { button, copied, expectNoShift, hold, nextFrame, open, press, release, status } from './helpers';
 
 // The settings panel's vocabulary file: its file name (the default one in the
 // data folder until another is picked), Browse… (the native open panel,
@@ -109,7 +109,7 @@ test('Browse picks another file and saves it', async ({ page }) => {
   await expect(path(page)).toHaveValue(PICKED_NAME);
   await expect(path(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current file').toEqual([DEFAULT]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -158,7 +158,7 @@ test('Browse picks another learned vocabulary file and saves it', async ({ page 
   await expect(learnedPath(page)).toHaveValue(PICKED_NAME);
   await expect(learnedPath(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current learned file').toEqual([DEFAULT_LEARNED]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -206,7 +206,7 @@ test('Browse picks another model folder and saves it', async ({ page }) => {
   await expect(modelPath(page)).toHaveValue('Models');
   await expect(modelPath(page)).toHaveAttribute('title', PICKED_MODEL);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current folder').toEqual([DEFAULT_MODEL]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -264,7 +264,7 @@ test('post-processing starts off and turning it on saves it', async ({ page }) =
   await expect(cleanupSwitch(page)).toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -285,7 +285,7 @@ test('the copy sound starts on and turning it off saves it', async ({ page }) =>
   await expect(copySoundSwitch(page)).not.toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, trashAfterDays: 0 });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -306,7 +306,7 @@ test('the automatic clearing starts off, offers four ages, and saves the one cho
   await trashAfter(page).selectOption({ label: '90 days' });
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 90 });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 90, pasteIntoApp: false, pastePermission: false });
   await expect(trashAfter(page)).toHaveValue('90');
   await expect(alert(page)).toHaveCount(0);
 });
@@ -315,6 +315,103 @@ test('?trashAfterDays=365 starts at 1 year, and a failed save says why', async (
   await openSettings(page, { trashAfterDays: '365', fail: 'settings_set' });
   await expect(trashAfter(page)).toHaveValue('365');
   await trashAfter(page).selectOption({ label: 'Off' });
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
+});
+
+function pasteSwitch(page: Page) {
+  return page.getByRole('switch', { name: 'Paste into the app you were using' });
+}
+
+function permissionGroup(page: Page) {
+  return page.getByRole('group', { name: 'Accessibility permission' });
+}
+
+function openSystemSettings(page: Page) {
+  return permissionGroup(page).getByRole('button', { name: 'Open System Settings…' });
+}
+
+const NEEDS = 'Scriber needs Accessibility permission to paste.';
+const ALLOWED = 'Scriber has Accessibility permission to paste.';
+const PANE = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
+
+async function panes(page: Page): Promise<string[]> {
+  return page.evaluate(() => [...(window.__mockBridge?.panes ?? [])]);
+}
+
+test('the paste switch starts off, turning it on saves it, and Open System Settings… opens the pane', async ({ page }) => {
+  await openSettings(page);
+  await expect(pasteSwitch(page)).not.toBeChecked();
+  await expect(permissionGroup(page)).toContainText(NEEDS);
+  await expect(pasteSwitch(page)).toHaveAccessibleDescription(NEEDS);
+  await pasteSwitch(page).click();
+  await expect(pasteSwitch(page)).toBeChecked();
+  await expect
+    .poll(async () => (await saved(page)).at(-1))
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: true, pastePermission: false });
+  expect(await page.evaluate(() => window.__mockBridge?.pasteRequests), 'macOS asked once').toBe(1);
+  await openSystemSettings(page).click();
+  await expect.poll(() => panes(page)).toEqual([PANE]);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test('?pasteIntoApp=on&pastePermission=granted starts on and says Scriber may paste', async ({ page }) => {
+  await openSettings(page, { pasteIntoApp: 'on', pastePermission: 'granted' });
+  await expect(pasteSwitch(page)).toBeChecked();
+  await expect(permissionGroup(page)).toContainText(ALLOWED);
+  await expect(openSystemSettings(page)).toBeVisible();
+});
+
+test('the permission is read again each time Settings opens, and the answer moves nothing', async ({ page }) => {
+  await openSettings(page);
+  await expect(permissionGroup(page)).toContainText(NEEDS);
+  await page.keyboard.press('Escape');
+  await expect(path(page)).toBeHidden();
+  await hold(page, 'settings_get');
+  await page.evaluate(() => {
+    window.__mockBridge?.setPastePermission(true);
+  });
+  await button(page, 'Settings').click();
+  await expect(permissionGroup(page)).toContainText(NEEDS);
+  const cleanupSwitch = page.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' });
+  await expectNoShift(page, cleanupSwitch, async () => {
+    await release(page, 'settings_get');
+    await expect(permissionGroup(page)).toContainText(ALLOWED);
+  });
+  const line = permissionGroup(page).getByText(ALLOWED);
+  await expect(line).toHaveAttribute('title', ALLOWED);
+  expect(await line.evaluate((e) => e.scrollWidth <= e.clientWidth), 'one whole line').toBe(true);
+  await expectNoShift(page, openSystemSettings(page), async () => {
+    await page.keyboard.press('Escape');
+    await expect(path(page)).toBeHidden();
+    await page.evaluate(() => {
+      window.__mockBridge?.setPastePermission(false);
+    });
+    await button(page, 'Settings').click();
+    await expect(permissionGroup(page)).toContainText(NEEDS);
+  });
+  expect(await permissionGroup(page).getByText(NEEDS).evaluate((e) => e.scrollWidth <= e.clientWidth), 'one whole line').toBe(true);
+});
+
+test('a permission that cannot be read again leaves the last answer, silently', async ({ page }) => {
+  await open(page, { pastePermission: 'granted' });
+  await page.evaluate(() => {
+    window.__mockBridge?.setFailing('settings_get');
+    window.__mockBridge?.setPastePermission(false);
+  });
+  await button(page, 'Settings').click();
+  await expect(permissionGroup(page)).toContainText(ALLOWED);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test('an Open System Settings… that fails says why', async ({ page }) => {
+  await openSettings(page, { fail: 'openAccessibility' });
+  await openSystemSettings(page).click();
+  await expect(alert(page)).toHaveText('Mock failure: openAccessibility');
+});
+
+test('a paste switch that cannot be saved says why', async ({ page }) => {
+  await openSettings(page, { fail: 'settings_set' });
+  await pasteSwitch(page).click();
   await expect(alert(page)).toHaveText('Mock failure: settings_set');
 });
 
@@ -371,11 +468,11 @@ test('choosing a model saves it', async ({ page }) => {
   await summaryModel(page).selectOption('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await cleanupModel(page).selectOption('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0 });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false });
   await expect(alert(page)).toHaveCount(0);
 });
 

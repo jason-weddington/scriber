@@ -280,6 +280,11 @@ export async function termPromote(term: string): Promise<Snapshot> {
   return act('promoteTerm', term);
 }
 
+/** Open System Settings…: `dictation_act` with `openAccessibility`, so System Settings shows its Accessibility pane, where the user lets Scriber paste. Not offered in the web build (the server refuses it). */
+export async function accessibilityOpen(): Promise<Snapshot> {
+  return act('openAccessibility');
+}
+
 /** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */
 export async function libraryReveal(id: string): Promise<Snapshot> {
   return act('revealEntry', id);

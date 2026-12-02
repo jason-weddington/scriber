@@ -293,6 +293,8 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 trash_after_days: 90,
+                paste_into_app: true,
+                paste_permission: true,
             },
         );
         let settings = Settings {
@@ -312,11 +314,13 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false}"#),
             "camelCase, last key"
         );
         let (_, no_trash_after) = altered("settings", "trashAfterDays");
@@ -327,6 +331,15 @@ mod tests {
             0,
             "a client that leaves trashAfterDays out means off"
         );
+        for key in ["pasteIntoApp", "pastePermission"] {
+            let (_, left_out) = altered("settings", key);
+            let read = serde_json::from_value::<Settings>(left_out).unwrap();
+            assert_eq!(
+                (read.paste_into_app, read.paste_permission),
+                (key != "pasteIntoApp", key != "pastePermission"),
+                "a client that leaves {key} out means false"
+            );
+        }
     }
 
     #[test]
@@ -587,6 +600,7 @@ mod tests {
             (Action::AddTerm, "addTerm"),
             (Action::RemoveTerm, "removeTerm"),
             (Action::PromoteTerm, "promoteTerm"),
+            (Action::OpenAccessibility, "openAccessibility"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(

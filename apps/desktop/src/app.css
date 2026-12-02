@@ -1083,6 +1083,16 @@ button.vocab-remove {
   gap: 8px;
 }
 
+/* The paste switch's permission line: always one line (the full sentence on
+   hover), so the answer read when Settings opens moves nothing. */
+.vocabulary .permission {
+  margin: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .switch input {
   accent-color: var(--accent);
 }

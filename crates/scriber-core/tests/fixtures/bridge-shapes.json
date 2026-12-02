@@ -168,7 +168,9 @@
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
-    "trashAfterDays": 90
+    "trashAfterDays": 90,
+    "pasteIntoApp": true,
+    "pastePermission": true
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",

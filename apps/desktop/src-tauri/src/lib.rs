@@ -413,7 +413,7 @@ fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
         let result = match id.as_str() {
             "record" => Some(engine.record()),
             "pause" => Some(engine.act(Action::Pause, "")),
-            "done" => Some(engine.act(Action::Done, "")),
+            "done" => Some(engine.menu_done()),
             "discard" => Some(engine.act(Action::Discard, "")),
             _ => None,
         };

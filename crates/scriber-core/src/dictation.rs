@@ -185,6 +185,9 @@ pub enum DictationError {
     /// A word list could not be written.
     #[error("Could not save the {0}: {1}")]
     TermSave(crate::model::TermList, PortError),
+    /// System Settings could not be opened at the Accessibility pane.
+    #[error("Could not open System Settings: {0}")]
+    OpenSettings(PortError),
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -836,6 +839,9 @@ pub struct Dictation {
     changes: Option<Changes>,
     /// The vocabulary editor's lists while it is open.
     vocabulary_view: Option<crate::model::VocabularyView>,
+    /// The cleanup pass's label for the last finish (`""` before one), which
+    /// [`crate::menubar::should_paste`] reads through [`Dictation::cleanup_outcome`].
+    cleanup_outcome: &'static str,
 }
 
 impl Dictation {
@@ -907,6 +913,11 @@ impl Dictation {
                 .and_then(|remove| self.remove_term(&remove, ports))
                 .map(|()| Vec::new()),
             Action::PromoteTerm => self.promote_term(text, ports).map(|()| Vec::new()),
+            Action::OpenAccessibility => ports
+                .files
+                .open_url(crate::menubar::ACCESSIBILITY_PANE)
+                .map_err(DictationError::OpenSettings)
+                .map(|()| Vec::new()),
         }?;
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
@@ -1017,6 +1028,20 @@ impl Dictation {
     #[must_use]
     pub fn lifecycle(&self) -> ModelLifecycle {
         self.lifecycle
+    }
+
+    /// Where the session is, without building a snapshot.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The cleanup pass's label for the last finish: one of
+    /// [`cleanup::OFF`], [`cleanup::UNCHANGED`], [`cleanup::CLEANED`],
+    /// [`cleanup::FAILED`] or a rejection's label; `""` before the first.
+    #[must_use]
+    pub fn cleanup_outcome(&self) -> &'static str {
+        self.cleanup_outcome
     }
 
     /// Configures how `vocabulary.txt` and `learned.txt` are ordered in
@@ -1800,6 +1825,7 @@ impl Dictation {
         self.text = glyphs;
         self.raw = Some(whisper);
         self.phase = Phase::Finished;
+        self.cleanup_outcome = record.label;
         // Losing it only means a relaunch offers Retry instead of the text.
         let _kept = store::save_transcript(ports.files, &self.text);
         self.notice = Some(if self.text.is_empty() {

@@ -127,6 +127,12 @@ export function deleteQuestion(count: number): string {
   return count === 1 ? 'Move this recording to the Trash?' : `Move ${String(count)} recordings to the Trash?`;
 }
 
+/** Settings' line under the paste switch while macOS lets Scriber paste (Accessibility). */
+export const PASTE_ALLOWED = 'Scriber has Accessibility permission to paste.';
+
+/** Settings' line under the paste switch while it does not; Open System Settings… follows it. */
+export const PASTE_NEEDS_PERMISSION = 'Scriber needs Accessibility permission to paste.';
+
 /** The ages Settings offers for moving recordings to the Trash automatically, as [days, text]; 0 is off. */
 export const TRASH_AFTER: readonly (readonly [number, string])[] = [
   [0, 'Off'],

@@ -914,7 +914,7 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 }
 
 /// Whether `action` acts on the host's own desktop (a file the host's user
-/// chose, the host's Finder), so a web client is refused it: it would write
+/// chose, the host's Finder, the host's System Settings), so a web client is refused it: it would write
 /// to or show something on the server's machine, not the browser's.
 pub(crate) fn host_only(action: Action) -> bool {
     match action {
@@ -924,7 +924,8 @@ pub(crate) fn host_only(action: Action) -> bool {
         | Action::CloseVocabulary
         | Action::AddTerm
         | Action::RemoveTerm
-        | Action::PromoteTerm => true,
+        | Action::PromoteTerm
+        | Action::OpenAccessibility => true,
         Action::New
         | Action::Record
         | Action::Pause
@@ -979,6 +980,7 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::AddTerm => "addTerm",
         Action::RemoveTerm => "removeTerm",
         Action::PromoteTerm => "promoteTerm",
+        Action::OpenAccessibility => "openAccessibility",
     }
 }
 

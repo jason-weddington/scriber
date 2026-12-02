@@ -15,8 +15,8 @@ use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Afconvert, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine,
-    EngineConfig, Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
-    StreamRecorder, Summarizer, Transcriber, TrashFolder, Warmer,
+    EngineConfig, Event, InputDevices, LevelSink, LocalTime, Paster, Phrase, PortError, Recorder,
+    Snapshot, StreamRecorder, Summarizer, Transcriber, TrashFolder, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -683,6 +683,66 @@ impl Clipboard for RecordingClipboard {
     }
 }
 
+/// A stand-in for the paste keystroke: macOS allows it when `allowed` is
+/// set (and a request grants it when `grant` is), Scriber is frontmost when
+/// `frontmost` is, a paste fails when `fail` is; every request is counted
+/// and every paste kept with the moment it came.
+#[derive(Clone, Default)]
+pub(crate) struct FakePaster {
+    pub(crate) allowed: Arc<AtomicBool>,
+    pub(crate) grant: Arc<AtomicBool>,
+    pub(crate) frontmost: Arc<AtomicBool>,
+    pub(crate) fail: Arc<AtomicBool>,
+    pub(crate) requests: Arc<AtomicUsize>,
+    pub(crate) pastes: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl FakePaster {
+    /// A paster macOS allows.
+    pub(crate) fn allowed() -> Self {
+        let paster = Self::default();
+        paster.allowed.store(true, Ordering::SeqCst);
+        paster
+    }
+
+    /// The moments of the pastes so far.
+    pub(crate) fn pasted(&self) -> Vec<Instant> {
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Paster for FakePaster {
+    fn allowed(&self) -> bool {
+        self.allowed.load(Ordering::SeqCst)
+    }
+
+    fn request(&self) -> bool {
+        let _before = self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.grant.load(Ordering::SeqCst) {
+            self.allowed.store(true, Ordering::SeqCst);
+        }
+        self.allowed.load(Ordering::SeqCst)
+    }
+
+    fn scriber_frontmost(&self) -> bool {
+        self.frontmost.load(Ordering::SeqCst)
+    }
+
+    fn paste(&self) -> Result<(), PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError("the keystroke was refused".to_string()));
+        }
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Instant::now());
+        Ok(())
+    }
+}
+
 /// Every fake, and the engine's events.
 #[derive(Default)]
 pub(crate) struct Fakes {
@@ -695,6 +755,8 @@ pub(crate) struct Fakes {
     pub(crate) warmer: FakeWarmer,
     /// Makes the Trash refuse every folder ([`broken_trash`]).
     pub(crate) trash_broken: bool,
+    /// The paste keystroke's stand-in.
+    pub(crate) paster: FakePaster,
     /// The real `afconvert` adapter over this binary (a stub script) in
     /// place of the fake encoder.
     pub(crate) afconvert: Option<PathBuf>,
@@ -749,6 +811,7 @@ impl Fakes {
             self.cleaner.clone(),
         );
         let warmer = self.warmer.clone();
+        let paster = self.paster.clone();
         let encoder: Box<dyn Encoder + Send + Sync> = match &self.afconvert {
             Some(binary) => Box::new(Afconvert::new(binary.clone(), config.data_dir.clone())),
             None => Box::new(encoder),
@@ -770,6 +833,7 @@ impl Fakes {
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
                 trash,
+                paster: Arc::new(paster),
             },
             events(tx),
         );

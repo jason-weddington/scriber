@@ -256,6 +256,16 @@ pub trait Files {
     ///
     /// Nothing is at `path`, or the file manager cannot show it.
     fn reveal(&self, path: &str) -> Result<(), PortError>;
+
+    /// Opens `url` with the system's opener (macOS's `open`), as
+    /// [`crate::model::Action::OpenAccessibility`] does with
+    /// [`crate::menubar::ACCESSIBILITY_PANE`], changing nothing in the data
+    /// folder.
+    ///
+    /// # Errors
+    ///
+    /// The opener cannot be started or fails.
+    fn open_url(&self, url: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.

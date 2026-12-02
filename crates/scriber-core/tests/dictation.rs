@@ -2162,6 +2162,68 @@ mod tests {
     }
 
     #[test]
+    fn the_cleanup_outcome_names_how_the_last_session_finished() {
+        let off = World::default();
+        assert_eq!(idle(&off).cleanup_outcome(), "", "none before a finish");
+        let (plain, s) = heard_with(&off, &off.cleaner_ports(), CLAWED);
+        assert_eq!(
+            (s.phase, plain.phase(), plain.cleanup_outcome()),
+            (Phase::Finished, Phase::Finished, "off"),
+            "cleanup off"
+        );
+        for (reply, want) in [
+            (Ok(CLAWED), "unchanged"),
+            (
+                Ok("I cannot help with that, sorry. Here is a long reply."),
+                "rejected-new-words",
+            ),
+            (Err("down"), "failed"),
+        ] {
+            let w = World::default();
+            let (mut d, job) = to_cleanup(&w, CLAWED);
+            assert_eq!(d.phase(), Phase::Transcribing, "waiting");
+            let _s = cleaned(&w, &mut d, &job, reply);
+            assert_eq!(d.cleanup_outcome(), want, "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn open_accessibility_opens_the_pane_in_every_phase() {
+        let w = World::default();
+        let p = w.ports();
+        let mut d = idle(&w);
+        let before = d.snapshot(&p);
+        let s = d.apply(Action::OpenAccessibility, "ignored", &p).unwrap();
+        assert_eq!(
+            *w.files.opened_urls.borrow(),
+            [scriber_core::menubar::ACCESSIBILITY_PANE],
+            "the pane"
+        );
+        assert_eq!(s.revision, before.revision.wrapping_add(1), "one bump");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                ..s
+            },
+            before,
+            "nothing else changed"
+        );
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let recording = d.apply(Action::OpenAccessibility, "", &p).unwrap();
+        assert_eq!(recording.phase, Phase::Recording, "legal while recording");
+        w.files.fail_open_url.set(true);
+        assert_eq!(
+            d.apply(Action::OpenAccessibility, "", &p)
+                .unwrap_err()
+                .to_string(),
+            "Could not open System Settings: System Settings is unavailable",
+            "the reason"
+        );
+        assert_eq!(w.files.opened_urls.borrow().len(), 2, "twice");
+    }
+
+    #[test]
     fn post_processing_ends_with_a_rejected_or_failed_cleanup() {
         for reply in [
             Ok("I cannot help with that, sorry. Here is a long reply."),
@@ -5162,7 +5224,8 @@ mod tests {
             | Action::CloseVocabulary
             | Action::AddTerm
             | Action::RemoveTerm
-            | Action::PromoteTerm => Phase::Idle,
+            | Action::PromoteTerm
+            | Action::OpenAccessibility => Phase::Idle,
         }
     }
 

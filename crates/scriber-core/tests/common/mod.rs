@@ -217,6 +217,9 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_reveal: Cell<bool>,
     /// Paths shown in the file manager via [`Files::reveal`], in order.
     pub(crate) revealed: RefCell<Vec<String>>,
+    pub(crate) fail_open_url: Cell<bool>,
+    /// URLs opened via [`Files::open_url`], in order.
+    pub(crate) opened_urls: RefCell<Vec<String>>,
     /// Makes a write fail when its path ends with this.
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
@@ -409,6 +412,14 @@ impl Files for FakeFiles {
             return Err(PortError("nothing is there".to_string()));
         }
         self.revealed.borrow_mut().push(path.to_string());
+        Ok(())
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), PortError> {
+        if self.fail_open_url.get() {
+            return Err(PortError("System Settings is unavailable".to_string()));
+        }
+        self.opened_urls.borrow_mut().push(url.to_string());
         Ok(())
     }
 }

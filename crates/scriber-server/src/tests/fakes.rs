@@ -257,6 +257,7 @@ impl FakeEngineBundle {
                     cleaner: Box::new(FakeCleaner),
                     warmer: Arc::new(FakeWarmer),
                     trash: test_trash,
+                    paster: Arc::new(scriber_engine::NoPaster),
                 }
             },
             events,

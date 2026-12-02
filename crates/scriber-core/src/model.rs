@@ -128,6 +128,10 @@ pub enum Action {
     /// Move the learned term that is the action's text into the glossary.
     /// Legal in every phase.
     PromoteTerm,
+    /// Open the Accessibility pane of System Settings
+    /// ([`crate::menubar::ACCESSIBILITY_PANE`]), where the user lets Scriber
+    /// paste into the app they were using. Legal in every phase.
+    OpenAccessibility,
 }
 
 impl fmt::Display for Action {
@@ -161,6 +165,7 @@ impl fmt::Display for Action {
             Self::AddTerm => "add the term",
             Self::RemoveTerm => "remove the term",
             Self::PromoteTerm => "move the term to the vocabulary",
+            Self::OpenAccessibility => "open System Settings",
         })
     }
 }
@@ -473,6 +478,18 @@ pub struct Settings {
     /// ([`crate::settings::TRASH_AFTER_DAYS`]).
     #[serde(default)]
     pub trash_after_days: u64,
+    /// Whether a dictation finished from the global shortcut or the menu bar
+    /// is pasted into the app the user was using (a posted ⌘V, after the
+    /// copy); off by default, also when a client leaves it out. Read
+    /// leniently from disk and read by [`crate::menubar::should_paste`].
+    #[serde(default)]
+    pub paste_into_app: bool,
+    /// Read-only: whether macOS lets Scriber post the paste keystroke (the
+    /// Accessibility permission), as the engine found it when it answered.
+    /// Never saved; `false` from [`crate::settings::load`] and when a client
+    /// leaves it out.
+    #[serde(default)]
+    pub paste_permission: bool,
 }
 
 /// The input devices the microphone menu offers.

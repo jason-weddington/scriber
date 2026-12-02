@@ -1604,6 +1604,7 @@ mod tests {
                 cleaner: Box::new(cln),
                 warmer: Arc::new(warm),
                 trash: crate::common::test_trash,
+                paster: Arc::new(scriber_engine::NoPaster),
             },
             Arc::new(move |ev| {
                 if let Event::State(s) = ev
@@ -2573,6 +2574,8 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2583,7 +2586,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2611,7 +2614,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2628,7 +2631,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2640,12 +2643,14 @@ mod tests {
         let off = Settings {
             copy_sound: false,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
-            saved(&dir).ends_with(",\"copy_sound\":false}"),
+            saved(&dir).ends_with(",\"copy_sound\":false,\"paste_into_app\":false}"),
             "stored false: {}",
             saved(&dir)
         );
@@ -2711,6 +2716,8 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2749,6 +2756,8 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2777,6 +2786,8 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         };
         let kept = Settings {
             summaries: false,
@@ -2809,6 +2820,8 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
             })
             .unwrap();
         let back = engine
@@ -2829,6 +2842,8 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2869,6 +2884,8 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -3272,6 +3289,8 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3406,6 +3425,8 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
         }
     }
 
@@ -5052,6 +5073,7 @@ mod tests {
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
                 trash: crate::common::test_trash,
+                paster: Arc::new(scriber_engine::NoPaster),
             },
             events_cb,
         );
@@ -6179,5 +6201,431 @@ mod tests {
         let closed = engine.act(Action::CloseVocabulary, "").unwrap();
         assert_eq!(closed.vocabulary_view, None, "closed");
         let _report = engine.shutdown();
+    }
+
+    /// Pasting into the app the user was using, over a stand-in paster.
+    mod paste {
+        use super::{
+            Action, Arc, Clipboard, Duration, EngineConfig, EngineError, Fakes, Instant, Ordering,
+            PATIENCE, Phase, PortError, Settings, TempDir, Value, config, editor, json,
+            menubar_log, saved, thread, until, write,
+        };
+        use crate::common::{FakeCleaner, FakePaster, FakeTranscriber};
+        use scriber_engine::{DictationError, NoPaster, Paster as _};
+
+        /// The setting on in `dir`'s settings.json, with `more` keys.
+        fn paste_on(dir: &TempDir, more: &str) {
+            write(
+                dir,
+                "settings.json",
+                format!(r#"{{"paste_into_app":true{more}}}"#).as_bytes(),
+            );
+        }
+
+        /// No wait after the copy.
+        fn quick(dir: &TempDir) -> EngineConfig {
+            EngineConfig {
+                paste_delay: Duration::ZERO,
+                ..config(dir)
+            }
+        }
+
+        /// The `paste` lines of the menu bar log.
+        fn lines(dir: &TempDir) -> Vec<Value> {
+            menubar_log(dir)
+                .into_iter()
+                .filter(|line| line["event"] == "paste")
+                .collect()
+        }
+
+        /// The first `paste` line, once there is one.
+        fn line(dir: &TempDir) -> Value {
+            let started = Instant::now();
+            while started.elapsed() < PATIENCE {
+                if let Some(line) = lines(dir).into_iter().next() {
+                    return line;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no paste line");
+        }
+
+        /// The line a decision writes.
+        fn want(from: &str, previous: &str, on: bool, reason: &str, outcome: &str) -> Value {
+            json!({
+                "event": "paste",
+                "from": from,
+                "phase": "finished",
+                "previous": previous,
+                "paste_into_app": on,
+                "reason": reason,
+                "outcome": outcome,
+                "error": null,
+            })
+        }
+
+        /// Records and finishes with two presses of the global shortcut.
+        fn shortcut_session(
+            fakes: &Fakes,
+            config: EngineConfig,
+        ) -> (scriber_engine::Engine, Value) {
+            let (engine, rx) = fakes.open(config);
+            let _recording = engine.toggle().unwrap();
+            let _done = engine.toggle().unwrap();
+            let finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                finished.notice.as_deref(),
+                Some("Copied to the clipboard."),
+                "copied"
+            );
+            (engine, json!(finished.text))
+        }
+
+        #[test]
+        fn a_shortcut_done_pastes_once_and_logs_no_text() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let (engine, text) = shortcut_session(&fakes, quick(&dir));
+            assert_eq!(
+                line(&dir),
+                want("shortcut", "transcribing", true, "paste", "pasted"),
+                "pasted"
+            );
+            assert_eq!(fakes.paster.pasted().len(), 1, "one ⌘V");
+            let log = std::fs::read_to_string(dir.path().join("menubar-log.jsonl")).unwrap();
+            assert!(
+                !log.contains(text.as_str().unwrap()),
+                "no transcript: {log}"
+            );
+            // A Copy in finished is no new finish: nothing more is judged.
+            let _copied = engine.act(Action::Copy, "edited").unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(lines(&dir).len(), 1, "one line");
+            assert_eq!(fakes.paster.pasted().len(), 1, "still one ⌘V");
+        }
+
+        #[test]
+        fn the_menu_bar_done_pastes_and_is_refused_like_done() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            assert!(
+                matches!(engine.menu_done(), Err(EngineError::Refused(_))),
+                "nothing to finish"
+            );
+            let _recording = engine.record().unwrap();
+            let done = engine.menu_done().unwrap();
+            assert_eq!(done.phase, Phase::Transcribing, "done");
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("menu", "transcribing", true, "paste", "pasted"),
+                "pasted"
+            );
+            assert_eq!(fakes.paster.pasted().len(), 1, "one ⌘V");
+        }
+
+        #[test]
+        fn the_window_done_and_the_setting_off_never_paste() {
+            for (on, from, reason) in [(true, "window", "window"), (false, "shortcut", "off")] {
+                let dir = TempDir::new().unwrap();
+                if on {
+                    paste_on(&dir, "");
+                }
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    ..Fakes::default()
+                };
+                let (engine, rx) = fakes.open(quick(&dir));
+                let _recording = engine.record().unwrap();
+                let _done = if on {
+                    engine.act(Action::Done, "").unwrap()
+                } else {
+                    engine.toggle().unwrap()
+                };
+                let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+                assert_eq!(
+                    line(&dir),
+                    want(from, "transcribing", on, reason, "skipped"),
+                    "{reason}"
+                );
+                thread::sleep(Duration::from_millis(50));
+                assert!(fakes.paster.pasted().is_empty(), "{reason}: no ⌘V");
+            }
+        }
+
+        #[test]
+        fn no_permission_scriber_in_front_and_a_failed_keystroke_post_nothing() {
+            for (allowed, frontmost, fail, reason, outcome) in [
+                (false, false, false, "permission", "skipped"),
+                (true, true, false, "frontmost", "skipped"),
+                (true, false, true, "paste", "failed"),
+            ] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, "");
+                let paster = FakePaster::default();
+                paster.allowed.store(allowed, Ordering::SeqCst);
+                paster.frontmost.store(frontmost, Ordering::SeqCst);
+                paster.fail.store(fail, Ordering::SeqCst);
+                let fakes = Fakes {
+                    paster,
+                    ..Fakes::default()
+                };
+                let _session = shortcut_session(&fakes, quick(&dir));
+                let mut expected = want("shortcut", "transcribing", true, reason, outcome);
+                if fail {
+                    expected["error"] = json!("the keystroke was refused");
+                }
+                assert_eq!(line(&dir), expected, "{reason}");
+                assert!(fakes.paster.pasted().is_empty(), "{reason}: no ⌘V");
+            }
+        }
+
+        #[test]
+        fn the_keystroke_waits_for_the_delay_after_the_copy() {
+            assert_eq!(
+                EngineConfig::new("/data").paste_delay,
+                Duration::from_millis(150),
+                "the default"
+            );
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let delay = Duration::from_millis(300);
+            let (engine, rx) = fakes.open(EngineConfig {
+                paste_delay: delay,
+                ..config(&dir)
+            });
+            let _recording = engine.toggle().unwrap();
+            let asked = Instant::now();
+            let _done = engine.toggle().unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            let _line = line(&dir);
+            let pasted = fakes.paster.pasted();
+            assert_eq!(pasted.len(), 1, "one ⌘V");
+            assert!(
+                pasted.first().unwrap().duration_since(asked) >= delay,
+                "not before the delay"
+            );
+        }
+
+        /// A clipboard that refuses every write.
+        struct BrokenClipboard;
+
+        impl Clipboard for BrokenClipboard {
+            fn write(&self, _text: &str) -> Result<(), PortError> {
+                Err(PortError("the pasteboard is locked".to_string()))
+            }
+        }
+
+        #[test]
+        fn nothing_heard_or_a_failed_copy_is_not_pasted() {
+            for heard in [true, false] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, "");
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    ..Fakes::with(FakeTranscriber::answering(&[Ok(if heard {
+                        "Hello there."
+                    } else {
+                        ""
+                    })]))
+                };
+                let (engine, rx) = fakes.open(EngineConfig {
+                    clipboard: Some(Arc::new(BrokenClipboard)),
+                    ..quick(&dir)
+                });
+                let _recording = engine.toggle().unwrap();
+                let _done = engine.toggle().unwrap();
+                let finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+                assert_ne!(
+                    finished.notice.as_deref(),
+                    Some("Copied to the clipboard."),
+                    "not copied"
+                );
+                assert_eq!(
+                    line(&dir),
+                    want("shortcut", "transcribing", true, "notice", "skipped"),
+                    "heard {heard}"
+                );
+                assert!(fakes.paster.pasted().is_empty(), "no ⌘V");
+            }
+        }
+
+        #[test]
+        fn a_cleanup_that_fails_or_is_refused_is_not_pasted_and_an_accepted_one_is() {
+            for (reply, reason, outcome) in [
+                (Err("down".to_string()), "cleanup", "skipped"),
+                (Ok(String::new()), "cleanup", "skipped"),
+                (Ok("hello world".to_string()), "paste", "pasted"),
+            ] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, r#","cleanup":true"#);
+                let cleaner = FakeCleaner::default();
+                *cleaner.reply.lock().unwrap() = reply.clone();
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    cleaner,
+                    ..Fakes::default()
+                };
+                let _session = shortcut_session(&fakes, quick(&dir));
+                assert_eq!(
+                    line(&dir),
+                    want("shortcut", "transcribing", true, reason, outcome),
+                    "{reply:?}"
+                );
+                assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 1, "cleaned");
+            }
+        }
+
+        #[test]
+        fn a_window_retry_after_a_shortcut_done_does_not_paste() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::with(FakeTranscriber::answering(&[
+                    Err("boom"),
+                    Ok("Hello again."),
+                ]))
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            let _recording = engine.toggle().unwrap();
+            let _done = engine.toggle().unwrap();
+            let _failed = until(&rx, |s| s.phase == Phase::Failed).unwrap();
+            assert!(lines(&dir).is_empty(), "a failure is no finish");
+            let _retried = engine.act(Action::Retry, "").unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("window", "transcribing", true, "window", "skipped"),
+                "the window's Retry"
+            );
+            assert!(fakes.paster.pasted().is_empty(), "no ⌘V");
+        }
+
+        #[test]
+        fn another_window_action_keeps_the_shortcut_finish() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let (transcriber, gate) = FakeTranscriber::default().gated();
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::with(transcriber)
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            let _recording = engine.toggle().unwrap();
+            let done = engine.toggle().unwrap();
+            assert_eq!(done.phase, Phase::Transcribing, "waiting");
+            let _shown = engine.act(Action::ShowEntry, "").unwrap();
+            gate.send(()).unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("shortcut", "transcribing", true, "paste", "pasted"),
+                "still the shortcut's"
+            );
+        }
+
+        #[test]
+        fn the_settings_answer_the_permission_and_turning_on_asks_once() {
+            let dir = TempDir::new().unwrap();
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(quick(&dir));
+            let paster = &fakes.paster;
+            let off = engine.settings();
+            assert!(
+                !off.paste_into_app && !off.paste_permission,
+                "off, not allowed"
+            );
+            let on = engine
+                .set_settings(Settings {
+                    paste_into_app: true,
+                    paste_permission: true,
+                    ..off.clone()
+                })
+                .unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 1, "asked");
+            assert!(
+                on.paste_into_app && !on.paste_permission,
+                "on, still not allowed"
+            );
+            assert!(
+                saved(&dir).ends_with(r#""paste_into_app":true}"#),
+                "{}",
+                saved(&dir)
+            );
+            assert!(!saved(&dir).contains("paste_permission"), "never saved");
+            let _again = engine.set_settings(on.clone()).unwrap();
+            let _off = engine.set_settings(off.clone()).unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 1, "only off -> on");
+            paster.grant.store(true, Ordering::SeqCst);
+            let granted = engine.set_settings(on.clone()).unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 2, "asked again");
+            assert!(granted.paste_permission, "allowed now");
+            assert!(engine.settings().paste_permission, "and read so");
+            let _off_again = engine.set_settings(off).unwrap();
+            let _on = engine.set_settings(on).unwrap();
+            assert_eq!(
+                paster.requests.load(Ordering::SeqCst),
+                2,
+                "allowed: not asked"
+            );
+        }
+
+        #[test]
+        fn open_accessibility_runs_the_opener_with_the_pane() {
+            let dir = TempDir::new().unwrap();
+            let bin = TempDir::new().unwrap();
+            let (stub, log) = editor(&bin, 0);
+            let (engine, _rx) = Fakes::default().open(EngineConfig {
+                editor: stub,
+                ..quick(&dir)
+            });
+            let _opened = engine.act(Action::OpenAccessibility, "").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\n",
+                "open <pane>"
+            );
+            let (bad, _log) = editor(&bin, 1);
+            let (failing, _events) = Fakes::default().open(EngineConfig {
+                editor: bad,
+                ..quick(&TempDir::new().unwrap())
+            });
+            let err = failing.act(Action::OpenAccessibility, "").unwrap_err();
+            assert!(
+                matches!(err, EngineError::Refused(DictationError::OpenSettings(_))),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .starts_with("Could not open System Settings: open failed"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn no_paster_never_pastes() {
+            assert!(!NoPaster.allowed(), "never allowed");
+            assert!(!NoPaster.request(), "never granted");
+            assert!(!NoPaster.scriber_frontmost(), "never in front");
+            assert_eq!(
+                NoPaster.paste(),
+                Err(PortError("this app does not paste".to_string())),
+                "refused"
+            );
+        }
     }
 }

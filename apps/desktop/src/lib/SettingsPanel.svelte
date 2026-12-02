@@ -13,7 +13,12 @@
   // "Move recordings to the Trash after" (Off, 30 days, 90 days or 1 year),
   // the automatic clearing of old recordings; then
   // the "Play a sound when the transcript is copied" switch, which turns the
-  // menu bar's copy sound on and off; then two more switches, each followed by
+  // menu bar's copy sound on and off; then the "Paste into the app you were
+  // using" switch (a dictation finished from the global shortcut or the menu
+  // bar is pasted with ⌘V), with one line under it saying whether macOS lets
+  // Scriber paste (Accessibility, read each time the modal opens) and
+  // Open System Settings…, which opens the Accessibility pane; both
+  // sentences fit one line, so the answer never moves anything; then two more switches, each followed by
   // its model: post-processing of each transcript
   // by the local model (glossary fixes and spoken self-corrections), and
   // summaries by the local model. The models are chosen from the ones Ollama
@@ -29,7 +34,7 @@
   // be read.
   import { untrack } from 'svelte';
 
-  import { captureShortcut, fileName, shortcutAria, shortcutGlyphs, TRASH_AFTER } from './format';
+  import { captureShortcut, fileName, PASTE_ALLOWED, PASTE_NEEDS_PERMISSION, shortcutAria, shortcutGlyphs, TRASH_AFTER } from './format';
   import type { Settings, TermList } from './types';
 
   interface Props {
@@ -60,6 +65,8 @@
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
     oncopysound: (on: boolean) => void;
+    onpasteintoapp: (on: boolean) => void;
+    onopenaccessibility: () => void;
     onclose: () => void;
   }
 
@@ -91,6 +98,8 @@
     onshortcut,
     onpauseshortcut,
     oncopysound,
+    onpasteintoapp,
+    onopenaccessibility,
     onclose,
   }: Props = $props();
 
@@ -143,6 +152,9 @@
     }
     onclose();
   }
+
+  // The line under the paste switch: whether macOS lets Scriber paste.
+  const permission = $derived(settings.pastePermission ? PASTE_ALLOWED : PASTE_NEEDS_PERMISSION);
 
   // The installed models, once listed; null while loading or when Ollama is down.
   const listed = $derived(models !== null && !ollamaDown ? models : null);
@@ -346,6 +358,24 @@
       />
       Play a sound when the transcript is copied
     </label>
+    <label class="switch">
+      <input
+        type="checkbox"
+        role="switch"
+        checked={settings.pasteIntoApp}
+        aria-describedby="paste-permission"
+        onchange={(e) => {
+          onpasteintoapp(e.currentTarget.checked);
+        }}
+      />
+      Paste into the app you were using
+    </label>
+    <div class="vocabulary" role="group" aria-label="Accessibility permission">
+      <p id="paste-permission" class="permission" title={permission}>{permission}</p>
+      <div class="row">
+        <button type="button" onclick={onopenaccessibility}>Open System Settings…</button>
+      </div>
+    </div>
   {/if}
   <label class="switch">
     <input

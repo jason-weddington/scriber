@@ -56,9 +56,11 @@ mod editor;
 mod encode;
 pub mod extract;
 mod files;
+mod keystroke;
 mod lexicon;
 mod net;
 mod ollama;
+mod paste;
 mod stream;
 mod trash;
 mod warm;
@@ -84,6 +86,7 @@ pub use device::CpalRecorder;
 pub use editor::{OPEN, TextEditor};
 pub use encode::{AFCONVERT, Afconvert};
 pub use files::{DataDir, TrashFolder};
+pub use keystroke::SystemPaster;
 pub use lexicon::WordList;
 pub use net::HttpDownloader;
 pub use ollama::{
@@ -91,6 +94,7 @@ pub use ollama::{
     RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
     installed_models_with_auth,
 };
+pub use paste::{NoPaster, Paster};
 pub use scriber_core::app_terms::AppTerm;
 pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
@@ -234,6 +238,9 @@ pub struct EngineConfig {
     /// How `vocabulary.txt` and `learned.txt` are ordered in Whisper's prompt
     /// and AI cleanup's glossary (default [`VocabularyOrder::LearnedFirst`]).
     pub vocabulary_order: VocabularyOrder,
+    /// How long after the clipboard write the paste into the app the user
+    /// was using waits before posting ⌘V ([`menubar::PASTE_DELAY_MS`]).
+    pub paste_delay: Duration,
 }
 
 impl EngineConfig {
@@ -242,8 +249,9 @@ impl EngineConfig {
     /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
     /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
     /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals,
-    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary, and
-    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering.
+    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary,
+    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering, and
+    /// [`menubar::PASTE_DELAY_MS`] before a paste.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -260,6 +268,7 @@ impl EngineConfig {
             recorder: None,
             lexicon: LexiconSource::Bundled,
             vocabulary_order: VocabularyOrder::LearnedFirst,
+            paste_delay: Duration::from_millis(menubar::PASTE_DELAY_MS),
         }
     }
 }
@@ -388,6 +397,9 @@ pub struct Adapters {
     /// Moves a library entry's folder to the Trash ([`to_trash`] for the
     /// user's).
     pub trash: TrashFolder,
+    /// Pastes a finished transcript into the app the user was using
+    /// ([`SystemPaster`] for the real keystroke, [`NoPaster`] for none).
+    pub paster: Arc<dyn Paster + Send + Sync>,
 }
 
 /// A level sink that reports each level to `events` as [`Event::Level`].
@@ -497,7 +509,10 @@ impl Jobs {
                     guard.finish();
                 }
                 let mut session = lock(&inner.session);
+                let previous = session.dictation.phase();
                 let snapshot = session.dictation.complete(outcome, &ports);
+                let cleanup = session.dictation.cleanup_outcome();
+                paste::judge(&inner, session.finish_from, previous, &snapshot, cleanup);
                 (inner.events)(Event::State(snapshot));
                 inner.condvar.notify_all();
             }),
@@ -524,6 +539,8 @@ struct Session {
     /// True while an [`Engine::unload_model`] call holds the release
     /// reservation.
     releasing: bool,
+    /// Where the last Done or Retry came from, for the paste rule.
+    finish_from: menubar::Finish,
 }
 
 struct Inner {
@@ -566,6 +583,8 @@ struct Inner {
     /// vocabulary learning, resolved once at open; `None` leaves those checks
     /// off.
     lexicon: Option<lexicon::WordList>,
+    /// How long a paste waits after the copy ([`EngineConfig::paste_delay`]).
+    paste_delay: Duration,
 }
 
 /// Normalizes an optional Ollama Cloud API key: `None` and blank or
@@ -771,6 +790,7 @@ impl Engine {
                     WARM_TIMEOUT,
                 )),
                 trash: to_trash,
+                paster: Arc::new(SystemPaster),
             },
             events,
         )
@@ -788,7 +808,7 @@ impl Engine {
     ///
     /// use scriber_engine::{
     ///     AFCONVERT, Adapters, Afconvert, CpalRecorder, Engine, EngineConfig, HttpDownloader,
-    ///     LocalClock, Ollama, Whisper, to_trash,
+    ///     LocalClock, Ollama, SystemPaster, Whisper, to_trash,
     /// };
     ///
     /// let engine = Engine::with_adapters(
@@ -803,6 +823,7 @@ impl Engine {
     ///         cleaner: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         trash: to_trash,
+    ///         paster: Arc::new(SystemPaster),
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -829,6 +850,7 @@ impl Engine {
             recorder: _,
             lexicon,
             vocabulary_order,
+            paste_delay,
         } = config;
         let can_download = matches!(model, ModelSource::Download(_));
         let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
@@ -860,6 +882,7 @@ impl Engine {
             default_model: summary_model,
             keep_warm,
             lexicon,
+            paste_delay,
         });
         inner
             .adapters
@@ -1027,7 +1050,8 @@ impl Engine {
             | Action::CloseVocabulary
             | Action::AddTerm
             | Action::RemoveTerm
-            | Action::PromoteTerm => {}
+            | Action::PromoteTerm
+            | Action::OpenAccessibility => {}
         }
         Ok(())
     }
@@ -1056,11 +1080,39 @@ impl Engine {
     /// [`EngineError::ModelBusy`]: a speech-model load or release reservation
     /// blocks this action; [`EngineError::ShutDown`]: the engine has shut down.
     pub fn act(&self, action: Action, text: &str) -> Result<Snapshot, EngineError> {
+        self.act_from(action, text, menubar::Finish::Window)
+    }
+
+    /// The menu bar's Done: [`Self::stop`], remembered as finished from the
+    /// menu bar, so the paste rule ([`menubar::should_paste`]) may paste
+    /// the transcript into the app the user was using.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::act`]'s, for [`Action::Done`].
+    pub fn menu_done(&self) -> Result<Snapshot, EngineError> {
+        self.act_from(Action::Done, "", menubar::Finish::Menu)
+    }
+
+    /// [`Self::act`], remembering `from` as where a Done or a Retry came
+    /// from; a finish it causes is judged for the paste.
+    fn act_from(
+        &self,
+        action: Action,
+        text: &str,
+        from: menubar::Finish,
+    ) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         self.refuse_if_shut()?;
+        let previous = session.dictation.phase();
+        if matches!(action, Action::Done | Action::Retry) {
+            session.finish_from = from;
+        }
         let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
+        let cleanup = session.dictation.cleanup_outcome();
+        paste::judge(&self.0, session.finish_from, previous, &snapshot, cleanup);
         Ok(snapshot)
     }
 
@@ -1148,6 +1200,9 @@ impl Engine {
             Ok(()) => match toggle {
                 menubar::Toggle::Record => self.record_locked(&mut session, &ports),
                 menubar::Toggle::Act(action) => {
+                    if action == Action::Done {
+                        session.finish_from = menubar::Finish::Shortcut;
+                    }
                     Self::apply_locked(&mut session, action, "", &ports)
                 }
                 menubar::Toggle::Nothing => Ok(session.dictation.snapshot(&ports)),
@@ -1188,6 +1243,8 @@ impl Engine {
         });
         if let Ok(snapshot) = &result {
             (self.0.events)(Event::State(snapshot.clone()));
+            let cleanup = session.dictation.cleanup_outcome();
+            paste::judge(&self.0, session.finish_from, phase, snapshot, cleanup);
         }
         result
     }
@@ -1623,9 +1680,10 @@ impl Engine {
     }
 
     /// The user's settings (the defaults where none are saved), with the
-    /// glossary, the learned list and the model folder always absolute paths
-    /// and both models always named ([`EngineConfig::summary_model`] where
-    /// none is saved).
+    /// glossary, the learned list and the model folder always absolute paths,
+    /// both models always named ([`EngineConfig::summary_model`] where
+    /// none is saved), and `paste_permission` as [`Paster::allowed`] finds it
+    /// now.
     #[must_use]
     pub fn settings(&self) -> Settings {
         let mut s = settings::load(&self.0.files);
@@ -1643,6 +1701,7 @@ impl Engine {
                 model.clone_from(&self.0.default_model);
             }
         }
+        s.paste_permission = self.0.adapters.paster.allowed();
         s
     }
 
@@ -1659,7 +1718,9 @@ impl Engine {
     /// `summary_model` and `cleanup_model`: empty keeps
     /// the saved one, and [`EngineConfig::summary_model`] is saved as `""`.
     /// `input_device` is saved verbatim: `""` means the Mac's default input
-    /// device.
+    /// device. Turning `paste_into_app` on while macOS does not let Scriber
+    /// paste asks for the permission ([`Paster::request`]); `paste_permission`
+    /// is never saved, and answered as [`Paster::allowed`] finds it.
     ///
     /// # Errors
     ///
@@ -1698,6 +1759,10 @@ impl Engine {
             }
         }
         settings::save(&self.0.files, &s).map_err(|e| EngineError::Settings(e.to_string()))?;
+        // Turning the paste on asks macOS once, which also lists Scriber in the Accessibility pane.
+        if s.paste_into_app && !saved.paste_into_app && !self.0.adapters.paster.allowed() {
+            let _granted = self.0.adapters.paster.request();
+        }
         let answered = self.settings();
         let line = SettingsLine {
             event: "settings",
@@ -1930,6 +1995,7 @@ mod tests {
             cleaner: Box::new(StubAdapters),
             warmer: Arc::new(StubAdapters),
             trash: stub_trash,
+            paster: Arc::new(super::NoPaster),
         }
     }
 

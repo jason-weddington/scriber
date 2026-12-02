@@ -112,4 +112,8 @@ impl Files for DataDir {
     fn reveal(&self, path: &str) -> Result<(), PortError> {
         self.opener.reveal(&self.root.join(path))
     }
+
+    fn open_url(&self, url: &str) -> Result<(), PortError> {
+        self.opener.open_url(url)
+    }
 }

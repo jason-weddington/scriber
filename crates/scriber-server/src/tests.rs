@@ -1304,6 +1304,7 @@ fn bridge_action_names_are_pinned() {
         (Action::AddTerm, "addTerm"),
         (Action::RemoveTerm, "removeTerm"),
         (Action::PromoteTerm, "promoteTerm"),
+        (Action::OpenAccessibility, "openAccessibility"),
     ] {
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -2979,6 +2980,7 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::AddTerm, "addTerm"),
         (Action::RemoveTerm, "removeTerm"),
         (Action::PromoteTerm, "promoteTerm"),
+        (Action::OpenAccessibility, "openAccessibility"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
         assert_eq!(
@@ -2992,6 +2994,7 @@ async fn framing_and_name_and_blocking_edge_cases() {
                     | Action::AddTerm
                     | Action::RemoveTerm
                     | Action::PromoteTerm
+                    | Action::OpenAccessibility
             ),
             "host_only {want}"
         );

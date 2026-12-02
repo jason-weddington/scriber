@@ -562,6 +562,7 @@ mod tests {
             (Action::AddTerm, "add the term"),
             (Action::RemoveTerm, "remove the term"),
             (Action::PromoteTerm, "move the term to the vocabulary"),
+            (Action::OpenAccessibility, "open System Settings"),
         ] {
             assert_eq!(action.to_string(), name, "{action:?} name");
         }

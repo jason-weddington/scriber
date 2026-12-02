@@ -3588,6 +3588,8 @@ version = "0.18.0"
 dependencies = [
  "cpal",
  "jiff",
+ "objc2-app-kit",
+ "objc2-core-graphics",
  "scriber-core",
  "serde",
  "serde_json",
