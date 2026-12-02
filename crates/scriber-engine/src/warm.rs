@@ -10,6 +10,8 @@ use scriber_core::model::Settings;
 use scriber_core::ports::PortError;
 use scriber_core::sync::lock;
 
+use crate::ollama::OLLAMA_CLOUD_PREFIX;
+
 /// Loads a model and keeps it loaded, or unloads it (the Ollama adapter).
 pub trait Warmer {
     /// Loads `model` and keeps it loaded for the adapter's keep-alive from
@@ -61,14 +63,26 @@ impl KeepWarm {
         Self { shared, warmer }
     }
 
+    /// Computes the local model to keep warm from effective `settings`: `None`
+    /// when cleanup is off, the effective model is empty, or the model targets
+    /// Ollama Cloud (`OLLAMA_CLOUD_PREFIX`).
+    fn wanted_model(settings: Settings) -> Option<String> {
+        if !settings.cleanup
+            || settings.cleanup_model.is_empty()
+            || settings.cleanup_model.starts_with(OLLAMA_CLOUD_PREFIX)
+        {
+            None
+        } else {
+            Some(settings.cleanup_model)
+        }
+    }
+
     /// Reads the settings with `read` and wakes the thread when the wanted
     /// model changed; does nothing once stopped.
     pub(crate) fn refresh(&self, read: impl FnOnce() -> Settings) {
         let (mutex, condvar) = &*self.shared;
         let mut state = lock(mutex);
-        let wanted = (!state.stopped)
-            .then(read)
-            .map(|s| s.cleanup.then_some(s.cleanup_model));
+        let wanted = (!state.stopped).then(read).map(Self::wanted_model);
         if let Some(wanted) = wanted
             && wanted != state.wanted
         {

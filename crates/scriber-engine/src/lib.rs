@@ -63,11 +63,13 @@ mod stream;
 mod warm;
 mod whisper;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use scriber_core::cleanup;
 use scriber_core::dictation::{Dictation, Job};
 use scriber_core::library;
 use scriber_core::ports::{JobQueue, Library, Ports};
@@ -84,8 +86,9 @@ pub use files::DataDir;
 pub use lexicon::WordList;
 pub use net::HttpDownloader;
 pub use ollama::{
-    CLEANUP_TIMEOUT, KEEP_ALIVE, KEEP_WARM_INTERVAL, Ollama, RELEASE_TIMEOUT, SUMMARY_TIMEOUT,
-    SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
+    CLEANUP_TIMEOUT, KEEP_ALIVE, KEEP_WARM_INTERVAL, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama,
+    RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
+    installed_models_with_auth,
 };
 pub use scriber_core::app_terms::AppTerm;
 pub use scriber_core::dictation::{DictationError, ModelLifecycle};
@@ -145,6 +148,35 @@ pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 /// The Ollama model that summarizes library entries.
 pub const DEFAULT_SUMMARY_MODEL: &str = "qwen3.8:27b-mlx";
 
+/// Endpoint and optional initial in-memory API key for Ollama Cloud cleanup
+/// (`ollama-cloud:<tag>` cleanup models).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OllamaCloudConfig {
+    /// Base URL for Ollama Cloud requests (default [`OLLAMA_CLOUD_URL`]).
+    pub url: String,
+    /// Optional in-memory bearer API key; blank or whitespace-only values are
+    /// treated as absent, and [`fmt::Debug`] always redacts it.
+    pub api_key: Option<String>,
+}
+
+impl Default for OllamaCloudConfig {
+    fn default() -> Self {
+        Self {
+            url: OLLAMA_CLOUD_URL.to_string(),
+            api_key: None,
+        }
+    }
+}
+
+impl fmt::Debug for OllamaCloudConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OllamaCloudConfig")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// How to open an [`Engine`].
 pub struct EngineConfig {
     /// The data folder: the session's audio, its transcript, the default
@@ -172,6 +204,11 @@ pub struct EngineConfig {
     /// The Ollama server that summarizes library entries and cleans up
     /// transcripts.
     pub ollama_url: String,
+    /// Optional Ollama Cloud endpoint and initial in-memory API key for
+    /// `ollama-cloud:<tag>` cleanup models (`None` defaults to
+    /// [`OLLAMA_CLOUD_URL`] with no key until
+    /// [`Engine::set_ollama_cloud_key`] sets one).
+    pub ollama_cloud: Option<OllamaCloudConfig>,
     /// The Ollama model that summarizes library entries and cleans up
     /// transcripts: the default model for both summaries and cleanup when
     /// settings.json names none.
@@ -195,8 +232,8 @@ impl EngineConfig {
     /// The default model ([`ModelLifecycle::Eager`]), downloaded into
     /// `data_dir`, no clipboard, no library (with [`Self::library_summaries`]
     /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
-    /// the library is turned on), [`OPEN`] as the text editor,
-    /// [`KEEP_WARM_INTERVAL`] between keep-alive renewals, and
+    /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
+    /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals, and
     /// [`LexiconSource::Bundled`] as the ordinary-word dictionary.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -207,6 +244,7 @@ impl EngineConfig {
             library: false,
             library_summaries: true,
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
+            ollama_cloud: None,
             summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
             editor: PathBuf::from(OPEN),
             keep_warm_every: KEEP_WARM_INTERVAL,
@@ -231,8 +269,10 @@ pub enum Event {
     /// when a method answers a snapshot, or on a job (or scriber-split) thread
     /// with the lock held. The callback must never call engine methods that
     /// take the session lock (they would deadlock); [`Engine::model_status`]
-    /// is the exception and takes neither the session lock nor the backend
-    /// context mutex (though presence probing may perform filesystem I/O).
+    /// (which takes neither the session lock nor the backend context mutex,
+    /// though presence probing may perform filesystem I/O) and
+    /// [`Engine::set_ollama_cloud_key`] (which takes only the independent
+    /// credential lock) are callback-safe exceptions.
     State(Snapshot),
 }
 
@@ -499,6 +539,12 @@ struct Inner {
     editor: TextEditor,
     /// The Ollama server, for listing its models.
     ollama_url: String,
+    /// Base URL for Ollama Cloud cleanup requests.
+    ollama_cloud_url: String,
+    /// In-memory Ollama Cloud API key, protected by its own mutex independent
+    /// of `session` so [`Engine::set_ollama_cloud_key`] never blocks on the
+    /// session lock or on in-flight HTTP requests.
+    ollama_cloud_key: Mutex<Option<String>>,
     /// The model asked when settings.json names none.
     default_model: String,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
@@ -507,6 +553,29 @@ struct Inner {
     /// vocabulary learning, resolved once at open; `None` leaves those checks
     /// off.
     lexicon: Option<lexicon::WordList>,
+}
+
+/// Normalizes an optional Ollama Cloud API key: `None` and blank or
+/// whitespace-only strings become `None`, while non-blank strings preserve
+/// their exact bytes.
+fn normalize_api_key(api_key: Option<String>) -> Option<String> {
+    api_key.filter(|key| !key.trim().is_empty())
+}
+
+/// Resolves the effective Ollama Cloud base URL (falling back to
+/// [`OLLAMA_CLOUD_URL`] when absent or blank) and normalized initial API key.
+fn resolve_ollama_cloud(cloud: Option<OllamaCloudConfig>) -> (String, Option<String>) {
+    match cloud {
+        Some(cloud) => (
+            if cloud.url.trim().is_empty() {
+                OLLAMA_CLOUD_URL.to_string()
+            } else {
+                cloud.url
+            },
+            normalize_api_key(cloud.api_key),
+        ),
+        None => (OLLAMA_CLOUD_URL.to_string(), None),
+    }
 }
 
 /// The recorder's split notice for the engine behind `weak`. It runs on the
@@ -534,6 +603,32 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
+impl Cleaner for Inner {
+    fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
+        let effective = if model.is_empty() {
+            self.default_model.as_str()
+        } else {
+            model
+        };
+        let Some(tag) = effective.strip_prefix(OLLAMA_CLOUD_PREFIX) else {
+            return self.adapters.cleaner.clean(model, system, request);
+        };
+        if tag.trim().is_empty() {
+            return Err(PortError(
+                "no Ollama Cloud cleanup model is configured".to_string(),
+            ));
+        }
+        let key = lock(&self.ollama_cloud_key).clone();
+        let Some(key) = key else {
+            return Err(PortError(
+                "no Ollama Cloud API key is configured".to_string(),
+            ));
+        };
+        Ollama::cloud_with_url(&self.ollama_cloud_url, tag, CLEANUP_TIMEOUT, &key)
+            .clean(tag, system, request)
+    }
+}
+
 impl Inner {
     fn ports(&self) -> Ports<'_> {
         let a = &self.adapters;
@@ -546,7 +641,7 @@ impl Inner {
             &self.queue,
             &*a.downloader,
         )
-        .with_cleaner(&*a.cleaner);
+        .with_cleaner(self);
         let ports = match &self.lexicon {
             Some(words) => ports.with_lexicon(words),
             None => ports,
@@ -610,12 +705,13 @@ impl Engine {
     /// (or scriber-split) thread with the lock held otherwise, so `events`
     /// must not call engine methods that take the session lock (they would
     /// deadlock); forward the event to a channel instead. [`Self::model_status`]
-    /// is safe to call from `events` (even during an active decode) because it
-    /// takes neither the session lock nor the backend context mutex, though
-    /// presence probing may perform filesystem I/O. [`Event::Level`] is
-    /// delivered on the audio thread (for a [`StreamRecorder`], the thread
-    /// that calls `push`, before `push` returns) and must return quickly; it
-    /// must not block on the pusher.
+    /// (which takes neither the session lock nor the backend context mutex,
+    /// though presence probing may perform filesystem I/O) and
+    /// [`Self::set_ollama_cloud_key`] (which takes only the independent
+    /// credential lock) are safe to call from `events` (even during an active
+    /// decode). [`Event::Level`] is delivered on the audio thread (for a
+    /// [`StreamRecorder`], the thread that calls `push`, before `push` returns)
+    /// and must return quickly; it must not block on the pusher.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
@@ -711,6 +807,7 @@ impl Engine {
             library,
             library_summaries,
             ollama_url,
+            ollama_cloud,
             summary_model,
             editor,
             keep_warm_every,
@@ -718,6 +815,7 @@ impl Engine {
             lexicon,
         } = config;
         let can_download = matches!(model, ModelSource::Download(_));
+        let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
         let lexicon = match lexicon {
             LexiconSource::Bundled => Some(lexicon::WordList::bundled()),
             LexiconSource::File(path) => lexicon::WordList::load(&path),
@@ -740,6 +838,8 @@ impl Engine {
             library_summaries,
             editor: TextEditor::new(editor),
             ollama_url,
+            ollama_cloud_url,
+            ollama_cloud_key: Mutex::new(ollama_cloud_key),
             default_model: summary_model,
             keep_warm,
             lexicon,
@@ -1492,6 +1592,18 @@ impl Engine {
         Ok(answered)
     }
 
+    /// Replaces or clears the in-memory Ollama Cloud API key used by
+    /// `ollama-cloud:<tag>` cleanup jobs. `None` and blank or whitespace-only
+    /// strings clear the key; non-blank strings preserve their exact bytes
+    /// without writing to disk or logs. Takes only the per-engine credential
+    /// lock (independent of the session lock), so it is safe to call from an
+    /// [`Event::State`] callback and does not block on in-flight HTTP
+    /// requests. In-flight cleanup requests keep the key they captured when
+    /// execution began.
+    pub fn set_ollama_cloud_key(&self, api_key: Option<String>) {
+        *lock(&self.0.ollama_cloud_key) = normalize_api_key(api_key);
+    }
+
     /// The names of the text-generating models installed on the Ollama server
     /// ([`EngineConfig::ollama_url`]), embedding models hidden, sorted ([`installed_models`]). It
     /// takes no session lock and still works after [`Self::shutdown`].
@@ -1874,5 +1986,78 @@ mod tests {
             "unload_model is not stranded in ModelBusy after spawn unwind"
         );
         let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn ollama_cloud_defaults_url_and_setter_completes_under_session_lock() {
+        let dir = TempDir::new().unwrap();
+        let default_engine = Engine::with_adapters(
+            EngineConfig {
+                model: ModelSource::Local(dir.path().join("missing.bin")),
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            stub_adapters,
+            Arc::new(|_| {}),
+        );
+        assert!(
+            default_engine.act(super::Action::New, "").is_ok(),
+            "default engine emits event"
+        );
+        assert_eq!(
+            default_engine.0.ollama_cloud_url,
+            super::OLLAMA_CLOUD_URL,
+            "None ollama_cloud defaults to OLLAMA_CLOUD_URL"
+        );
+        assert!(
+            super::lock(&default_engine.0.ollama_cloud_key).is_none(),
+            "None ollama_cloud starts with no key"
+        );
+        // Hold the session lock on this thread and update the cloud key: must
+        // complete without deadlocking.
+        let held = super::lock(&default_engine.0.session);
+        default_engine.set_ollama_cloud_key(Some(" synthetic-key ".to_string()));
+        assert_eq!(
+            super::lock(&default_engine.0.ollama_cloud_key).as_deref(),
+            Some(" synthetic-key "),
+            "key updated while session lock held with exact bytes preserved"
+        );
+        default_engine.set_ollama_cloud_key(Some("   \t\n".to_string()));
+        assert!(
+            super::lock(&default_engine.0.ollama_cloud_key).is_none(),
+            "blank key clears credential while session lock held"
+        );
+        drop(held);
+        let _default_report = default_engine.shutdown();
+
+        let blank_url_engine = Engine::with_adapters(
+            EngineConfig {
+                model: ModelSource::Local(dir.path().join("missing.bin")),
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ollama_cloud: Some(super::OllamaCloudConfig {
+                    url: "   ".to_string(),
+                    api_key: Some("   ".to_string()),
+                }),
+                ..EngineConfig::new(dir.path())
+            },
+            stub_adapters,
+            Arc::new(|_| {}),
+        );
+        assert!(
+            blank_url_engine.act(super::Action::New, "").is_ok(),
+            "blank url engine emits event"
+        );
+        assert_eq!(
+            blank_url_engine.0.ollama_cloud_url,
+            super::OLLAMA_CLOUD_URL,
+            "blank cloud url falls back to OLLAMA_CLOUD_URL"
+        );
+        assert!(
+            super::lock(&blank_url_engine.0.ollama_cloud_key).is_none(),
+            "blank initial key is normalized to absent"
+        );
+        let _blank_report = blank_url_engine.shutdown();
     }
 }

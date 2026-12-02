@@ -5,9 +5,10 @@ mod common;
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -17,8 +18,9 @@ mod tests {
     use scriber_engine::{
         Action, Clipboard, DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL, DictationError, Download,
         Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
-        ModelLifecycle, ModelSource, ModelStatus, Phase, PortError, Recorder, Settings,
-        ShutdownReport, Source, StreamRecorder, WordList, level_sink,
+        ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
+        OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
+        StreamRecorder, WordList, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -958,6 +960,670 @@ mod tests {
             "the raw text"
         );
         assert_eq!(cleanup_label(&dir), "rejected-cut-off", "literal text");
+    }
+
+    fn http_json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn chat_reply(content: &str) -> String {
+        http_json(
+            &json!({
+                "message": {"role": "assistant", "content": content},
+                "done": true,
+                "done_reason": "stop"
+            })
+            .to_string(),
+        )
+    }
+
+    struct CloudCapture {
+        line: String,
+        auth: Option<String>,
+        body: Value,
+    }
+
+    /// Loopback HTTP stub for Ollama Cloud tests that counts hits and captures
+    /// request line, `Authorization` header, and JSON body.
+    struct CloudStub {
+        url: String,
+        hits: Arc<AtomicUsize>,
+        captured: Arc<Mutex<Vec<CloudCapture>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl CloudStub {
+        fn start(
+            responses: Vec<String>,
+            first_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let t_hits = Arc::clone(&hits);
+            let t_captured = Arc::clone(&captured);
+            let t_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut responses = responses.into_iter();
+                let mut gate = first_gate;
+                while !t_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            let _prev = t_hits.fetch_add(1, Ordering::SeqCst);
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            let _line_len = reader.read_line(&mut line).unwrap();
+                            let mut length = 0usize;
+                            let mut auth = None;
+                            loop {
+                                let mut header = String::new();
+                                let _hdr_len = reader.read_line(&mut header).unwrap();
+                                if header == "\r\n" || header.is_empty() {
+                                    break;
+                                }
+                                if let Some((name, val)) = header.split_once(':') {
+                                    let lower = name.trim().to_ascii_lowercase();
+                                    if lower == "content-length" {
+                                        length = val.trim().parse().unwrap();
+                                    } else if lower == "authorization" {
+                                        let raw = val.trim_end_matches(['\r', '\n']);
+                                        let raw = raw.strip_prefix(' ').unwrap_or(raw);
+                                        auth = Some(raw.to_string());
+                                    }
+                                }
+                            }
+                            let mut buf = vec![0; length];
+                            reader.read_exact(&mut buf).unwrap();
+                            let body: Value =
+                                serde_json::from_str(&String::from_utf8(buf).unwrap()).unwrap();
+                            t_captured.lock().unwrap().push(CloudCapture {
+                                line: line.trim_end().to_string(),
+                                auth,
+                                body,
+                            });
+                            if let Some((entered, release)) = gate.take() {
+                                let _sent = entered.send(());
+                                let _released = release.recv_timeout(PATIENCE);
+                            }
+                            let resp = responses.next().unwrap_or_else(|| {
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_string()
+                            });
+                            let _written = reader.into_inner().write_all(resp.as_bytes());
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                hits,
+                captured,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CloudStub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _joined = handle.join();
+            }
+        }
+    }
+
+    fn entry_json(dir: &TempDir) -> Value {
+        let text =
+            std::fs::read_to_string(dir.path().join("library/20261026-140309/entry.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn ollama_cloud_config_defaults_and_redacts_debug() {
+        const SECRET: &str = "synthetic-debug-secret-key";
+        let def = OllamaCloudConfig::default();
+        assert_eq!(def.url, OLLAMA_CLOUD_URL, "default cloud url");
+        assert!(def.api_key.is_none(), "default cloud key is None");
+        assert_eq!(def.clone(), def, "clone and equality");
+        let none_debug = format!("{def:?}");
+        assert!(none_debug.contains("None"), "None debug: {none_debug}");
+
+        let with_key = OllamaCloudConfig {
+            url: OLLAMA_CLOUD_URL.to_string(),
+            api_key: Some(SECRET.to_string()),
+        };
+        let debug = format!("{with_key:?}");
+        assert!(debug.contains("[REDACTED]"), "redacted debug: {debug}");
+        assert!(!debug.contains(SECRET), "secret redacted from debug");
+
+        let cfg = EngineConfig::new("/tmp/scriber-cloud-default-test");
+        assert!(
+            cfg.ollama_cloud.is_none(),
+            "EngineConfig::new leaves ollama_cloud None"
+        );
+    }
+
+    #[test]
+    fn ollama_cloud_cleanup_archives_cleaned_with_raw_and_bare_tag() {
+        const KEY: &str = "synthetic-cloud-clean-key";
+        let expected_auth = format!("Bearer {KEY}");
+        let fenced = "```json\n{\"replacements\":[{\"from\":\"vortak\",\"to\":\"Vortac\"}],\"learned\":[],\"transcript\":\"hello Vortac\"}\n```";
+        let stub = CloudStub::start(vec![chat_reply(fenced)], None);
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Vortac\n");
+        let fakes = Fakes {
+            transcriber: FakeTranscriber::answering(&[Ok("hello vortak")]),
+            ..cleaning(Ok("wrong local answer"))
+        };
+        let (engine, _rx) = fakes.open(EngineConfig {
+            ollama_cloud: Some(OllamaCloudConfig {
+                url: stub.url.clone(),
+                api_key: Some(KEY.to_string()),
+            }),
+            ..library_config(&dir)
+        });
+        let _recording = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE).unwrap(),
+            "hello Vortac",
+            "cloud cleaned transcript"
+        );
+        let state = engine.state();
+        assert_eq!(state.phase, Phase::Finished, "finished");
+        assert!(!state.post_processing, "post_processing cleared");
+        assert_eq!(
+            fakes.cleaner.calls.load(Ordering::SeqCst),
+            0,
+            "local cleaner not called"
+        );
+        assert_eq!(stub.hits(), 1, "one cloud request");
+        let captured = stub.captured.lock().unwrap();
+        assert_eq!(captured[0].line, "POST /api/chat HTTP/1.1", "chat path");
+        assert!(
+            captured[0].auth.as_deref() == Some(expected_auth.as_str()),
+            "bearer auth present and matches"
+        );
+        assert_eq!(
+            captured[0].body.get("model"),
+            Some(&json!("gemma4:31b")),
+            "bare tag sent to cloud"
+        );
+        assert!(
+            captured[0].body.get("keep_alive").is_none(),
+            "cloud omits keep_alive"
+        );
+        drop(captured);
+
+        let entry = entry_json(&dir);
+        assert_eq!(entry.get("cleanup"), Some(&json!("cleaned")), "CLEANED");
+        assert_eq!(
+            std::fs::read_to_string(
+                dir.path()
+                    .join("library/20261026-140309/transcript.raw.txt")
+            )
+            .unwrap(),
+            "hello vortak",
+            "original Whisper text archived"
+        );
+        let settings_text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!settings_text.contains(KEY), "key never persisted");
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn cleanup_routing_delegates_local_empty_and_cloud_default_models() {
+        const KEY: &str = "synthetic-default-cloud-key";
+        // 1. Unprefixed empty cleanup_model delegates raw "" unchanged to local adapter.
+        {
+            let stub = CloudStub::start(vec![], None);
+            let dir = TempDir::new().unwrap();
+            write(&dir, "settings.json", br#"{"cleanup":true}"#);
+            write(&dir, "vocabulary.txt", b"Zed\n");
+            let fakes = cleaning(Ok("Zed world"));
+            let (engine, _rx) = fakes.open(EngineConfig {
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: stub.url.clone(),
+                    api_key: Some("synthetic-unused-key".to_string()),
+                }),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "Zed world",
+                "local cleaned"
+            );
+            assert_eq!(
+                *fakes.cleaner.models.lock().unwrap(),
+                [""],
+                "raw empty model passed unchanged to local adapter"
+            );
+            assert_eq!(stub.hits(), 0, "cloud not called for local default");
+            let _report = engine.shutdown();
+        }
+
+        // 2. Empty stored cleanup_model with cloud summary_model default routes to cloud.
+        {
+            let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed world"}"#)], None);
+            let dir = TempDir::new().unwrap();
+            write(&dir, "settings.json", br#"{"cleanup":true}"#);
+            write(&dir, "vocabulary.txt", b"Zed\n");
+            let fakes = cleaning(Ok("should not run"));
+            let (engine, _rx) = fakes.open(EngineConfig {
+                summary_model: format!("{OLLAMA_CLOUD_PREFIX}gemma4:31b"),
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: stub.url.clone(),
+                    api_key: Some(KEY.to_string()),
+                }),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "Zed world",
+                "cloud default cleaned"
+            );
+            assert_eq!(
+                fakes.cleaner.calls.load(Ordering::SeqCst),
+                0,
+                "local adapter skipped for cloud default"
+            );
+            assert_eq!(stub.hits(), 1, "cloud hit once");
+            assert_eq!(
+                stub.captured.lock().unwrap()[0].body.get("model"),
+                Some(&json!("gemma4:31b")),
+                "bare tag from cloud default"
+            );
+            let _report = engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn cleanup_routing_uses_provider_saved_before_cleanup_job_runs() {
+        const KEY: &str = "synthetic-switch-cloud-key";
+        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed world"}"#)], None);
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"local:1"}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Zed\n");
+        let (transcriber, decode_gate) = FakeTranscriber::default().gated();
+        let (transcriber, decode_entered) = transcriber.entering();
+        let fakes = Fakes {
+            transcriber,
+            ..cleaning(Ok("local should not run"))
+        };
+        let (engine, _rx) = fakes.open(EngineConfig {
+            ollama_cloud: Some(OllamaCloudConfig {
+                url: stub.url.clone(),
+                api_key: Some(KEY.to_string()),
+            }),
+            ..library_config(&dir)
+        });
+        let _recording = engine.record().unwrap();
+        let _stopped = engine.stop().unwrap();
+        decode_entered.recv_timeout(PATIENCE).unwrap();
+        let _saved = engine
+            .set_settings(cleanup(
+                &engine,
+                true,
+                &format!("{OLLAMA_CLOUD_PREFIX}deepseek-v4.1-flash"),
+            ))
+            .unwrap();
+        decode_gate.send(()).unwrap();
+        assert_eq!(
+            engine.wait(PATIENCE).unwrap(),
+            "Zed world",
+            "routed to newly saved cloud provider"
+        );
+        assert_eq!(
+            fakes.cleaner.calls.load(Ordering::SeqCst),
+            0,
+            "old local provider not called"
+        );
+        assert_eq!(stub.hits(), 1, "new cloud provider called");
+        assert_eq!(
+            stub.captured.lock().unwrap()[0].body.get("model"),
+            Some(&json!("deepseek-v4.1-flash")),
+            "newly saved bare tag"
+        );
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn ollama_cloud_preflight_refusals_archive_failed_with_zero_calls() {
+        const SECRET: &str = "synthetic-refusal-secret-42";
+        enum Preflight {
+            MissingKey,
+            BlankInitialKey,
+            ClearedKey,
+            BlankSetterKey,
+            EmptyTag,
+            BlankTag,
+        }
+        for (label, case) in [
+            ("missing key", Preflight::MissingKey),
+            ("blank initial key", Preflight::BlankInitialKey),
+            ("cleared key", Preflight::ClearedKey),
+            ("blank setter key", Preflight::BlankSetterKey),
+            ("empty tag", Preflight::EmptyTag),
+            ("blank tag", Preflight::BlankTag),
+        ] {
+            let stub = CloudStub::start(vec![], None);
+            let dir = TempDir::new().unwrap();
+            let model = match case {
+                Preflight::EmptyTag => OLLAMA_CLOUD_PREFIX,
+                Preflight::BlankTag => "ollama-cloud:   ",
+                Preflight::MissingKey
+                | Preflight::BlankInitialKey
+                | Preflight::ClearedKey
+                | Preflight::BlankSetterKey => "ollama-cloud:gemma4:31b",
+            };
+            write(
+                &dir,
+                "settings.json",
+                format!(r#"{{"cleanup":true,"cleanup_model":"{model}"}}"#).as_bytes(),
+            );
+            let initial_key = match case {
+                Preflight::MissingKey => None,
+                Preflight::BlankInitialKey => Some("  \t ".to_string()),
+                Preflight::ClearedKey
+                | Preflight::BlankSetterKey
+                | Preflight::EmptyTag
+                | Preflight::BlankTag => Some(SECRET.to_string()),
+            };
+            let cloud_url = match case {
+                Preflight::BlankInitialKey => "   ".to_string(),
+                Preflight::MissingKey
+                | Preflight::ClearedKey
+                | Preflight::BlankSetterKey
+                | Preflight::EmptyTag
+                | Preflight::BlankTag => stub.url.clone(),
+            };
+            let fakes = cleaning(Ok("should not run"));
+            let (engine, _rx) = fakes.open(EngineConfig {
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: cloud_url,
+                    api_key: initial_key,
+                }),
+                ..library_config(&dir)
+            });
+            match case {
+                Preflight::ClearedKey => engine.set_ollama_cloud_key(None),
+                Preflight::BlankSetterKey => {
+                    engine.set_ollama_cloud_key(Some(" \r\n\t ".to_string()));
+                }
+                Preflight::MissingKey
+                | Preflight::BlankInitialKey
+                | Preflight::EmptyTag
+                | Preflight::BlankTag => {}
+            }
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "hello world",
+                "{label}: raw fallback"
+            );
+            let state = engine.state();
+            assert_eq!(state.phase, Phase::Finished, "{label}: Finished");
+            assert!(!state.post_processing, "{label}: postProcessing cleared");
+            assert_eq!(stub.hits(), 0, "{label}: zero cloud HTTP calls");
+            assert_eq!(
+                fakes.cleaner.calls.load(Ordering::SeqCst),
+                0,
+                "{label}: zero local cleaner calls"
+            );
+            let entry = entry_json(&dir);
+            assert_eq!(
+                entry.get("cleanup"),
+                Some(&json!("failed")),
+                "{label}: FAILED"
+            );
+            let reason = entry
+                .get("cleanup_error")
+                .and_then(Value::as_str)
+                .expect("cleanup_error present");
+            assert!(!reason.is_empty(), "{label}: non-empty reason");
+            assert!(!reason.contains(SECRET), "{label}: no secret in error");
+            let _report = engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn ollama_cloud_upstream_refusals_archive_failed_without_echoing_key() {
+        const SECRET: &str = "synthetic-refusal-secret-42";
+        let echoed_401 = format!(
+            "HTTP/1.1 401 Unauthorized\r\nX-Echo: {SECRET}\r\nContent-Length: {}\r\nConnection: close\r\n\r\nrejected {SECRET}",
+            format!("rejected {SECRET}").len()
+        );
+        let echoed_malformed = chat_reply(&format!("Sorry {SECRET}, I cannot comply."));
+        for (label, resp, want_reason) in [
+            ("http 401", echoed_401, "the server answered with HTTP 401"),
+            ("malformed reply", echoed_malformed, "the reply is not JSON"),
+        ] {
+            let stub = CloudStub::start(vec![resp], None);
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
+            );
+            let fakes = cleaning(Ok("should not run"));
+            let (engine, _rx) = fakes.open(EngineConfig {
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: stub.url.clone(),
+                    api_key: Some(SECRET.to_string()),
+                }),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "hello world",
+                "{label}: raw fallback"
+            );
+            let state = engine.state();
+            assert_eq!(state.phase, Phase::Finished, "{label}: Finished");
+            assert!(!state.post_processing, "{label}: postProcessing cleared");
+            assert_eq!(stub.hits(), 1, "{label}: one cloud attempt");
+            assert_eq!(
+                fakes.cleaner.calls.load(Ordering::SeqCst),
+                0,
+                "{label}: zero local calls"
+            );
+            let entry = entry_json(&dir);
+            assert_eq!(
+                entry.get("cleanup"),
+                Some(&json!("failed")),
+                "{label}: FAILED"
+            );
+            let reason = entry
+                .get("cleanup_error")
+                .and_then(Value::as_str)
+                .expect("cleanup_error present");
+            assert_eq!(reason, want_reason, "{label}: safe reason");
+            assert!(!reason.contains(SECRET), "{label}: no echoed key");
+            let _report = engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn set_ollama_cloud_key_rotates_while_http_is_gated() {
+        const KEY_1: &str = "synthetic-rotation-key-1";
+        const KEY_2: &str = "synthetic-rotation-key-2";
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let stub = CloudStub::start(
+            vec![
+                chat_reply(r#"{"transcript":"Zed first"}"#),
+                chat_reply(r#"{"transcript":"Zed second"}"#),
+            ],
+            Some((entered_tx, release_rx)),
+        );
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Zed\n");
+        let fakes = Fakes::with(FakeTranscriber::answering(&[
+            Ok("hello first"),
+            Ok("hello second"),
+        ]));
+        let (engine, _rx) = fakes.open(EngineConfig {
+            ollama_cloud: Some(OllamaCloudConfig {
+                url: stub.url.clone(),
+                api_key: Some(KEY_1.to_string()),
+            }),
+            ..library_config(&dir)
+        });
+
+        let _rec1 = engine.record().unwrap();
+        let _stop1 = engine.stop().unwrap();
+        entered_rx.recv_timeout(PATIENCE).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let engine_for_setter = engine.clone();
+        let setter_thread = thread::spawn(move || {
+            engine_for_setter.set_ollama_cloud_key(Some(KEY_2.to_string()));
+            let _sent = done_tx.send(());
+        });
+        done_rx.recv_timeout(PATIENCE).unwrap();
+        setter_thread.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            engine.wait(PATIENCE).unwrap(),
+            "Zed first",
+            "first request finishes"
+        );
+
+        let _rec2 = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE).unwrap(),
+            "Zed second",
+            "second request finishes"
+        );
+
+        let captured = stub.captured.lock().unwrap();
+        assert_eq!(captured.len(), 2, "two cloud requests");
+        let auth_1 = format!("Bearer {KEY_1}");
+        let auth_2 = format!("Bearer {KEY_2}");
+        assert!(
+            captured[0].auth.as_deref() == Some(auth_1.as_str()),
+            "in-flight request kept original key"
+        );
+        assert!(
+            captured[1].auth.as_deref() == Some(auth_2.as_str()),
+            "next request used rotated key"
+        );
+        drop(captured);
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn set_ollama_cloud_key_completes_inside_state_callback() {
+        const KEY_CB: &str = "synthetic-callback-key";
+        let dir = TempDir::new().unwrap();
+        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed callback"}"#)], None);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Zed\n");
+        let slot: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
+        let callback_ran = Arc::new(AtomicBool::new(false));
+        let slot_cb = Arc::clone(&slot);
+        let ran_cb = Arc::clone(&callback_ran);
+        let fakes = Fakes::with(FakeTranscriber::answering(&[Ok("hello callback")]));
+        let (rec, tr, dl, enc, sum, cln, warm) = (
+            fakes.recorder.clone(),
+            fakes.transcriber.clone(),
+            fakes.downloader.clone(),
+            fakes.encoder.clone(),
+            fakes.summarizer.clone(),
+            fakes.cleaner.clone(),
+            fakes.warmer.clone(),
+        );
+        let engine = Engine::with_adapters(
+            EngineConfig {
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: stub.url.clone(),
+                    api_key: None,
+                }),
+                ..library_config(&dir)
+            },
+            move |_level| scriber_engine::Adapters {
+                recorder: Box::new(rec),
+                transcriber: Box::new(tr),
+                downloader: Box::new(dl),
+                clock: Box::new(crate::common::FakeClock),
+                encoder: Box::new(enc),
+                summarizer: Box::new(sum),
+                cleaner: Box::new(cln),
+                warmer: Arc::new(warm),
+            },
+            Arc::new(move |ev| {
+                if let Event::State(s) = ev
+                    && s.phase == Phase::Recording
+                    && let Some(eng) = slot_cb.lock().unwrap().as_ref()
+                {
+                    eng.set_ollama_cloud_key(Some(KEY_CB.to_string()));
+                    ran_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+        );
+        *slot.lock().unwrap() = Some(engine.clone());
+        let (rec_done_tx, rec_done_rx) = mpsc::channel();
+        let eng_rec = engine.clone();
+        let rec_thread = thread::spawn(move || {
+            let _snap = eng_rec.record().unwrap();
+            let _sent = rec_done_tx.send(());
+        });
+        rec_done_rx.recv_timeout(PATIENCE).unwrap();
+        rec_thread.join().unwrap();
+        assert!(
+            callback_ran.load(Ordering::SeqCst),
+            "setter ran inside Event::State while session lock held"
+        );
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE).unwrap(),
+            "Zed callback",
+            "key set inside Event::State used for cleanup"
+        );
+        let auth_cb = format!("Bearer {KEY_CB}");
+        assert!(
+            stub.captured.lock().unwrap()[0].auth.as_deref() == Some(auth_cb.as_str()),
+            "callback-installed key reached cloud stub"
+        );
+        *slot.lock().unwrap() = None;
+        let _report = engine.shutdown();
     }
 
     #[test]
@@ -2819,6 +3485,110 @@ mod tests {
         );
         drop(gate);
         let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn cloud_and_empty_cleanup_models_schedule_no_warmer_calls_at_startup() {
+        // Explicit ollama-cloud:* model at startup.
+        let dir1 = TempDir::new().unwrap();
+        cleanup_on(&dir1, "ollama-cloud:gemma4:31b");
+        let fakes1 = Fakes::default();
+        let (engine1, _rx1) = fakes1.open(warm_config(&dir1, TICK));
+        thread::sleep(QUIET);
+        let _report1 = engine1.shutdown();
+        assert!(
+            fakes1.warmer.seen().is_empty(),
+            "cloud model schedules no warmer calls: {:?}",
+            fakes1.warmer.seen()
+        );
+
+        // Cloud default via summary_model with unset cleanup_model.
+        let dir2 = TempDir::new().unwrap();
+        write(&dir2, "settings.json", br#"{"cleanup":true}"#);
+        let fakes2 = Fakes::default();
+        let (engine2, _rx2) = fakes2.open(EngineConfig {
+            summary_model: "ollama-cloud:gemma4:31b".to_string(),
+            ..warm_config(&dir2, TICK)
+        });
+        thread::sleep(QUIET);
+        let _report2 = engine2.shutdown();
+        assert!(
+            fakes2.warmer.seen().is_empty(),
+            "cloud default schedules no warmer calls: {:?}",
+            fakes2.warmer.seen()
+        );
+
+        // Empty effective cleanup model (both stored cleanup_model and summary_model empty).
+        let dir3 = TempDir::new().unwrap();
+        write(&dir3, "settings.json", br#"{"cleanup":true}"#);
+        let fakes3 = Fakes::default();
+        let (engine3, _rx3) = fakes3.open(EngineConfig {
+            summary_model: String::new(),
+            ..warm_config(&dir3, TICK)
+        });
+        thread::sleep(QUIET);
+        let _report3 = engine3.shutdown();
+        assert!(
+            fakes3.warmer.seen().is_empty(),
+            "empty effective model schedules no warmer calls: {:?}",
+            fakes3.warmer.seen()
+        );
+    }
+
+    #[test]
+    fn switching_from_local_to_cloud_releases_local_model_without_cloud_calls() {
+        // Switching while idle releases local model immediately and makes no cloud calls.
+        let dir = TempDir::new().unwrap();
+        cleanup_on(&dir, "a:1");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(warm_config(&dir, Duration::from_secs(60)));
+        let _warmed = calls_until(&fakes.warmer, |c| !c.is_empty());
+        let _saved: Settings = engine
+            .set_settings(cleanup(&engine, true, "ollama-cloud:gemma4:31b"))
+            .unwrap();
+        let release = call("release", "a:1");
+        let seen = calls_until(&fakes.warmer, |c| c.contains(&release));
+        thread::sleep(QUIET);
+        assert_eq!(
+            fakes.warmer.seen(),
+            [call("warm", "a:1"), release.clone()],
+            "released local model once and made no cloud calls"
+        );
+        let _report1 = engine.shutdown();
+        assert_eq!(
+            fakes.warmer.seen(),
+            seen,
+            "shutdown sends nothing after cloud switch release"
+        );
+
+        // Switching mid-warm releases old local model as soon as warm returns, before renewal.
+        let dir2 = TempDir::new().unwrap();
+        cleanup_on(&dir2, "a:1");
+        let (warmer, gate) = FakeWarmer::default().gated_warm();
+        let fakes2 = Fakes {
+            warmer,
+            ..Fakes::default()
+        };
+        let (engine2, _rx2) = fakes2.open(warm_config(&dir2, TICK));
+        let _warming = calls_until(&fakes2.warmer, |c| !c.is_empty());
+        let _saved2: Settings = engine2
+            .set_settings(cleanup(&engine2, true, "ollama-cloud:gemma4:31b"))
+            .unwrap();
+        gate.send(()).unwrap();
+        let seen2 = calls_until(&fakes2.warmer, |c| c.contains(&release));
+        thread::sleep(QUIET);
+        assert_eq!(
+            seen2,
+            [call("warm", "a:1"), release.clone()],
+            "released immediately after active warm returned, before renewal"
+        );
+        assert_eq!(
+            fakes2.warmer.seen(),
+            [call("warm", "a:1"), release],
+            "no further local renewals or cloud warmer calls"
+        );
+        drop(gate);
+        let _report2 = engine2.shutdown();
     }
 
     #[test]

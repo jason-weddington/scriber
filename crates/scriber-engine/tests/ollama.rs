@@ -11,18 +11,22 @@ mod tests {
 
     use scriber_core::cleanup;
     use scriber_engine::{
-        CLEANUP_TIMEOUT, Cleaner as _, KEEP_ALIVE, KEEP_WARM_INTERVAL, Ollama, RELEASE_TIMEOUT,
-        SUMMARY_TIMEOUT, SYSTEM_PROMPT, Summarizer as _, TAGS_TIMEOUT, WARM_TIMEOUT, Warmer as _,
-        installed_models,
+        CLEANUP_TIMEOUT, Cleaner as _, KEEP_ALIVE, KEEP_WARM_INTERVAL, OLLAMA_CLOUD_PREFIX,
+        OLLAMA_CLOUD_URL, Ollama, RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, Summarizer as _,
+        TAGS_TIMEOUT, WARM_TIMEOUT, Warmer as _, installed_models, installed_models_with_auth,
     };
     use serde_json::{Value, json};
 
     /// A request as the stub read it: its request line and its body.
     type Request = (String, String);
 
-    /// Answers one request with `response` and hands the request over;
-    /// answers with the base URL.
-    fn serve(response: &str) -> (String, Receiver<Request>) {
+    /// A request as the stub read it, including the raw `Authorization` header
+    /// value when present.
+    type CapturedRequest = (String, Option<String>, String);
+
+    /// Answers one request with `response` and hands over its request line,
+    /// optional `Authorization` header, and body; answers with the base URL.
+    fn serve_captured(response: &str) -> (String, Receiver<CapturedRequest>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let response = response.to_string();
@@ -33,15 +37,22 @@ mod tests {
             let mut request_line = String::new();
             let _first = reader.read_line(&mut request_line).unwrap();
             let mut length = 0;
+            let mut authorization = None;
             loop {
                 let mut line = String::new();
                 let _header = reader.read_line(&mut line).unwrap();
                 if line == "\r\n" || line.is_empty() {
                     break;
                 }
-                let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap();
+                if let Some((name, value)) = line.split_once(':') {
+                    let lower = name.trim().to_ascii_lowercase();
+                    if lower == "content-length" {
+                        length = value.trim().parse().unwrap();
+                    } else if lower == "authorization" {
+                        let raw = value.trim_end_matches(['\r', '\n']);
+                        let raw = raw.strip_prefix(' ').unwrap_or(raw);
+                        authorization = Some(raw.to_string());
+                    }
                 }
             }
             let mut body = vec![0; length];
@@ -49,11 +60,25 @@ mod tests {
             reader.into_inner().write_all(response.as_bytes()).unwrap();
             tx.send((
                 request_line.trim_end().to_string(),
+                authorization,
                 String::from_utf8(body).unwrap(),
             ))
             .unwrap();
         });
         (base, rx)
+    }
+
+    /// Answers one request with `response` and hands the request over;
+    /// answers with the base URL.
+    fn serve(response: &str) -> (String, Receiver<Request>) {
+        let (base, rx) = serve_captured(response);
+        let (tx, out) = mpsc::channel();
+        let _forward = thread::spawn(move || {
+            if let Ok((line, _auth, body)) = rx.recv() {
+                let _sent = tx.send((line, body));
+            }
+        });
+        (base, out)
     }
 
     fn ok(body: &str) -> String {
@@ -626,5 +651,458 @@ mod tests {
             "the cap: {elapsed:?}"
         );
         assert!(elapsed < Duration::from_secs(5), "not the warm timeout");
+    }
+
+    #[test]
+    fn cloud_constants_are_pinned() {
+        assert_eq!(OLLAMA_CLOUD_URL, "https://ollama.com", "cloud url");
+        assert_eq!(OLLAMA_CLOUD_PREFIX, "ollama-cloud:", "cloud prefix");
+    }
+
+    #[test]
+    fn chat_bearer_auth_and_keep_alive_follow_constructor_and_key_presence() {
+        const KEY: &str = " synthetic-chat-key";
+        let expected_auth = format!("Bearer {KEY}");
+
+        // Local with_api_key sends Bearer (preserving exact bytes) and retains keep_alive.
+        {
+            let (base, rx) = serve_captured(&reply(r#"{"transcript":"ok"}"#));
+            let out = Ollama::with_api_key(&base, "m", CLEANUP_TIMEOUT, KEY)
+                .clean("", "S", "R")
+                .unwrap();
+            assert_eq!(out, cleanup::Reply::new("ok"), "with_api_key clean");
+            let (line, auth, raw_body) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(line, "POST /api/chat HTTP/1.1", "local auth path");
+            assert!(
+                auth.as_deref() == Some(expected_auth.as_str()),
+                "local with_api_key sends exact bearer header"
+            );
+            let body: Value = serde_json::from_str(&raw_body).unwrap();
+            assert_eq!(
+                body.get("keep_alive"),
+                Some(&json!(KEEP_ALIVE)),
+                "local with_api_key retains keep_alive"
+            );
+        }
+
+        // Blank or trim-empty key sends no Authorization header on local or cloud.
+        for blank in ["", "   \t\r\n "] {
+            {
+                let (local_base, local_rx) = serve_captured(&reply(r#"{"transcript":"ok"}"#));
+                let _local_out = Ollama::with_api_key(&local_base, "m", CLEANUP_TIMEOUT, blank)
+                    .clean("", "S", "R")
+                    .unwrap();
+                let (_line, auth, raw_body) =
+                    local_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(auth.is_none(), "local blank key omits Authorization header");
+                let body: Value = serde_json::from_str(&raw_body).unwrap();
+                assert_eq!(
+                    body.get("keep_alive"),
+                    Some(&json!(KEEP_ALIVE)),
+                    "local blank key retains keep_alive"
+                );
+            }
+            {
+                let (cloud_base, cloud_rx) = serve_captured(&reply(r#"{"transcript":"ok"}"#));
+                let _cloud_out =
+                    Ollama::cloud_with_url(&cloud_base, "gemma4:31b", CLEANUP_TIMEOUT, blank)
+                        .clean("", "S", "R")
+                        .unwrap();
+                let (_line, auth, raw_body) =
+                    cloud_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(auth.is_none(), "cloud blank key omits Authorization header");
+                let body: Value = serde_json::from_str(&raw_body).unwrap();
+                assert!(
+                    body.get("keep_alive").is_none(),
+                    "cloud omits keep_alive even without key"
+                );
+            }
+        }
+
+        // Cloud with nonblank key sends exact Bearer header, omits keep_alive, keeps schema/flags.
+        {
+            let (cloud_base, cloud_rx) = serve_captured(&reply(r#"{"transcript":"cleaned"}"#));
+            let out = Ollama::cloud_with_url(&cloud_base, "gemma4:31b", CLEANUP_TIMEOUT, KEY)
+                .clean("gemma4:31b", "SYS", "REQ")
+                .unwrap();
+            assert_eq!(out, cleanup::Reply::new("cleaned"), "cloud reply");
+            let (line, auth, raw_body) = cloud_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(line, "POST /api/chat HTTP/1.1", "cloud path");
+            assert!(
+                auth.as_deref() == Some(expected_auth.as_str()),
+                "cloud sends exact bearer header"
+            );
+            let body: Value = serde_json::from_str(&raw_body).unwrap();
+            assert!(body.get("keep_alive").is_none(), "cloud omits keep_alive");
+            assert_eq!(body.get("model"), Some(&json!("gemma4:31b")), "cloud model");
+            assert_eq!(body.get("stream"), Some(&json!(false)), "cloud stream");
+            assert_eq!(body.get("think"), Some(&json!(false)), "cloud think");
+            assert!(body.get("format").is_some(), "cloud keeps format schema");
+            assert_eq!(
+                body.get("messages"),
+                Some(&json!([
+                    {"role": "system", "content": "SYS"},
+                    {"role": "user", "content": "REQ"},
+                ])),
+                "cloud messages"
+            );
+        }
+
+        // Unauthenticated local new/with_timeout sends no Authorization header.
+        {
+            let (plain_base, plain_rx) = serve_captured(&ok(REPLY));
+            let _summary = Ollama::new(&plain_base, "m").summarize("", "x").unwrap();
+            let (_line, auth, _body) = plain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(auth.is_none(), "Ollama::new omits Authorization header");
+        }
+    }
+
+    #[test]
+    fn installed_models_with_auth_sends_bearer_only_when_nonblank() {
+        const KEY: &str = " synthetic-tags-key";
+        let expected_auth = format!("Bearer {KEY}");
+        let body = r#"{"models":[{"name":"z:1","capabilities":["completion"]},{"name":"a:1","capabilities":["completion"]},{"name":"a:1"},{"name":"nomic-embed:1"}]}"#;
+
+        {
+            let (base, rx) = serve_captured(&ok(body));
+            let models = installed_models_with_auth(&format!("{base}/"), Some(KEY)).unwrap();
+            assert_eq!(models, ["a:1", "z:1"], "filtered sorted deduped");
+            let (line, auth, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(line, "GET /api/tags HTTP/1.1", "tags path");
+            assert!(
+                auth.as_deref() == Some(expected_auth.as_str()),
+                "tags sends exact bearer header"
+            );
+        }
+
+        for absent in [None, Some(""), Some(" \t\r\n ")] {
+            let (base, rx) = serve_captured(&ok(body));
+            let models = installed_models_with_auth(&base, absent).unwrap();
+            assert_eq!(models, ["a:1", "z:1"], "no-auth tags list");
+            let (_line, auth, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(auth.is_none(), "absent or blank key omits Authorization");
+        }
+    }
+
+    #[test]
+    fn authenticated_chat_and_tags_errors_use_safe_categories_without_echoing_key() {
+        const SECRET: &str = "synthetic-echo-secret-999";
+        let echoed_401 = format!(
+            "HTTP/1.1 401 Unauthorized\r\nX-Echo: {SECRET}\r\nContent-Length: {}\r\nConnection: close\r\n\r\nrejected key {SECRET}",
+            format!("rejected key {SECRET}").len()
+        );
+        let echoed_non_json = ok(&format!("invalid payload echoing {SECRET}"));
+        let echoed_not_json_reply = reply(&format!("Sorry, key {SECRET} failed"));
+        let echoed_no_transcript = reply(&format!(r#"{{"error":"{SECRET}"}}"#));
+
+        // Authenticated cloud & local chat failures.
+        for use_cloud in [true, false] {
+            for (label, response, want) in [
+                ("status", &echoed_401, "the server answered with HTTP 401"),
+                (
+                    "invalid json",
+                    &echoed_non_json,
+                    "the server reply was not valid JSON",
+                ),
+                (
+                    "non-json reply",
+                    &echoed_not_json_reply,
+                    "the reply is not JSON",
+                ),
+                (
+                    "missing transcript",
+                    &echoed_no_transcript,
+                    "the reply has no transcript field",
+                ),
+            ] {
+                let (base, _rx) = serve_captured(response);
+                let client = if use_cloud {
+                    Ollama::cloud_with_url(&base, "m", CLEANUP_TIMEOUT, SECRET)
+                } else {
+                    Ollama::with_api_key(&base, "m", CLEANUP_TIMEOUT, SECRET)
+                };
+                let err = client.clean("", "S", "R").unwrap_err().0;
+                assert_eq!(err, want, "cloud={use_cloud} {label}");
+                assert!(
+                    !err.contains(SECRET),
+                    "cloud={use_cloud} {label}: hides key"
+                );
+            }
+        }
+
+        // Authenticated transport failure (connection refused).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let chat_err = Ollama::cloud_with_url(&closed, "m", CLEANUP_TIMEOUT, SECRET)
+            .clean("", "S", "R")
+            .unwrap_err()
+            .0;
+        assert_eq!(chat_err, "the request failed", "safe transport error");
+        assert!(!chat_err.contains(SECRET), "transport error hides key");
+
+        // Authenticated tags errors.
+        let missing_list = ok(&format!(r#"{{"note":"{SECRET}"}}"#));
+        for (label, response, want) in [
+            (
+                "tags status",
+                &echoed_401,
+                "the server answered with HTTP 401",
+            ),
+            (
+                "tags invalid json",
+                &echoed_non_json,
+                "the server reply was not valid JSON",
+            ),
+            ("tags no list", &missing_list, "the reply has no model list"),
+        ] {
+            let (base, _rx) = serve_captured(response);
+            let err = installed_models_with_auth(&base, Some(SECRET))
+                .unwrap_err()
+                .0;
+            assert_eq!(err, want, "{label}");
+            assert!(!err.contains(SECRET), "{label}: hides key");
+        }
+
+        let tags_err = installed_models_with_auth(&closed, Some(SECRET))
+            .unwrap_err()
+            .0;
+        assert_eq!(tags_err, "the request failed", "safe tags transport error");
+        assert!(!tags_err.contains(SECRET), "tags transport hides key");
+    }
+
+    #[test]
+    fn unauthenticated_chat_and_tags_preserve_raw_transport_and_json_diagnostics() {
+        let (chat_status_base, _rx1) = serve_captured(FAILED);
+        let chat_status_err = Ollama::new(&chat_status_base, "m")
+            .summarize("", "x")
+            .unwrap_err()
+            .0;
+        assert_ne!(
+            chat_status_err, "the server answered with HTTP 500",
+            "unauthenticated chat status preserves raw ureq diagnostic"
+        );
+        assert!(
+            chat_status_err.contains("500"),
+            "unauthenticated chat status mentions status code: {chat_status_err}"
+        );
+
+        let (chat_json_base, _rx2) = serve_captured(&ok("not json"));
+        let chat_json_err = Ollama::new(&chat_json_base, "m")
+            .summarize("", "x")
+            .unwrap_err()
+            .0;
+        assert_ne!(
+            chat_json_err, "the server reply was not valid JSON",
+            "unauthenticated chat json error preserves raw serde_json diagnostic"
+        );
+        assert!(
+            chat_json_err.contains("line 1"),
+            "unauthenticated chat json error carries parser position: {chat_json_err}"
+        );
+
+        let (tags_status_base, _rx3) = serve_captured(FAILED);
+        let tags_status_err = installed_models(&tags_status_base).unwrap_err().0;
+        assert_ne!(
+            tags_status_err, "the server answered with HTTP 500",
+            "unauthenticated tags status preserves raw ureq diagnostic"
+        );
+        assert!(
+            tags_status_err.contains("500"),
+            "unauthenticated tags status mentions status code: {tags_status_err}"
+        );
+
+        let (tags_json_base, _rx4) = serve_captured(&ok("not json"));
+        let tags_json_err = installed_models(&tags_json_base).unwrap_err().0;
+        assert_ne!(
+            tags_json_err, "the server reply was not valid JSON",
+            "unauthenticated tags json error preserves raw serde_json diagnostic"
+        );
+        assert!(
+            tags_json_err.contains("line 1"),
+            "unauthenticated tags json error carries parser position: {tags_json_err}"
+        );
+    }
+
+    fn cloud_cleaned(content: &str) -> Result<cleanup::Reply, String> {
+        let (base, _rx) = serve(&reply(content));
+        Ollama::cloud_with_url(&base, "gemma4:31b", CLEANUP_TIMEOUT, "synthetic-cloud-key")
+            .clean("", "S", "R")
+            .map_err(|e| e.0)
+    }
+
+    #[test]
+    fn fenced_json_is_accepted_on_cloud_and_rejected_locally() {
+        let fenced = "```json\n{\"transcript\":\"Fix the parser.\"}\n```";
+        assert_eq!(
+            cloud_cleaned(fenced),
+            Ok(cleanup::Reply::new("Fix the parser.")),
+            "cloud unwraps single json fence"
+        );
+        assert_eq!(
+            cleaned(fenced),
+            Err(format!("the reply is not JSON: {fenced}")),
+            "unauthenticated local rejects fenced payload with excerpt"
+        );
+        let (base, _rx) = serve(&reply(fenced));
+        let auth_local = Ollama::with_api_key(&base, "m", CLEANUP_TIMEOUT, "synthetic-local-key")
+            .clean("", "S", "R")
+            .map_err(|e| e.0);
+        assert_eq!(
+            auth_local,
+            Err("the reply is not JSON".to_string()),
+            "authenticated local rejects fenced payload with safe error"
+        );
+    }
+
+    #[test]
+    fn cloud_reply_field_accepts_bare_and_strict_single_fence_variants() {
+        for (label, payload) in [
+            ("bare json", r#"{"transcript":"ok"}"#),
+            (
+                "bare json outer whitespace",
+                "  \r\n{\"transcript\":\"ok\"}\n\t ",
+            ),
+            ("plain fence lf", "```\n{\"transcript\":\"ok\"}\n```"),
+            ("plain fence crlf", "```\r\n{\"transcript\":\"ok\"}\r\n```"),
+            ("json fence lf", "```json\n{\"transcript\":\"ok\"}\n```"),
+            (
+                "JSON fence uppercase",
+                "```JSON\n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "Json fence crlf",
+                "```Json\r\n{\"transcript\":\"ok\"}\r\n```",
+            ),
+            (
+                "outer whitespace around fence",
+                " \n\t```json\n{\"transcript\":\"ok\"}\n```\r\n ",
+            ),
+            (
+                "after think then fence",
+                "<think>checking</think>\n\n```json\n{\"transcript\":\"ok\"}\n```",
+            ),
+        ] {
+            assert_eq!(
+                cloud_cleaned(payload),
+                Ok(cleanup::Reply::new("ok")),
+                "{label}"
+            );
+        }
+
+        let full_fenced = "```json\n{\"replacements\":[{\"from\":\"Clawed\",\"to\":\"Claude\"}],\"learned\":[\"Claude\"],\"transcript\":\"Ask Claude\"}\n```";
+        assert_eq!(
+            cloud_cleaned(full_fenced),
+            Ok(cleanup::Reply {
+                replacements: vec![cleanup::Replacement {
+                    from: "Clawed".to_string(),
+                    to: "Claude".to_string(),
+                }],
+                learned: vec!["Claude".to_string()],
+                transcript: "Ask Claude".to_string(),
+            }),
+            "cloud fenced reply preserves replacements and learned arrays"
+        );
+    }
+
+    #[test]
+    fn cloud_reply_field_rejects_prose_malformed_fences_and_bad_json() {
+        for (label, payload) in [
+            (
+                "space before json tag",
+                "``` json\n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "trailing space on tag",
+                "```json \n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "space after opening ticks",
+                "``` \n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "four opening backticks",
+                "````json\n{\"transcript\":\"ok\"}\n```",
+            ),
+            ("single line fence", "```json{\"transcript\":\"ok\"}```"),
+            (
+                "bare cr after open",
+                "```json\r{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "double cr before lf",
+                "```json\r\r\n{\"transcript\":\"ok\"}\n```",
+            ),
+            ("unknown tag yaml", "```yaml\n{\"transcript\":\"ok\"}\n```"),
+            (
+                "unknown tag jsonc",
+                "```jsonc\n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "closing on same line",
+                "```json\n{\"transcript\":\"ok\"}```",
+            ),
+            (
+                "indented closing fence",
+                "```json\n{\"transcript\":\"ok\"}\n  ```",
+            ),
+            (
+                "four closing backticks",
+                "```json\n{\"transcript\":\"ok\"}\n````",
+            ),
+            (
+                "trailing text on closing line",
+                "```json\n{\"transcript\":\"ok\"}\n``` done",
+            ),
+            (
+                "leading cr on closing line",
+                "```json\n{\"transcript\":\"ok\"}\n\r```",
+            ),
+            ("empty fence", "```json\n```"),
+            (
+                "leading prose",
+                "Here is the JSON:\n```json\n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "trailing prose",
+                "```json\n{\"transcript\":\"ok\"}\n```\nDone.",
+            ),
+            (
+                "prose after think before fence",
+                "<think>ok</think>\nSure:\n```json\n{\"transcript\":\"ok\"}\n```",
+            ),
+            (
+                "multiple fences",
+                "```json\n{\"transcript\":\"a\"}\n```\n```json\n{\"transcript\":\"b\"}\n```",
+            ),
+            (
+                "inner triple backticks",
+                "```json\n{\"transcript\":\"a ``` b\"}\n```",
+            ),
+            ("invalid json inside fence", "```json\nnot json\n```"),
+        ] {
+            assert_eq!(
+                cloud_cleaned(payload),
+                Err("the reply is not JSON".to_string()),
+                "{label}"
+            );
+        }
+
+        for (label, payload) in [
+            ("array in fence", "```json\n[\"x\"]\n```"),
+            ("string in fence", "```json\n\"hello\"\n```"),
+            ("number in fence", "```json\n42\n```"),
+            ("null in fence", "```json\nnull\n```"),
+            ("empty object in fence", "```json\n{}\n```"),
+            ("wrong key in fence", "```json\n{\"text\":\"x\"}\n```"),
+            ("non-string transcript", "```json\n{\"transcript\":3}\n```"),
+            ("null transcript", "```json\n{\"transcript\":null}\n```"),
+        ] {
+            assert_eq!(
+                cloud_cleaned(payload),
+                Err("the reply has no transcript field".to_string()),
+                "{label}"
+            );
+        }
     }
 }
