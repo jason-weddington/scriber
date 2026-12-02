@@ -14,7 +14,8 @@ mod tests {
 
     use scriber_core::model::{
         Action, Change, ChangeKind, Changes, Download, EntryEdit, EntryExport, EntryRename,
-        EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
+        EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot, TermAdd,
+        TermList, TermRemove, VocabularyTerm, VocabularyView,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -63,6 +64,7 @@ mod tests {
                 post_processing: true,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             },
         );
     }
@@ -110,8 +112,70 @@ mod tests {
                         },
                     ],
                 }),
+                vocabulary_view: Some(VocabularyView {
+                    vocabulary: vec![
+                        VocabularyTerm {
+                            term: "Tauri".to_string(),
+                            spoken: None,
+                        },
+                        VocabularyTerm {
+                            term: "SQL".to_string(),
+                            spoken: Some("sequel".to_string()),
+                        },
+                    ],
+                    learned: vec!["tightbeam".to_string()],
+                }),
             },
         );
+    }
+
+    #[test]
+    fn term_edits() {
+        round_trip(
+            "termAdd",
+            &TermAdd {
+                list: TermList::Vocabulary,
+                term: "SQL".to_string(),
+                spoken: "sequel".to_string(),
+            },
+        );
+        round_trip(
+            "termRemove",
+            &TermRemove {
+                list: TermList::Learned,
+                term: "tightbeam".to_string(),
+            },
+        );
+        let (extra, missing) = altered("termAdd", "spoken");
+        assert!(serde_json::from_value::<TermAdd>(extra).is_err(), "extra");
+        assert!(
+            serde_json::from_value::<TermAdd>(missing).is_err(),
+            "spoken is required"
+        );
+        let (extra_term, missing_term) = altered("termRemove", "term");
+        assert!(
+            serde_json::from_value::<TermRemove>(extra_term).is_err(),
+            "extra"
+        );
+        assert!(
+            serde_json::from_value::<TermRemove>(missing_term).is_err(),
+            "missing"
+        );
+        let mut view = fixture("snapshot");
+        let terms = view.pointer_mut("/vocabularyView/vocabulary/0").unwrap();
+        let _: Option<Value> = terms.as_object_mut().unwrap().remove("spoken");
+        let read: Snapshot = serde_json::from_value(view).unwrap();
+        assert_eq!(
+            read.vocabulary_view.unwrap().vocabulary[0].spoken,
+            None,
+            "a missing spoken reads as none"
+        );
+        assert!(
+            serde_json::from_value::<TermList>(json!("glossary")).is_err(),
+            "two lists"
+        );
+        assert_eq!(TermList::Vocabulary.to_string(), "vocabulary");
+        assert_eq!(TermList::Learned.to_string(), "learned vocabulary");
     }
 
     #[test]
@@ -142,6 +206,7 @@ mod tests {
                 post_processing: false,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             },
         );
         round_trip(
@@ -168,6 +233,7 @@ mod tests {
                 post_processing: false,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             },
         );
         round_trip(
@@ -191,6 +257,7 @@ mod tests {
                 post_processing: false,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             },
         );
     }
@@ -515,6 +582,11 @@ mod tests {
             (Action::CleanEntry, "cleanEntry"),
             (Action::TranscribeEntry, "transcribeEntry"),
             (Action::ShowChanges, "showChanges"),
+            (Action::OpenVocabulary, "openVocabulary"),
+            (Action::CloseVocabulary, "closeVocabulary"),
+            (Action::AddTerm, "addTerm"),
+            (Action::RemoveTerm, "removeTerm"),
+            (Action::PromoteTerm, "promoteTerm"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(

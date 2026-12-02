@@ -28,6 +28,8 @@
 //! separators, acronyms and words no word list knows), and [`shortcuts`]
 //! writes spoken keyboard shortcuts as Mac glyphs in the finished transcript.
 //! [`diff`] shows the word-level changes from Whisper's text to a transcript.
+//! [`vocabulary_edit`] holds the vocabulary editor's rules for adding and
+//! removing terms in the glossary and the learned list.
 
 pub mod app_terms;
 pub mod audio;
@@ -48,3 +50,4 @@ pub mod store;
 pub mod sync;
 pub mod transcript;
 pub mod vocabulary;
+pub mod vocabulary_edit;

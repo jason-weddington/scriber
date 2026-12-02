@@ -53,7 +53,12 @@
     settingsGet,
     settingsSet,
     showChanges,
+    termAdd,
+    termPromote,
+    termRemove,
+    vocabularyHide,
     vocabularyOpen,
+    vocabularyShow,
     WebCopyError,
     windowFullscreen,
     type WebAttemptFailureCode,
@@ -106,7 +111,8 @@
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
   import TrashIcon from './lib/TrashIcon.svelte';
-  import type { Action, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
+  import VocabularyEditor from './lib/VocabularyEditor.svelte';
+  import type { Action, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -143,6 +149,11 @@
   let settingsButton = $state<HTMLButtonElement>();
   let settingsFromPointer = false;
   let settingsError = $state<string | null>(null);
+  // The vocabulary editor: which list it shows (null while closed), whether an
+  // edit is in flight, and the core's last refusal or disk error.
+  let termList = $state<TermList | null>(null);
+  let termBusy = $state(false);
+  let termError = $state<string | null>(null);
   let settingsLoaded = $state(!isWebBackend());
   // The installed Ollama models, listed each time Settings opens; null while
   // the listing is in flight.
@@ -606,6 +617,48 @@
     vocabularyOpen().catch((e: unknown) => {
       settingsError = errorText(e);
     });
+  }
+
+  /** Manage…: the editor opens on `list` and the core puts both lists in the snapshot (vocabularyView). */
+  async function manageVocabulary(list: TermList): Promise<void> {
+    termError = null;
+    termList = list;
+    await editTerms(vocabularyShow);
+  }
+
+  /** The editor closed: the core drops the lists; a failure is the Settings alert. */
+  function vocabularyClosed(): void {
+    termList = null;
+    vocabularyHide().then(accept, (e: unknown) => {
+      settingsError = errorText(e);
+    });
+  }
+
+  /** Runs one editor call: the snapshot it answers, or its error in the editor's status row. */
+  async function editTerms(call: () => Promise<Snapshot>): Promise<boolean> {
+    termBusy = true;
+    try {
+      accept(await call());
+      termError = null;
+      return true;
+    } catch (e) {
+      termError = errorText(e);
+      return false;
+    } finally {
+      termBusy = false;
+    }
+  }
+
+  async function addTerm(list: TermList, term: string, spoken: string): Promise<boolean> {
+    return editTerms(() => termAdd(list, term, spoken));
+  }
+
+  function removeTerm(list: TermList, term: string): void {
+    void editTerms(() => termRemove(list, term));
+  }
+
+  function promoteTerm(term: string): void {
+    void editTerms(() => termPromote(term));
   }
 
   /** Browse…: the open panel picks another learned list, which is saved at once. */
@@ -1988,6 +2041,7 @@
     onopenvocabulary={openVocabulary}
     onbrowselearned={browseLearnedVocabulary}
     onopenlearned={openLearnedVocabulary}
+    onmanage={manageVocabulary}
     onbrowsemodel={browseModelFolder}
     onsilencesplit={setSilenceSplit}
     ontrashafter={setTrashAfter}
@@ -1995,6 +2049,17 @@
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
     onclose={settingsClosed}
+  />
+
+  <VocabularyEditor
+    list={termList}
+    view={snapshot?.vocabularyView ?? null}
+    busy={termBusy}
+    error={termError}
+    onadd={addTerm}
+    onremove={removeTerm}
+    onpromote={promoteTerm}
+    onclose={vocabularyClosed}
   />
 
   <ConfirmDiscard

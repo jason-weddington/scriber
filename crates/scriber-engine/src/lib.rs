@@ -1022,7 +1022,12 @@ impl Engine {
             | Action::RevealEntry
             | Action::EditEntry
             | Action::CleanEntry
-            | Action::ShowChanges => {}
+            | Action::ShowChanges
+            | Action::OpenVocabulary
+            | Action::CloseVocabulary
+            | Action::AddTerm
+            | Action::RemoveTerm
+            | Action::PromoteTerm => {}
         }
         Ok(())
     }

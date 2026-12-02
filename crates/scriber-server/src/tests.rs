@@ -1299,6 +1299,11 @@ fn bridge_action_names_are_pinned() {
         (Action::CleanEntry, "cleanEntry"),
         (Action::TranscribeEntry, "transcribeEntry"),
         (Action::ShowChanges, "showChanges"),
+        (Action::OpenVocabulary, "openVocabulary"),
+        (Action::CloseVocabulary, "closeVocabulary"),
+        (Action::AddTerm, "addTerm"),
+        (Action::RemoveTerm, "removeTerm"),
+        (Action::PromoteTerm, "promoteTerm"),
     ] {
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -1548,6 +1553,19 @@ async fn rpc_fixed_values_unavailable_and_real_library() {
             json!({ "id": entry_id, "path": export_path.to_str().unwrap() }).to_string(),
         ),
         (66, "revealEntry", entry_id.clone()),
+        (67, "openVocabulary", String::new()),
+        (68, "closeVocabulary", String::new()),
+        (
+            69,
+            "addTerm",
+            json!({ "list": "vocabulary", "term": "Zed", "spoken": "" }).to_string(),
+        ),
+        (
+            70,
+            "removeTerm",
+            json!({ "list": "learned", "term": "Zed" }).to_string(),
+        ),
+        (71, "promoteTerm", "Zed".to_string()),
     ] {
         let (rep, _) = client
             .call(
@@ -1821,6 +1839,7 @@ impl ServerHooks for BootstrapHook {
                 post_processing: false,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             };
             hub.publish(Event::Level(0.42));
             hub.publish(Event::Level(0.43));
@@ -2955,11 +2974,25 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::CleanEntry, "cleanEntry"),
         (Action::TranscribeEntry, "transcribeEntry"),
         (Action::ShowChanges, "showChanges"),
+        (Action::OpenVocabulary, "openVocabulary"),
+        (Action::CloseVocabulary, "closeVocabulary"),
+        (Action::AddTerm, "addTerm"),
+        (Action::RemoveTerm, "removeTerm"),
+        (Action::PromoteTerm, "promoteTerm"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
         assert_eq!(
             host_only(action),
-            matches!(action, Action::ExportEntry | Action::RevealEntry),
+            matches!(
+                action,
+                Action::ExportEntry
+                    | Action::RevealEntry
+                    | Action::OpenVocabulary
+                    | Action::CloseVocabulary
+                    | Action::AddTerm
+                    | Action::RemoveTerm
+                    | Action::PromoteTerm
+            ),
             "host_only {want}"
         );
     }

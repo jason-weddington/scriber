@@ -557,6 +557,11 @@ mod tests {
             (Action::CleanEntry, "clean up the recording again"),
             (Action::TranscribeEntry, "transcribe the recording again"),
             (Action::ShowChanges, "show the changes"),
+            (Action::OpenVocabulary, "open the vocabulary"),
+            (Action::CloseVocabulary, "close the vocabulary"),
+            (Action::AddTerm, "add the term"),
+            (Action::RemoveTerm, "remove the term"),
+            (Action::PromoteTerm, "move the term to the vocabulary"),
         ] {
             assert_eq!(action.to_string(), name, "{action:?} name");
         }

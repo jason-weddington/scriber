@@ -918,7 +918,13 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 /// to or show something on the server's machine, not the browser's.
 pub(crate) fn host_only(action: Action) -> bool {
     match action {
-        Action::ExportEntry | Action::RevealEntry => true,
+        Action::ExportEntry
+        | Action::RevealEntry
+        | Action::OpenVocabulary
+        | Action::CloseVocabulary
+        | Action::AddTerm
+        | Action::RemoveTerm
+        | Action::PromoteTerm => true,
         Action::New
         | Action::Record
         | Action::Pause
@@ -968,6 +974,11 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::CleanEntry => "cleanEntry",
         Action::TranscribeEntry => "transcribeEntry",
         Action::ShowChanges => "showChanges",
+        Action::OpenVocabulary => "openVocabulary",
+        Action::CloseVocabulary => "closeVocabulary",
+        Action::AddTerm => "addTerm",
+        Action::RemoveTerm => "removeTerm",
+        Action::PromoteTerm => "promoteTerm",
     }
 }
 

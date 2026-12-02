@@ -5,7 +5,9 @@
   // downloaded and read, so apps can share one copy), each shown as its name,
   // the full path as tooltip and accessible description, with
   // Browse… on all three, Open in Text Editor on the two text files (which
-  // creates it empty when missing); then the
+  // creates it empty when missing), and under each text file a Manage…
+  // button that opens the in-app vocabulary editor (VocabularyEditor) on that
+  // list; then the
   // silence split, "Split into parts at a pause" (Off, 1.5 s, 2.5 s or 4 s; a
   // saved value outside those four is shown first, so it is never lost); then
   // "Move recordings to the Trash after" (Off, 30 days, 90 days or 1 year),
@@ -28,7 +30,7 @@
   import { untrack } from 'svelte';
 
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs, TRASH_AFTER } from './format';
-  import type { Settings } from './types';
+  import type { Settings, TermList } from './types';
 
   interface Props {
     settings: Settings;
@@ -51,6 +53,7 @@
     onopenvocabulary: () => void;
     onbrowselearned: () => void;
     onopenlearned: () => void;
+    onmanage: (list: TermList) => void;
     onbrowsemodel: () => void;
     onsilencesplit: (ms: number) => void;
     ontrashafter: (days: number) => void;
@@ -81,6 +84,7 @@
     onopenvocabulary,
     onbrowselearned,
     onopenlearned,
+    onmanage,
     onbrowsemodel,
     onsilencesplit,
     ontrashafter,
@@ -205,6 +209,9 @@
         <button type="button" onclick={onbrowse}>Browse…</button>
         <button type="button" onclick={onopenvocabulary}>Open in Text Editor</button>
       </div>
+      <div class="row">
+        <button type="button" aria-haspopup="dialog" onclick={() => { onmanage('vocabulary'); }}>Manage vocabulary…</button>
+      </div>
     </div>
     <div class="vocabulary" role="group" aria-label="Learned vocabulary file">
       <span class="caption" aria-hidden="true">Learned vocabulary file</span>
@@ -212,6 +219,9 @@
         <input readonly aria-label="Learned vocabulary file" value={fileName(settings.learnedVocabulary)} title={settings.learnedVocabulary} />
         <button type="button" onclick={onbrowselearned}>Browse…</button>
         <button type="button" onclick={onopenlearned}>Open in Text Editor</button>
+      </div>
+      <div class="row">
+        <button type="button" aria-haspopup="dialog" onclick={() => { onmanage('learned'); }}>Manage learned vocabulary…</button>
       </div>
     </div>
     <div class="vocabulary" role="group" aria-label="Speech model folder">

@@ -2791,6 +2791,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('group', { name: 'Vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Learned vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: /^Manage .*vocabulary…$/ }), 'no vocabulary editor over the web').toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Toggle dictation shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Pause shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toHaveCount(0);

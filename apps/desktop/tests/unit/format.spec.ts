@@ -74,6 +74,7 @@ const base: Snapshot = {
   postProcessing: false,
   entryStatus: null,
   changes: null,
+  vocabularyView: null,
 };
 
 test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {

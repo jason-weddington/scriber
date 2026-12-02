@@ -139,6 +139,7 @@ export function makeDefaultSnapshot() {
     postProcessing: false,
     entryStatus: null,
     changes: null,
+    vocabularyView: null,
   };
 }
 

@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
+import type { Action, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -508,6 +508,16 @@ export function renameRequest(id: string, name: string): string {
 /** `editEntry`'s text: an EntryEdit as JSON. */
 export function editRequest(id: string, text: string): string {
   return JSON.stringify({ id, text } satisfies EntryEdit);
+}
+
+/** `addTerm`'s text: a TermAdd as JSON. */
+export function termAddRequest(list: TermList, term: string, spoken: string): string {
+  return JSON.stringify({ list, term, spoken } satisfies TermAdd);
+}
+
+/** `removeTerm`'s text: a TermRemove as JSON. */
+export function termRemoveRequest(list: TermList, term: string): string {
+  return JSON.stringify({ list, term } satisfies TermRemove);
 }
 
 /** `showChanges`'s text for the finished session's changes (an entry's are asked for by its id). */

@@ -130,6 +130,11 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   cleanEntry: 'clean up the recording again',
   transcribeEntry: 'transcribe the recording again',
   showChanges: 'show the changes',
+  openVocabulary: 'open the vocabulary',
+  closeVocabulary: 'close the vocabulary',
+  addTerm: 'add the term',
+  removeTerm: 'remove the term',
+  promoteTerm: 'move the term to the vocabulary',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */

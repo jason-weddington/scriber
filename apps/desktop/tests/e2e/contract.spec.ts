@@ -104,6 +104,11 @@ const CALLS: Call[] = [
   { fn: 'libraryTranscribeAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'transcribeEntry', text: '20261026-140309' } },
   { fn: 'showChanges', args: ['session'], command: 'dictation_act', sent: { action: 'showChanges', text: 'session' } },
   { fn: 'showChanges', args: [''], command: 'dictation_act', sent: { action: 'showChanges', text: '' } },
+  { fn: 'vocabularyShow', args: [], command: 'dictation_act', sent: { action: 'openVocabulary', text: '' } },
+  { fn: 'vocabularyHide', args: [], command: 'dictation_act', sent: { action: 'closeVocabulary', text: '' } },
+  { fn: 'termAdd', args: ['vocabulary', 'SQL', 'sequel'], command: 'dictation_act', sent: { action: 'addTerm', text: '{"list":"vocabulary","term":"SQL","spoken":"sequel"}' } },
+  { fn: 'termRemove', args: ['learned', 'tightbeam'], command: 'dictation_act', sent: { action: 'removeTerm', text: '{"list":"learned","term":"tightbeam"}' } },
+  { fn: 'termPromote', args: ['tightbeam'], command: 'dictation_act', sent: { action: 'promoteTerm', text: 'tightbeam' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
@@ -136,6 +141,7 @@ const SNAPSHOT = {
   postProcessing: false,
   entryStatus: null,
   changes: null,
+  vocabularyView: null,
 };
 
 test.describe('bridge.ts against the Rust command signatures', () => {

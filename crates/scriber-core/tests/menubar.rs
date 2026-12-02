@@ -90,6 +90,7 @@ mod tests {
             post_processing: false,
             entry_status: None,
             changes: None,
+            vocabulary_view: None,
         }
     }
 

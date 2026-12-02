@@ -463,6 +463,43 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('the vocabulary editor open', async ({ page }) => {
+      await open(page, { terms: 'some' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('button', { name: 'Manage vocabulary…' }).click();
+      await expect(page.getByRole('dialog', { name: 'Vocabulary', exact: true }).getByRole('listitem')).toHaveCount(3);
+      await page.getByRole('button', { name: 'Remove SQL' }).focus();
+      await expectNoViolations(page);
+    });
+
+    test('the learned vocabulary editor open', async ({ page }) => {
+      await open(page, { terms: 'some' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('button', { name: 'Manage learned vocabulary…' }).click();
+      await expect(page.getByRole('button', { name: 'Move to vocabulary: tightbeam' })).toBeVisible();
+      await page.getByRole('listitem').first().hover();
+      await expectNoViolations(page);
+    });
+
+    test('the vocabulary editor with a filter that matches nothing', async ({ page }) => {
+      await open(page, { terms: 'some' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('button', { name: 'Manage vocabulary…' }).click();
+      await page.getByRole('textbox', { name: 'Filter terms' }).fill('zzz');
+      await expect(page.getByText('No terms match “zzz”.')).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('the vocabulary editor with an error', async ({ page }) => {
+      await open(page, { terms: 'some' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('button', { name: 'Manage vocabulary…' }).click();
+      await page.getByRole('textbox', { name: 'New term' }).fill('tauri');
+      await page.getByRole('button', { name: 'Add term' }).click();
+      await expect(page.getByRole('dialog', { name: 'Vocabulary', exact: true }).getByRole('alert')).toHaveText('That term is already in the vocabulary.');
+      await expectNoViolations(page);
+    });
+
     test('the settings modal listing the models', async ({ page }) => {
       await open(page, { hold: 'ollama_models' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();

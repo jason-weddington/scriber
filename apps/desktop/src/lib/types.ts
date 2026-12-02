@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -48,6 +48,37 @@ export interface Snapshot {
   entryStatus: EntryStatus | null;
   /** The changes `showChanges` asked for, kept up to date as the texts change; null when none are asked for. */
   changes: Changes | null;
+  /** The vocabulary editor's two lists while `openVocabulary` has it open, read again after every action; null when closed (memory only). */
+  vocabularyView: VocabularyView | null;
+}
+
+/** The glossary's terms in file order and the learned list's, newest first, as the vocabulary editor shows them. */
+export interface VocabularyView {
+  vocabulary: VocabularyTerm[];
+  learned: string[];
+}
+
+/** One glossary term: a line `TERM`, or `TERM (spoken: WORDS)`. */
+export interface VocabularyTerm {
+  term: string;
+  /** How the speaker says it, when the line gives a spoken form. */
+  spoken: string | null;
+}
+
+/** Which word list a term edit is for: the glossary file or the learned list. */
+export type TermList = 'vocabulary' | 'learned';
+
+/** `addTerm`'s text, as JSON: the list, the term as typed and its spoken form ('' for none, always '' for the learned list). */
+export interface TermAdd {
+  list: TermList;
+  term: string;
+  spoken: string;
+}
+
+/** `removeTerm`'s text, as JSON: the list and the term as the editor lists it. */
+export interface TermRemove {
+  list: TermList;
+  term: string;
 }
 
 /** What an edit or a redo (`cleanEntry`, `transcribeEntry`) did, or is doing, to one library entry. */

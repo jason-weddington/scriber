@@ -34,9 +34,9 @@ import {
   type WebConnectionConfig,
   type WebUiState,
 } from './bridge-web';
-import { editRequest, exportFileName, exportRequest, renameRequest } from './format';
+import { editRequest, exportFileName, exportRequest, renameRequest, termAddRequest, termRemoveRequest } from './format';
 import { Mock } from './mock';
-import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './types';
+import type { Action, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './types';
 
 export { INITIAL_WEB_UI_STATE, projectWebSnapshot, WebCopyError };
 export type {
@@ -253,6 +253,31 @@ export async function libraryTranscribeAgain(id: string): Promise<Snapshot> {
 /** Show changes: `dictation_act` with `showChanges` and an entry's id, `session` (SESSION_CHANGES) or '' for none; the snapshot's changes then follow the texts. */
 export async function showChanges(target: string): Promise<Snapshot> {
   return act('showChanges', target);
+}
+
+/** Manage vocabulary…: `dictation_act` with `openVocabulary`; the snapshot's vocabularyView then carries both lists, read again after every action, until vocabularyHide. */
+export async function vocabularyShow(): Promise<Snapshot> {
+  return act('openVocabulary');
+}
+
+/** The vocabulary editor closed: `dictation_act` with `closeVocabulary`; the snapshot's vocabularyView is null again. */
+export async function vocabularyHide(): Promise<Snapshot> {
+  return act('closeVocabulary');
+}
+
+/** Add term: `dictation_act` with `addTerm` and a TermAdd as JSON; the core checks it, appends the line (or puts a learned term first) and writes the file atomically. */
+export async function termAdd(list: TermList, term: string, spoken: string): Promise<Snapshot> {
+  return act('addTerm', termAddRequest(list, term, spoken));
+}
+
+/** Remove: `dictation_act` with `removeTerm` and a TermRemove as JSON; only that term's line leaves the file. */
+export async function termRemove(list: TermList, term: string): Promise<Snapshot> {
+  return act('removeTerm', termRemoveRequest(list, term));
+}
+
+/** Move to vocabulary: `dictation_act` with `promoteTerm` and the learned term; it joins the glossary and leaves the learned list. */
+export async function termPromote(term: string): Promise<Snapshot> {
+  return act('promoteTerm', term);
 }
 
 /** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */

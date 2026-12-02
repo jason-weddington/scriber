@@ -212,6 +212,7 @@ mod tests {
                 post_processing: false,
                 entry_status: None,
                 changes: None,
+                vocabulary_view: None,
             },
             "idle"
         );
@@ -5156,7 +5157,12 @@ mod tests {
             | Action::EditEntry
             | Action::CleanEntry
             | Action::TranscribeEntry
-            | Action::ShowChanges => Phase::Idle,
+            | Action::ShowChanges
+            | Action::OpenVocabulary
+            | Action::CloseVocabulary
+            | Action::AddTerm
+            | Action::RemoveTerm
+            | Action::PromoteTerm => Phase::Idle,
         }
     }
 

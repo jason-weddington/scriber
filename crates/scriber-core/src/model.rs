@@ -111,6 +111,23 @@ pub enum Action {
     /// the action's text is an entry's id, `session` for the finished
     /// session, or `""` for none. Legal in every phase.
     ShowChanges,
+    /// Show the vocabulary editor: [`Snapshot::vocabulary_view`] carries the
+    /// glossary's and the learned list's terms, read again after every
+    /// action and job outcome, until [`Action::CloseVocabulary`]. Legal in
+    /// every phase.
+    OpenVocabulary,
+    /// Hide the vocabulary editor: [`Snapshot::vocabulary_view`] is `None`
+    /// again. Legal in every phase.
+    CloseVocabulary,
+    /// Add a term to the glossary or the learned list: the action's text is
+    /// a [`TermAdd`] as JSON. Legal in every phase.
+    AddTerm,
+    /// Remove a term from the glossary or the learned list: the action's
+    /// text is a [`TermRemove`] as JSON. Legal in every phase.
+    RemoveTerm,
+    /// Move the learned term that is the action's text into the glossary.
+    /// Legal in every phase.
+    PromoteTerm,
 }
 
 impl fmt::Display for Action {
@@ -139,6 +156,11 @@ impl fmt::Display for Action {
             Self::CleanEntry => "clean up the recording again",
             Self::TranscribeEntry => "transcribe the recording again",
             Self::ShowChanges => "show the changes",
+            Self::OpenVocabulary => "open the vocabulary",
+            Self::CloseVocabulary => "close the vocabulary",
+            Self::AddTerm => "add the term",
+            Self::RemoveTerm => "remove the term",
+            Self::PromoteTerm => "move the term to the vocabulary",
         })
     }
 }
@@ -197,6 +219,76 @@ pub struct Snapshot {
     /// The changes [`Action::ShowChanges`] asked for, kept up to date as
     /// the text they compare changes; `None` when none are asked for.
     pub changes: Option<Changes>,
+    /// The vocabulary editor's lists while [`Action::OpenVocabulary`] has it
+    /// open; `None` when it is closed. It lives in memory only.
+    pub vocabulary_view: Option<VocabularyView>,
+}
+
+/// The two word lists, as the vocabulary editor shows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VocabularyView {
+    /// The glossary file's terms, in file order, as the transcriber reads
+    /// them ([`crate::vocabulary::terms`]); empty when the file is missing,
+    /// unreadable or not UTF-8.
+    pub vocabulary: Vec<VocabularyTerm>,
+    /// The learned list's terms, newest first; empty when it is missing,
+    /// unreadable or not UTF-8.
+    pub learned: Vec<String>,
+}
+
+/// One glossary term: a line `TERM`, or `TERM (spoken: WORDS)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VocabularyTerm {
+    /// The spelling to write.
+    pub term: String,
+    /// How the speaker says it, when the line gives a spoken form.
+    pub spoken: Option<String>,
+}
+
+/// Which word list a term edit is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TermList {
+    /// The glossary file ([`crate::store::vocabulary_path`]).
+    Vocabulary,
+    /// The learned list ([`crate::store::learned_path`]).
+    Learned,
+}
+
+impl fmt::Display for TermList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Vocabulary => "vocabulary",
+            Self::Learned => "learned vocabulary",
+        })
+    }
+}
+
+/// [`Action::AddTerm`]'s text: which list, the term as typed and, for the
+/// glossary, how it is said (`""` for none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TermAdd {
+    /// The list to add it to.
+    pub list: TermList,
+    /// The term, as typed.
+    pub term: String,
+    /// Its spoken form, as typed; `""` for none, and always `""` for the
+    /// learned list.
+    pub spoken: String,
+}
+
+/// [`Action::RemoveTerm`]'s text: which list, and the term as the editor
+/// lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TermRemove {
+    /// The list to remove it from.
+    pub list: TermList,
+    /// The term (for the glossary, its written form).
+    pub term: String,
 }
 
 /// What an edit or a redo did, or is doing, to one library entry.

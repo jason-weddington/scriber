@@ -53,6 +53,7 @@ use crate::vocabulary::{self, VocabularyOrder};
 use serde::Serialize;
 
 mod redo;
+mod vocab;
 
 pub use redo::{
     CLEANED_AGAIN, CLEANING_AGAIN, CLEANUP_UNCHANGED, NO_EDIT, NO_SPEECH_AGAIN, SAVED, SESSION,
@@ -178,6 +179,12 @@ pub enum DictationError {
     /// the transcript changed.
     #[error("There is no text from before cleanup to compare with.")]
     NoRaw,
+    /// A term edit broke a rule of [`crate::vocabulary_edit`].
+    #[error("{0}")]
+    Term(#[from] crate::vocabulary_edit::TermError),
+    /// A word list could not be written.
+    #[error("Could not save the {0}: {1}")]
+    TermSave(crate::model::TermList, PortError),
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -827,6 +834,8 @@ pub struct Dictation {
     entry_status: Option<EntryStatus>,
     /// The changes [`Action::ShowChanges`] asked for, kept up to date.
     changes: Option<Changes>,
+    /// The vocabulary editor's lists while it is open.
+    vocabulary_view: Option<crate::model::VocabularyView>,
 }
 
 impl Dictation {
@@ -838,10 +847,14 @@ impl Dictation {
     /// [`Action::DeleteEntries`], an [`EntryRename`], [`EntryExport`] or
     /// [`EntryEdit`] as JSON for [`Action::RenameEntry`],
     /// [`Action::ExportEntry`] and [`Action::EditEntry`], an id, [`SESSION`]
-    /// or `""` for [`Action::ShowChanges`], and ignored otherwise. Segments
+    /// or `""` for [`Action::ShowChanges`], a [`crate::model::TermAdd`] or
+    /// [`crate::model::TermRemove`] as JSON for [`Action::AddTerm`] and
+    /// [`Action::RemoveTerm`], the learned term for [`Action::PromoteTerm`],
+    /// and ignored otherwise. Segments
     /// the action closes go to the queue; one the queue refuses fails at
     /// once, so it can be retried. The changes shown ([`Action::ShowChanges`])
-    /// are computed again after every applied action.
+    /// are computed again after every applied action, and so are the
+    /// vocabulary editor's lists while it is open.
     ///
     /// # Errors
     ///
@@ -883,10 +896,22 @@ impl Dictation {
             Action::CleanEntry => self.clean_entry(text, ports).map(|job| vec![job]),
             Action::TranscribeEntry => self.transcribe_entry(text, ports).map(|job| vec![job]),
             Action::ShowChanges => self.show_changes(text, ports).map(|()| Vec::new()),
+            Action::OpenVocabulary | Action::CloseVocabulary => {
+                self.show_vocabulary(action == Action::OpenVocabulary);
+                Ok(Vec::new())
+            }
+            Action::AddTerm => request::<crate::model::TermAdd>(Action::AddTerm, text)
+                .and_then(|add| self.add_term(&add, ports))
+                .map(|()| Vec::new()),
+            Action::RemoveTerm => request::<crate::model::TermRemove>(Action::RemoveTerm, text)
+                .and_then(|remove| self.remove_term(&remove, ports))
+                .map(|()| Vec::new()),
+            Action::PromoteTerm => self.promote_term(text, ports).map(|()| Vec::new()),
         }?;
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
         self.refresh_changes(ports);
+        self.refresh_vocabulary(ports);
         Ok(self.snapshot(ports))
     }
 
@@ -1153,6 +1178,7 @@ impl Dictation {
             post_processing: self.phase == Phase::Transcribing && self.cleaning.is_some(),
             entry_status: self.entry_status.clone(),
             changes: self.changes.clone(),
+            vocabulary_view: self.vocabulary_view.clone(),
         }
     }
 
@@ -1223,13 +1249,7 @@ impl Dictation {
         self.slots.clear();
         self.next_index = 0;
         self.recorded_ms = 0;
-        self.prompt_user_terms = glossary(self.vocabulary_order, ports);
-        self.prompt_app_terms = self.app_terms.iter().map(|a| a.term.clone()).collect();
-        self.prompt = Some(vocabulary::prompt_with_app_ordered(
-            self.vocabulary_order,
-            &self.app_terms,
-            &self.prompt_user_terms,
-        ));
+        self.read_glossary(ports);
         self.text.clear();
         self.raw = None;
         self.error = None;
@@ -1239,6 +1259,18 @@ impl Dictation {
         self.learned.clear();
         self.undo = None;
         self.phase = Phase::Ready;
+    }
+
+    /// Reads the glossary and the learned list for the next recording's
+    /// prompt, with the app terms as they are now.
+    fn read_glossary(&mut self, ports: &Ports<'_>) {
+        self.prompt_user_terms = glossary(self.vocabulary_order, ports);
+        self.prompt_app_terms = self.app_terms.iter().map(|a| a.term.clone()).collect();
+        self.prompt = Some(vocabulary::prompt_with_app_ordered(
+            self.vocabulary_order,
+            &self.app_terms,
+            &self.prompt_user_terms,
+        ));
     }
 
     /// New: an empty session, its glossary read afresh, the last session's
@@ -1566,6 +1598,7 @@ impl Dictation {
     /// written or an encode that succeeded bumps the library's revision.
     pub fn complete(&mut self, outcome: Outcome, ports: &Ports<'_>) -> Snapshot {
         self.record_outcome(outcome, ports);
+        self.refresh_vocabulary(ports);
         self.snapshot(ports)
     }
 

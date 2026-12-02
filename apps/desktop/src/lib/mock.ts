@@ -54,6 +54,14 @@
 //   ?raw=1                the preloaded entries keep Whisper's text (rawOf: lower case, no final period), so
 //                         they list with raw true and Show changes has something to show
 //   ?redo=fail            every redo's job fails: a transcription with REDO_FAILED, a cleanup with REDO_CLEANUP_FAILED
+//   ?terms=some           the glossary starts as SOME_VOCABULARY (comments, a blank line, a spoken form) and the
+//                         learned list as SOME_LEARNED; ?terms=many starts each with 40 terms (Term 01…, learned 01…)
+//   ?termSave=fail        every vocabulary editor write fails with the core's "Could not save the <list>: read-only volume"
+// The vocabulary editor (openVocabulary, closeVocabulary, addTerm, removeTerm, promoteTerm) answers like the
+// core (crates/scriber-core/src/dictation/vocab.rs and vocabulary_edit.rs, ported in mock-terms.ts): legal in
+// every phase, one revision bump, the same checks and sentences; the glossary is kept as text, so an edit
+// changes only its own line, and the learned list is the one learning uses. While open, the snapshot's
+// vocabularyView lists both. Learning leaves out terms spelled exactly as a glossary line, like the core.
 // Editing and redoing entries (editEntry, cleanEntry, transcribeEntry) and showChanges answer like the
 // core (crates/scriber-core/src/dictation/redo.rs): the same refusals, sentences, entryStatus and bumps.
 // An edit keeps the text before it as the entry's raw text (when it keeps none), learns like Copy (into
@@ -124,7 +132,8 @@ import {
   SILENCE_SPLIT_MAX_MS,
   SILENCE_SPLIT_MIN_MS,
 } from './format';
-import type { Action, Change, Changes, Download, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot } from './types';
+import { addLearned, addLine, checkTerm, glossaryEntries, glossaryTerms, removeLearned, removeLine, termSaveFailed } from './mock-terms';
+import type { Action, Change, Changes, Download, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot, TermList, VocabularyView } from './types';
 
 /** A mock library entry: what the list shows, its transcript and Whisper's text (raw, when kept); `named` once renamed, `excerpt` while its summary is one. */
 type MockEntry = LibraryEntry & { transcript: string; whisper: string | null; named?: boolean; excerpt?: boolean };
@@ -177,7 +186,19 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   cleanEntry: 'clean up the recording again',
   transcribeEntry: 'transcribe the recording again',
   showChanges: 'show the changes',
+  openVocabulary: 'open the vocabulary',
+  closeVocabulary: 'close the vocabulary',
+  addTerm: 'add the term',
+  removeTerm: 'remove the term',
+  promoteTerm: 'move the term to the vocabulary',
 };
+
+/** ?terms=some: a hand-edited glossary, and a learned list. */
+export const SOME_VOCABULARY = '# Project names\n\nTauri\nSQL (spoken: sequel)\nScriber\n';
+export const SOME_LEARNED = ['tightbeam', 'Vortac'];
+
+/** Why every write fails under ?termSave=fail. */
+export const TERM_SAVE_REASON = 'read-only volume';
 
 /** The core's legal actions per phase. */
 const LEGAL: Readonly<Record<Phase, readonly Action[]>> = {
@@ -934,6 +955,11 @@ export class Mock {
   private started: number | null = null;
   /** The mock's learned.txt, newest first. */
   private learnedList: string[] = [];
+  /** The mock's vocabulary.txt, as text. */
+  private vocabularyText = '';
+  /** Whether the vocabulary editor is open (the snapshot's vocabularyView). */
+  private viewOpen = false;
+  private readonly termSaveFails: boolean;
   /** The terms the last learning Copy added, until Undo, New or Discard. */
   private learned: string[] = [];
   /** The learned list before the last learning Copy, for Undo. */
@@ -1003,6 +1029,15 @@ export class Mock {
     };
     this.refuseMove = params.get('refuseMove');
     this.redoFails = params.get('redo') === 'fail';
+    const terms = params.get('terms');
+    if (terms === 'some') {
+      this.vocabularyText = SOME_VOCABULARY;
+      this.learnedList = [...SOME_LEARNED];
+    } else if (terms === 'many') {
+      this.vocabularyText = Array.from({ length: 40 }, (_, k) => `Term ${String(k + 1).padStart(2, '0')}\n`).join('');
+      this.learnedList = Array.from({ length: 40 }, (_, k) => `learned${String(k + 1).padStart(2, '0')}`);
+    }
+    this.termSaveFails = params.get('termSave') === 'fail';
     const inputs = params.get('inputs');
     this.inputs =
       inputs === 'none'
@@ -1115,7 +1150,13 @@ export class Mock {
       postProcessing: this.phase === 'transcribing' && this.cleaning,
       entryStatus: this.entryStatus === null ? null : { ...this.entryStatus },
       changes: this.changes === null ? null : { id: this.changes.id, parts: this.changes.parts.map((p) => ({ ...p })) },
+      vocabularyView: this.viewOpen ? this.vocabularyView() : null,
     };
+  }
+
+  /** The core's view: both lists as the files hold them. */
+  private vocabularyView(): VocabularyView {
+    return { vocabulary: glossaryEntries(this.vocabularyText), learned: [...this.learnedList] };
   }
 
   /** The core's model_error: why the model is missing, unless it is downloading. */
@@ -1381,6 +1422,16 @@ export class Mock {
       this.revision += 1;
       return;
     }
+    if (action === 'openVocabulary' || action === 'closeVocabulary') {
+      this.viewOpen = action === 'openVocabulary';
+      this.revision += 1;
+      return;
+    }
+    if (action === 'addTerm' || action === 'removeTerm' || action === 'promoteTerm') {
+      this.editTerms(action, text);
+      this.revision += 1;
+      return;
+    }
     if (!LEGAL[this.phase].includes(action)) throw new Error(refusal(action, this.phase));
     const closed: number[] = [];
     switch (action) {
@@ -1450,6 +1501,79 @@ export class Mock {
     for (const index of closed) void this.transcribe(index);
   }
 
+  /** The core's add_term, remove_term and promote_term. */
+  private editTerms(action: 'addTerm' | 'removeTerm' | 'promoteTerm', text: string): void {
+    if (action === 'promoteTerm') {
+      const list = removeLearned(this.learnedList, text);
+      const line = addLine(this.vocabularyText, checkTerm(text, ''));
+      this.saveTerms('vocabulary');
+      this.vocabularyText = line;
+      this.saveTerms('learned');
+      this.learnedList = list;
+      this.forget(text);
+      return;
+    }
+    const fields = this.termRequest(action, text);
+    const list = fields.list;
+    if (action === 'removeTerm' && list === 'vocabulary') {
+      const next = removeLine(this.vocabularyText, fields.term);
+      this.saveTerms(list);
+      this.vocabularyText = next;
+    } else if (action === 'removeTerm') {
+      const next = removeLearned(this.learnedList, fields.term);
+      this.saveTerms(list);
+      this.learnedList = next;
+      this.forget(fields.term);
+    } else if (list === 'vocabulary') {
+      const next = addLine(this.vocabularyText, checkTerm(fields.term, fields.spoken));
+      this.saveTerms(list);
+      this.vocabularyText = next;
+    } else {
+      if (fields.spoken !== '') throw new Error(badRequest(action));
+      const term = checkTerm(fields.term, '').term;
+      const glossary = glossaryEntries(this.vocabularyText);
+      const next = addLearned(this.learnedList, term, glossary, MAX_LEARNED);
+      this.saveTerms(list);
+      this.learnedList = next;
+      if (this.undo !== null) {
+        try {
+          this.undo = addLearned(this.undo, term, glossary, MAX_LEARNED);
+        } catch {
+          // The core keeps the Undo list as it is when it already holds the term.
+        }
+      }
+    }
+  }
+
+  /** The core's parse of a TermAdd (list, term, spoken) or TermRemove (list, term): exact keys, strings, a known list. */
+  private termRequest(action: 'addTerm' | 'removeTerm', text: string): { list: TermList; term: string; spoken: string } {
+    const keys = action === 'addTerm' ? ['list', 'spoken', 'term'] : ['list', 'term'];
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // Refused below, like any other shape.
+    }
+    const fields = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const exact = Object.keys(fields).sort().join() === keys.join();
+    if (!exact || !keys.every((k) => typeof fields[k] === 'string') || !['vocabulary', 'learned'].includes(fields.list as string))
+      throw new Error(badRequest(action));
+    const strings = fields as Record<string, string>;
+    return { list: strings.list as TermList, term: strings.term ?? '', spoken: strings.spoken ?? '' };
+  }
+
+  /** A write of `list`, which fails under ?termSave=fail. */
+  private saveTerms(list: TermList): void {
+    if (this.termSaveFails) throw new Error(termSaveFailed(list, TERM_SAVE_REASON));
+  }
+
+  /** The core's forget: the term leaves the Copy's learned terms and the list Undo would restore. */
+  private forget(term: string): void {
+    const lowered = term.toLowerCase();
+    this.learned = this.learned.filter((t) => t.toLowerCase() !== lowered);
+    if (this.undo !== null) this.undo = this.undo.filter((t) => t.toLowerCase() !== lowered);
+  }
+
   /** Sets entry `id`'s status. */
   private say(id: string, state: EntryStatus['state'], text: string): void {
     this.entryStatus = { id, state, text };
@@ -1480,7 +1604,7 @@ export class Mock {
     if (found.length === 0 || found.length > MAX_RUNS) return [];
     const terms: string[] = [];
     for (const term of found) if (!terms.some((t) => t.toLowerCase() === term.toLowerCase())) terms.push(term);
-    const [next, added] = rememberTerms(this.learnedList, terms, []);
+    const [next, added] = rememberTerms(this.learnedList, terms, glossaryTerms(this.vocabularyText));
     if (added.length > 0) this.learnedList = next;
     return added;
   }
@@ -1620,7 +1744,7 @@ export class Mock {
     if (found.length === 0 || found.length > MAX_RUNS) return;
     const terms: string[] = [];
     for (const term of found) if (!terms.some((t) => t.toLowerCase() === term.toLowerCase())) terms.push(term);
-    const [next, added] = rememberTerms(this.learnedList, terms, []);
+    const [next, added] = rememberTerms(this.learnedList, terms, glossaryTerms(this.vocabularyText));
     if (added.length === 0) return;
     this.undo = this.learnedList;
     this.learnedList = next;

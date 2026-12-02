@@ -6131,4 +6131,53 @@ mod tests {
         );
         let _report = engine.shutdown();
     }
+
+    #[test]
+    fn the_vocabulary_editor_edits_the_files_on_disk_in_place() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "vocabulary.txt", b"# Mine\r\n\nTauri\n# Zed\n");
+        write(&dir, "learned.txt", b"tightbeam\nScriber\n");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(config(&dir));
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        let opened = engine.act(Action::OpenVocabulary, "").unwrap();
+        let view = opened.vocabulary_view.unwrap();
+        assert_eq!(view.vocabulary.len(), 1, "Tauri");
+        assert_eq!(view.learned, ["tightbeam", "Scriber"], "learned");
+        let add = json!({"list": "vocabulary", "term": "SQL", "spoken": "sequel"}).to_string();
+        let added = engine.act(Action::AddTerm, &add).unwrap();
+        assert_eq!(
+            read("vocabulary.txt"),
+            "# Mine\r\n\nTauri\n# Zed\nSQL (spoken: sequel)\n",
+            "only the new line"
+        );
+        assert!(
+            !dir.path().join("vocabulary.txt.partial").exists(),
+            "renamed into place"
+        );
+        assert_eq!(
+            added.vocabulary_view.unwrap().vocabulary[1]
+                .spoken
+                .as_deref(),
+            Some("sequel"),
+            "listed"
+        );
+        let _promoted = engine.act(Action::PromoteTerm, "Scriber").unwrap();
+        let remove = json!({"list": "learned", "term": "tightbeam"}).to_string();
+        let _removed = engine.act(Action::RemoveTerm, &remove).unwrap();
+        assert_eq!(read("learned.txt"), "", "both left the learned list");
+        assert!(
+            read("vocabulary.txt").ends_with("sequel)\nScriber\n"),
+            "promoted"
+        );
+        let taken = engine.act(Action::AddTerm, &add).unwrap_err();
+        assert_eq!(
+            taken.to_string(),
+            "That term is already in the vocabulary.",
+            "the core's sentence"
+        );
+        let closed = engine.act(Action::CloseVocabulary, "").unwrap();
+        assert_eq!(closed.vocabulary_view, None, "closed");
+        let _report = engine.shutdown();
+    }
 }

@@ -28,6 +28,13 @@
         { "kind": "deleted", "text": "second thought " },
         { "kind": "inserted", "text": "Second thought." }
       ]
+    },
+    "vocabularyView": {
+      "vocabulary": [
+        { "term": "Tauri", "spoken": null },
+        { "term": "SQL", "spoken": "sequel" }
+      ],
+      "learned": ["tightbeam"]
     }
   },
   "snapshotFailed": {
@@ -48,7 +55,8 @@
     "rawText": null,
     "postProcessing": false,
     "entryStatus": null,
-    "changes": null
+    "changes": null,
+    "vocabularyView": null
   },
   "snapshotPaused": {
     "revision": 4,
@@ -68,7 +76,8 @@
     "rawText": null,
     "postProcessing": false,
     "entryStatus": null,
-    "changes": null
+    "changes": null,
+    "vocabularyView": null
   },
   "snapshotPostProcessing": {
     "revision": 5,
@@ -88,7 +97,8 @@
     "rawText": null,
     "postProcessing": true,
     "entryStatus": null,
-    "changes": null
+    "changes": null,
+    "vocabularyView": null
   },
   "snapshotDownloading": {
     "revision": 1,
@@ -111,7 +121,8 @@
     "rawText": null,
     "postProcessing": false,
     "entryStatus": null,
-    "changes": null
+    "changes": null,
+    "vocabularyView": null
   },
   "libraryEntry": {
     "id": "20261026-140309",
@@ -127,6 +138,15 @@
   "entryRename": {
     "id": "20261026-140309",
     "name": "Board notes"
+  },
+  "termAdd": {
+    "list": "vocabulary",
+    "term": "SQL",
+    "spoken": "sequel"
+  },
+  "termRemove": {
+    "list": "learned",
+    "term": "tightbeam"
   },
   "entryExport": {
     "id": "20261026-140309",
