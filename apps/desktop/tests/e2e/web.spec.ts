@@ -787,7 +787,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
     initialSettings: { ...makeDefaultSettings(), summaries: true },
     initialLibrary: [
       {
-        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording' },
+        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a' },
         transcript: 'Old text.',
       },
     ],
@@ -816,7 +816,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
       initialSettings: { ...makeDefaultSettings(), summaries: false },
       initialLibrary: [
         {
-          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording' },
+          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a' },
           transcript: 'Fresh text.',
         },
       ],
@@ -2345,6 +2345,7 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     id: '20261122-110000',
     title: '2026-11-22 11:00:00',
     summary: 'Library clipboard test',
+    audio: 'audio.m4a',
   };
   const server = await startStandInServer({
     distDir: testDistDir,
@@ -2407,13 +2408,13 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
   }
 });
 
-// ---- the library's search, rename and export over the web; no Reveal in Finder
+// ---- the library's search, rename and export over the web; no Reveal in Finder, no player
 
-test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal is not offered', async ({
+test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal and the player are not offered', async ({
   page,
 }) => {
-  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.' };
-  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup' };
+  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a' };
+  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null };
   const server = await startStandInServer({
     distDir: testDistDir,
     initialLibrary: [
@@ -2438,6 +2439,17 @@ test('web library: search sends a query, rename goes to the server, Export downl
     await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.locator('#entry-transcript')).toHaveValue('The budget is fine. \n');
     await expect(page.getByRole('main').getByRole('button', { name: 'Reveal in Finder' })).toHaveCount(0);
+    // The server serves no audio (docs/design-web.md): no player, though the entry lists audio.m4a.
+    await expect(page.getByRole('button', { name: 'Play recording' })).toHaveCount(0);
+    await expect(page.getByRole('slider', { name: 'Playback position' })).toHaveCount(0);
+    await expect(page.locator('audio')).toHaveCount(0);
+    expect(
+      await page.evaluate(async (e) => {
+        const b = window.__scriberWebTest?.bridge as { libraryAudio: (entry: LibraryEntry) => Promise<string | null> };
+        return b.libraryAudio(e);
+      }, entry),
+      'the web bridge answers no audio',
+    ).toBeNull();
 
     const download = page.waitForEvent('download');
     await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
@@ -3461,7 +3473,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsA,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a' },
         transcript: 'Transcript from Server A.',
       },
     ],
@@ -3472,7 +3484,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsB,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a' },
         transcript: 'Transcript from Server B.',
       },
     ],

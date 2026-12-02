@@ -54,6 +54,8 @@ export interface LibraryEntry {
   title: string;
   /** One sentence: the local model's summary, or an excerpt of the transcript. */
   summary: string;
+  /** The file in its folder that holds its audio: `audio.wav` until encoded (or when encoding failed), then `audio.m4a`; null when it keeps neither. */
+  audio: string | null;
 }
 
 /** `renameEntry`'s text, as JSON: which entry, and the name the user gave it (it replaces the summary). */

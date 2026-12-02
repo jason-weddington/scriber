@@ -14,7 +14,8 @@
 //   ?long=1               each segment is heard as a long paragraph
 //   ?fail=<call>          that call rejects: "dictation_state", "app_version", an action,
 //                         "library_list", "library_get", "library_copy", "settings_get", "settings_set",
-//                         "window_fullscreen", "pick_vocabulary_file" or "pick_model_folder" (with "Mock failure: <call>"); ?fail=vocabulary_open
+//                         "window_fullscreen", "pick_vocabulary_file", "pick_model_folder" or "library_audio" (where the
+//                         webview reads an entry's audio) (with "Mock failure: <call>"); ?fail=vocabulary_open
 //                         and ?fail=learned_vocabulary_open reject with the engine's
 //                         "Could not open the vocabulary file: no text editor."
 //   ?fullscreen=1         the window starts in full screen
@@ -22,6 +23,8 @@
 //                         ?pick=cancel cancels it
 //   ?hold=<call>          that call is held from launch (see hold below)
 //   ?library=<n>          the recording library starts with n entries (see preloaded)
+//   ?audio=none           those entries keep no audio (their `audio` is null, so the player is disabled)
+//   ?audio=broken         every entry's audio is BROKEN_AUDIO, which the player cannot play
 //   ?summaries=off        summaries start off in the settings
 //   ?libraryOpen=0        the library drawer starts closed in the settings
 //   ?libraryWidth=<n>   the drawer starts at that width in the settings
@@ -49,6 +52,9 @@
 // folder the core would show (library/<id>) to window.__mockBridge.revealed. renameEntry, exportEntry and
 // revealEntry answer like the core (legal in every phase; the same sentences; a rename bumps the library
 // and keeps the name from a later summary); library_list(query) filters like the core's library::search.
+// The mock's encoder always fails, as afconvert does on every host but a Mac: each entry keeps audio.wav
+// and no encode bumps the library revision. Its audio is MOCK_AUDIO_MS of a quiet tone, as a WAV data
+// URL (libraryAudio), so Chromium can play, pause and seek it with no file and no asset protocol.
 // window.__mockBridge.split() is the fake microphone closing the running part at a silence: with the
 // split read at the last Record or Resume non-zero and the session recording, it closes the part
 // (queued for transcription like a Pause) while recording goes on; otherwise it does nothing.
@@ -56,6 +62,7 @@
 // A test can hold a call so the UI is seen mid-call, and release it:
 //   window.__mockBridge.hold('dictation_act' | 'transcribe' | 'download' | 'summarize' | 'cleanup' | 'ollama_models' | 'input_devices' | 'window_fullscreen') ... release(...)
 // window.__mockBridge.setFullscreen(on) changes the full-screen state and tells the listeners.
+// window.__mockBridge.menuRecord() is the menu bar's Record (or the global toggle), from outside the window.
 // window.__mockBridge.setInputs(others) replaces the other input devices for later listings and Records.
 // input_devices counts its calls in window.__mockBridge.inputListings. Record and Resume open the
 // saved input device like the core: '' opens the default; a saved name that is the default or
@@ -208,6 +215,42 @@ export function inputFallback(wanted: string, opened: string): string {
 /** The core's refusal when no input device opens (the cpal adapter's sentence). */
 export const NO_INPUT = 'Could not start recording: there is no input device';
 
+/** How long every mock entry's audio is: a WAV of a quiet tone. */
+export const MOCK_AUDIO_MS = 3000;
+
+/** The mock WAV's sample rate: 8 kHz, 8-bit mono, so the data URL stays small. */
+const MOCK_AUDIO_RATE = 8000;
+
+/** MOCK_AUDIO_MS of a quiet 440 Hz tone as a WAV file (8 kHz, unsigned 8-bit, mono), as a data URL. */
+export function mockAudio(): string {
+  const n = (MOCK_AUDIO_RATE * MOCK_AUDIO_MS) / 1000;
+  const bytes = new Uint8Array(44 + n);
+  const view = new DataView(bytes.buffer);
+  const text = (at: number, word: string): void => {
+    for (let i = 0; i < word.length; i++) bytes[at + i] = word.charCodeAt(i);
+  };
+  text(0, 'RIFF');
+  view.setUint32(4, 36 + n, true);
+  text(8, 'WAVE');
+  text(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, MOCK_AUDIO_RATE, true);
+  view.setUint32(28, MOCK_AUDIO_RATE, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  text(36, 'data');
+  view.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) bytes[44 + i] = 128 + Math.round(8 * Math.sin((2 * Math.PI * 440 * i) / MOCK_AUDIO_RATE));
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+/** ?audio=broken's audio: a data URL that is no audio file, so the player reports it cannot play. */
+export const BROKEN_AUDIO = 'data:audio/wav;base64,AAAA';
+
 /** What the mock summarizer answers for every entry. */
 export const MOCK_SUMMARY = 'A dictated note.';
 
@@ -268,6 +311,7 @@ export function preloaded(k: number): LibraryEntry & { transcript: string } {
     id: baseId(t),
     title: t,
     summary: `Preloaded recording number ${String(k + 1)}.`,
+    audio: 'audio.wav',
     transcript: `This is preloaded recording number ${String(k + 1)}.`,
   };
 }
@@ -607,6 +651,12 @@ export interface MockHandle {
   readonly exported: { path: string; markdown: string }[];
   /** Every folder shown in the Finder (library/<id>), in order. */
   readonly revealed: string[];
+  /**
+   * The menu bar's Record (or the global toggle) from outside the window, like Engine::record: New
+   * first from idle or finished, then Record (both are counted in `acts`); the window hears of it
+   * through the change event.
+   */
+  menuRecord(): Promise<void>;
 }
 
 declare global {
@@ -641,6 +691,10 @@ export class Mock {
   /** The library; `named` once the user renamed an entry, so a later summary leaves it. */
   private entries: (LibraryEntry & { transcript: string; named?: boolean })[] = [];
   private libraryRevision = 0;
+  /** mockAudio's data URL, made once. */
+  private audioUrl: string | undefined;
+  /** ?audio=broken: every entry's audio is BROKEN_AUDIO. */
+  private brokenAudio = false;
   private modelListings = 0;
   private inputListings = 0;
   private inputs: InputDevices;
@@ -733,7 +787,9 @@ export class Mock {
     this.pick = pick === 'cancel' ? null : pick;
     this.picked = params.get('picked') ?? null;
     this.save = params.get('save');
-    this.entries = Array.from({ length: Number(params.get('library') ?? '0') }, (_, k) => preloaded(k));
+    const audio = params.get('audio') === 'none' ? null : 'audio.wav';
+    this.brokenAudio = params.get('audio') === 'broken';
+    this.entries = Array.from({ length: Number(params.get('library') ?? '0') }, (_, k) => ({ ...preloaded(k), audio }));
     const left = Number(params.get('leftover') ?? '0');
     if (left > 0) {
       this.slots = Array.from({ length: left }, () => ({ state: 'failed', reason: 'interrupted' }));
@@ -783,6 +839,11 @@ export class Mock {
       exportPanels: this.exportPanels,
       exported: this.exported,
       revealed: this.revealed,
+      menuRecord: async () => {
+        if (this.phase === 'idle' || this.phase === 'finished') await this.act('new', '');
+        await this.act('record', '');
+        this.announce();
+      },
     };
   }
 
@@ -843,7 +904,17 @@ export class Mock {
     return [...this.entries]
       .sort(newestFirst)
       .filter((e) => found(e.summary) || found(e.transcript))
-      .map(({ id, title: t, summary }) => ({ id, title: t, summary }));
+      .map(({ id, title: t, summary, audio }) => ({ id, title: t, summary, audio }));
+  }
+
+  /** Where the webview reads entry `id`'s audio (in Tauri, the asset URL of its file): here a data URL of mockAudio, or with ?audio=broken one that cannot play; the entry must be listed. */
+  async libraryAudio(id: string): Promise<string> {
+    await Promise.resolve();
+    this.check('library_audio');
+    this.listed(id);
+    if (this.brokenAudio) return BROKEN_AUDIO;
+    this.audioUrl ??= mockAudio();
+    return this.audioUrl;
   }
 
   async libraryGet(id: string): Promise<string> {
@@ -1305,7 +1376,7 @@ export class Mock {
     const base = baseId(t);
     let id = base;
     for (let n = 2; this.entries.some((e) => e.id === id); n++) id = `${base}-${String(n)}`;
-    this.entries.push({ id, title: t, summary: excerpt(this.text), transcript: this.text });
+    this.entries.push({ id, title: t, summary: excerpt(this.text), audio: 'audio.wav', transcript: this.text });
     this.libraryRevision += 1;
     this.revision += 1;
     if (this.settings.summaries) void this.summarize(id);

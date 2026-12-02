@@ -1378,8 +1378,8 @@ impl Dictation {
 
     /// Records a job's result and answers with the new snapshot. An
     /// outcome from a session that has since been discarded, for a segment
-    /// that is not pending, from the warm-up or from an encode, is ignored;
-    /// a summary written bumps the library's revision.
+    /// that is not pending, or from the warm-up, is ignored; a summary
+    /// written or an encode that succeeded bumps the library's revision.
     pub fn complete(&mut self, outcome: Outcome, ports: &Ports<'_>) -> Snapshot {
         self.record_outcome(outcome, ports);
         self.snapshot(ports)
@@ -1387,7 +1387,13 @@ impl Dictation {
 
     fn record_outcome(&mut self, outcome: Outcome, ports: &Ports<'_>) {
         match outcome.mark {
-            Mark::Warm | Mark::Encode => {}
+            Mark::Warm => {}
+            // The entry's audio is audio.m4a now: the list names it.
+            Mark::Encode => {
+                if outcome.result.is_ok() {
+                    self.bump_library();
+                }
+            }
             Mark::Download => self.downloaded(outcome.result, ports),
             Mark::Segment { session, index } => self.heard(session, index, outcome.result, ports),
             Mark::Summary => {

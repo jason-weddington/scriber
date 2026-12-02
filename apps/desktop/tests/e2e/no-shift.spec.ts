@@ -204,6 +204,34 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('entry audio played and moved', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expect(page.locator('.player-time')).toHaveText('0:00 / 0:03');
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await expectNoShift(page, page.locator('.player-position'), async () => {
+              await page.getByRole('button', { name: 'Play recording' }).click();
+              await expect(page.getByRole('button', { name: 'Pause recording' })).toBeVisible();
+              await page.getByRole('slider', { name: 'Playback position' }).fill('2500');
+              await expect(page.locator('.player-time')).toHaveText(/^0:0[23] \/ 0:03$/);
+              await page.getByRole('button', { name: 'Pause recording' }).click();
+              await expect(page.getByRole('button', { name: 'Play recording' })).toBeVisible();
+            });
+          });
+          await rowHeight(page);
+        });
+
+        test('entry audio that cannot be played', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1', audio: 'broken', hold: 'library_get' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('.player'), async () => {
+            await expect(page.getByRole('main').getByRole('alert')).toHaveText("Could not play this recording's audio.");
+          });
+          await rowHeight(page);
+        });
+
         test('entry exported', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page, { library: '1' });

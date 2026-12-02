@@ -13,8 +13,9 @@
 // version reads 0.0.0-mock. A green browser test can therefore never be read
 // as proof that the Tauri path works.
 import { getVersion } from '@tauri-apps/api/app';
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { appDataDir, join } from '@tauri-apps/api/path';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 
@@ -116,6 +117,7 @@ export function identify(): void {
         libraryList,
         libraryGet,
         libraryCopy,
+        libraryAudio,
         settingsGet,
         ollamaModels,
         inputDevices,
@@ -206,6 +208,20 @@ export async function libraryExport(id: string, name: string): Promise<string | 
 /** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */
 export async function libraryReveal(id: string): Promise<Snapshot> {
   return act('revealEntry', id);
+}
+
+/**
+ * Where the webview reads library entry `entry`'s audio: its file
+ * (`entry.audio`, from the core's list) in `library/<id>/` of the app data
+ * folder, through Tauri's asset protocol. tauri.conf.json scopes that
+ * protocol to `$APPDATA/library/<id>/audio.wav` and `audio.m4a`, and the
+ * CSP's `media-src` allows nothing else. Null when the entry keeps no audio.
+ * The web build shows no player and never asks (docs/design-web.md).
+ */
+export async function libraryAudio(entry: LibraryEntry): Promise<string | null> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web' || entry.audio === null) return null;
+  if (!underTauri()) return mock().libraryAudio(entry.id);
+  return convertFileSrc(await join(await appDataDir(), 'library', entry.id, entry.audio));
 }
 
 /** The recording library, newest first: only the entries whose summary or transcript contains `query` (any case) unless it is blank. */

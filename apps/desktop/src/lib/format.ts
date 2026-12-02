@@ -60,6 +60,17 @@ export function formatElapsed(ms: number): string {
   return h > 0 ? `${String(h)}:${String(m).padStart(2, '0')}:${s}` : `${String(m)}:${s}`;
 }
 
+/** The player's tooltip when an entry keeps no audio file (its controls are disabled). */
+export const NO_AUDIO_TITLE = 'No audio was kept for this recording';
+
+/** Shown in the entry's status row when its audio cannot be played. */
+export const AUDIO_FAILED = "Could not play this recording's audio.";
+
+/** The player's time: elapsed / total, each as formatElapsed shows it. */
+export function playbackTime(elapsedMs: number, totalMs: number): string {
+  return `${formatElapsed(elapsedMs)} / ${formatElapsed(totalMs)}`;
+}
+
 /** "1 part", "2 parts". */
 export function parts(n: number): string {
   return `${String(n)} ${n === 1 ? 'part' : 'parts'}`;

@@ -40,6 +40,8 @@ import {
   NO_INPUT,
   NOT_IN_LIBRARY,
   NOTHING_HEARD,
+  BROKEN_AUDIO,
+  MOCK_AUDIO_MS,
   EMPTY_NAME,
   EXPORT_PATH,
   badRequest,
@@ -512,6 +514,7 @@ test('titles are local time, zero-padded', () => {
     id: '20261026-085900',
     title: '2026-10-26 08:59:00',
     summary: 'Preloaded recording number 2.',
+    audio: 'audio.wav',
     transcript: 'This is preloaded recording number 2.',
   });
 });
@@ -533,11 +536,53 @@ test('a finished session is archived with its excerpt, then summarized', async (
   expect(mock.snapshot().libraryRevision).toBe(1);
   const [entry] = await mock.libraryList();
   expect(entry?.summary).toBe('This is part 1 of the...');
+  // Its audio.wav, for good: the mock's encoder fails like afconvert off a Mac, so no encode bumps the revision.
+  expect(entry?.audio).toBe('audio.wav');
   expect(await mock.libraryGet(entry?.id ?? '')).toBe(heard(0, false));
   mock.handle.release('summarize');
   await settled();
   expect((await mock.libraryList())[0]?.summary).toBe(MOCK_SUMMARY);
   expect(events.at(-1)?.libraryRevision).toBe(2);
+});
+
+test('each entry names its audio file, and the mock answers it as a playable WAV', async () => {
+  const mock = new Mock('?library=2');
+  const [first, second] = await mock.libraryList();
+  expect([first?.audio, second?.audio]).toEqual(['audio.wav', 'audio.wav']);
+  expect((await new Mock('?library=2&audio=none').libraryList()).map((e) => e.audio), 'none kept').toEqual([null, null]);
+  const url = await mock.libraryAudio(first?.id ?? '');
+  expect(url.startsWith('data:audio/wav;base64,')).toBe(true);
+  expect(await mock.libraryAudio(second?.id ?? ''), 'made once').toBe(url);
+  const wav = Buffer.from(url.slice('data:audio/wav;base64,'.length), 'base64');
+  expect(wav.toString('latin1', 0, 4)).toBe('RIFF');
+  expect(wav.toString('latin1', 8, 16)).toBe('WAVEfmt ');
+  expect(wav.readUInt16LE(20), 'PCM').toBe(1);
+  expect(wav.readUInt16LE(22), 'mono').toBe(1);
+  const rate = wav.readUInt32LE(24);
+  expect(wav.readUInt16LE(34), '8-bit').toBe(8);
+  expect(wav.toString('latin1', 36, 40)).toBe('data');
+  expect((wav.readUInt32LE(40) * 1000) / rate, 'its length').toBe(MOCK_AUDIO_MS);
+  expect(wav.length).toBe(44 + wav.readUInt32LE(40));
+  expect(Math.max(...wav.subarray(44)) - 128, 'a quiet tone, not silence').toBe(8);
+  await expect(mock.libraryAudio('20200101-000000'), 'not listed').rejects.toThrow(NOT_IN_LIBRARY);
+  await expect(new Mock('?library=1&fail=library_audio').libraryAudio(first?.id ?? '')).rejects.toThrow('Mock failure: library_audio');
+  expect(await new Mock('?library=1&audio=broken').libraryAudio(first?.id ?? '')).toBe(BROKEN_AUDIO);
+});
+
+test("the menu bar's Record starts a session from idle, like Engine::record, and the window hears it", async () => {
+  const mock = new Mock('');
+  const events: Snapshot[] = [];
+  mock.onChange((s) => events.push(s));
+  await mock.handle.menuRecord();
+  expect(mock.snapshot().phase).toBe('recording');
+  expect(mock.handle.acts).toEqual(['new', 'record']);
+  expect(events.at(-1)?.phase).toBe('recording');
+  await mock.act('done', '');
+  await settled();
+  expect(mock.snapshot().phase).toBe('finished');
+  await mock.handle.menuRecord();
+  expect(mock.snapshot().phase, 'from finished, a new session').toBe('recording');
+  expect(mock.handle.acts).toEqual(['new', 'record', 'done', 'new', 'record']);
 });
 
 test('colliding ids take a suffix and list newest first', async () => {

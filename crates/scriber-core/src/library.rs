@@ -8,7 +8,7 @@
 //! library/20261026-140309/cleanup.reply.txt   the rejected reply's `transcript` field as the adapter returned it (after its `</think>` cut)
 //! library/20261026-140309/context.json        the embedder's turns, context terms and app terms, when it supplied turns or app terms
 //! library/20261026-140309/segments/segment-NNNN.wav  with keep_segments on: each part's WAV exactly as stored; a segment that cannot be kept is reported in `keep_error` and never fails the archive
-//! library/20261026-140309/audio.m4a          the session's audio (audio.wav until encoded, or when encoding fails)
+//! library/20261026-140309/audio.m4a          the session's audio (audio.wav until encoded, or when encoding fails; [`audio`] names the one kept)
 //! ```
 //!
 //! An entry is named after its session's start in local time ([`title`],
@@ -411,6 +411,21 @@ pub fn markdown(files: &dyn Files, id: &str) -> Option<String> {
     Some(format!("# {}\n\n{}\n", entry.summary, text.trim_end()))
 }
 
+/// The audio files an entry can keep, in the order [`audio`] prefers them.
+const AUDIO_FILES: [&str; 2] = ["audio.wav", "audio.m4a"];
+
+/// The file in entry `id`'s folder that holds its audio: `audio.wav` while it
+/// is there (until the encode succeeds, an `audio.m4a` beside it may be half
+/// written), else `audio.m4a`; `None` when the folder holds neither or cannot
+/// be listed.
+fn audio(files: &dyn Files, id: &str) -> Option<String> {
+    let names = files.list(&folder(id)).ok()?;
+    AUDIO_FILES
+        .into_iter()
+        .find(|file| names.iter().any(|name| name == file))
+        .map(str::to_string)
+}
+
 /// Entry `id` as listed, if its entry.json has a string title and summary.
 fn read_entry(files: &dyn Files, id: &str) -> Option<LibraryEntry> {
     let bytes = files.read(&entry_path(id, "entry.json")).ok()?;
@@ -419,6 +434,7 @@ fn read_entry(files: &dyn Files, id: &str) -> Option<LibraryEntry> {
         id: id.to_string(),
         title: entry.get("title")?.as_str()?.to_string(),
         summary: entry.get("summary")?.as_str()?.to_string(),
+        audio: audio(files, id),
     })
 }
 

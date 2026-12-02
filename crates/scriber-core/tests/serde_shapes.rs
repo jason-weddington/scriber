@@ -169,6 +169,7 @@ mod tests {
                 id: "20261026-140309".to_string(),
                 title: "2026-10-26 14:03:09".to_string(),
                 summary: "A note about the board.".to_string(),
+                audio: Some("audio.m4a".to_string()),
             },
         );
         round_trip(

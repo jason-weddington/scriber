@@ -245,6 +245,31 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('a library entry playing, the slider focused', async ({ page }) => {
+      await open(page, { library: '3' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await expect(page.locator('.player-time')).toHaveText('0:00 / 0:03');
+      await page.getByRole('button', { name: 'Play recording' }).click();
+      await expect(page.getByRole('button', { name: 'Pause recording' })).toBeVisible();
+      await page.getByRole('slider', { name: 'Playback position' }).focus();
+      await expectNoViolations(page);
+    });
+
+    test('a library entry that kept no audio', async ({ page }) => {
+      await open(page, { library: '3', audio: 'none' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 2.');
+      await expect(page.getByRole('button', { name: 'Play recording' })).toBeDisabled();
+      await expectNoViolations(page);
+    });
+
+    test('a library entry whose audio cannot be played', async ({ page }) => {
+      await open(page, { library: '3', audio: 'broken' });
+      await page.locator('#library li').nth(1).getByRole('button').first().click();
+      await expect(page.getByRole('main').getByRole('alert')).toHaveText("Could not play this recording's audio.");
+      await expectNoViolations(page);
+    });
+
     test('the delete confirmation open', async ({ page }) => {
       await open(page, { library: '3' });
       await page.locator('#library li').nth(1).hover();

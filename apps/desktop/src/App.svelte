@@ -6,7 +6,8 @@
   // left lists past dictations; selecting one shows it in place of the
   // recorder until New. A shown entry can be renamed (its pencil, or a
   // double-click on its name), exported as Markdown, revealed in the Finder
-  // and moved to the Trash (its trash button, or ⌘⌫).
+  // and moved to the Trash (its trash button, or ⌘⌫), and its audio played
+  // (AudioPlayer, desktop only).
   import { onMount, tick, untrack } from 'svelte';
 
   import {
@@ -18,6 +19,7 @@
     INITIAL_WEB_UI_STATE,
     inputDevices,
     isWebBackend,
+    libraryAudio,
     libraryCopy,
     libraryDelete,
     libraryExport,
@@ -49,6 +51,7 @@
   import {
     activeMicrophone,
     allowed,
+    AUDIO_FAILED,
     bars,
     barCount,
     controlsFor,
@@ -74,6 +77,7 @@
     statusAlert,
     statusLine,
   } from './lib/format';
+  import AudioPlayer from './lib/AudioPlayer.svelte';
   import ConfirmDelete from './lib/ConfirmDelete.svelte';
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
@@ -148,8 +152,15 @@
   let matches = $state<LibraryEntry[] | null>(null);
   let searching = 0;
   // The library entry shown in place of the recorder, if any; `summary` is
-  // its name, kept up to date by each listing.
-  let entry = $state<{ id: string; title: string; summary: string; transcript: string | null } | null>(null);
+  // its name and `audio` its audio file, kept up to date by each listing.
+  let entry = $state<{ id: string; title: string; summary: string; audio: string | null; transcript: string | null } | null>(null);
+  // Where the webview reads the shown entry's audio: null until the bridge
+  // answers, and when the entry keeps none. Asked again whenever the shown
+  // entry or its audio file changes (audio.wav becomes audio.m4a once encoded).
+  let audioSrc = $state<string | null>(null);
+  let audioRequest = 0;
+  const shownId = $derived(entry?.id ?? null);
+  const shownAudio = $derived(entry?.audio ?? null);
   let entryError = $state<string | null>(null);
   // The shown entry's one-line status ("Copied to the clipboard.", "Exported
   // to …"), which lets go after COPIED_MS.
@@ -271,7 +282,10 @@
       const current = entry;
       if (current !== null) {
         const shown = got.find((e) => e.id === current.id);
-        if (shown !== undefined) current.summary = shown.summary;
+        if (shown !== undefined) {
+          current.summary = shown.summary;
+          current.audio = shown.audio;
+        }
       }
       if (query.trim() !== '') search(query);
     } catch (e) {
@@ -587,18 +601,39 @@
     return entry !== null && entry.id === id;
   }
 
+  $effect(() => {
+    if (!webBackend && shownId !== null) void locateAudio(shownId, shownAudio);
+  });
+
+  /** Asks the bridge where entry `id`'s audio (`audio`, its file) is; only the latest answer is kept. */
+  async function locateAudio(id: string, audio: string | null): Promise<void> {
+    const mine = ++audioRequest;
+    audioSrc = null;
+    try {
+      const src = await libraryAudio({ id, title: '', summary: '', audio });
+      if (mine === audioRequest && showing(id)) audioSrc = src;
+    } catch (e) {
+      if (mine === audioRequest && showing(id)) entryError = errorText(e);
+    }
+  }
+
+  /** The player could not play the shown entry's audio. */
+  function audioFailed(): void {
+    entryError = AUDIO_FAILED;
+  }
+
   /** Shows library entry `chosen` in place of the recorder. */
   async function select(chosen: LibraryEntry): Promise<void> {
     const gen = sessionGeneration;
     const req = ++entryRequest;
-    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, transcript: null };
+    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, audio: chosen.audio, transcript: null };
     entryError = null;
     entryStatus = '';
     renaming = false;
     try {
       const transcript = await libraryGet(chosen.id);
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
-        entry = { ...(entry as { id: string; title: string; summary: string }), transcript };
+        entry = { ...(entry as { id: string; title: string; summary: string; audio: string | null }), transcript };
       }
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
@@ -1288,6 +1323,13 @@
         </div>
       </div>
       <p class="entry-when">{entry.title}</p>
+      {#if !webBackend}
+        {#key entry.id}
+          {#key audioSrc}
+            <AudioPlayer src={audioSrc} kept={entry.audio !== null} recording={snapshot?.phase === 'recording'} onfail={audioFailed} />
+          {/key}
+        {/key}
+      {/if}
       {#if entry.transcript !== null}
         <div class="transcript">
           <label for="entry-transcript">Transcript</label>

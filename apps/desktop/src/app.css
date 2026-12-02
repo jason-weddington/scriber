@@ -599,6 +599,38 @@ button.entry-delete:hover:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
+/* The shown entry's player, below its date: the play/pause button, the
+   position slider filling the row, then elapsed / total in a width that
+   holds "00:00 / 00:00", so the slider never moves while it plays. */
+.player {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+}
+
+.player-position {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.player-position:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.player-time {
+  flex-shrink: 0;
+  min-width: 11ch;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 /* The drawer's search field, above the list. */
 .library-search {
   flex-shrink: 0;

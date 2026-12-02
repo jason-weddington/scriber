@@ -158,7 +158,65 @@ mod tests {
             id: id.to_string(),
             title: title.to_string(),
             summary: summary.to_string(),
+            audio: None,
         }
+    }
+
+    /// `entry` with its audio kept in `file`.
+    fn heard(id: &str, title: &str, summary: &str, file: &str) -> LibraryEntry {
+        LibraryEntry {
+            audio: Some(file.to_string()),
+            ..entry(id, title, summary)
+        }
+    }
+
+    /// `before` with the library's revision (and so the snapshot's) bumped once.
+    fn bumped(before: &Snapshot) -> Snapshot {
+        Snapshot {
+            library_revision: before.library_revision.wrapping_add(1),
+            revision: before.revision.wrapping_add(1),
+            ..before.clone()
+        }
+    }
+
+    #[test]
+    fn an_entry_names_the_audio_it_keeps() {
+        let w = World::default();
+        put_entry(&w, "20261026-090000", "2026-10-26 09:00:00", "none");
+        put_entry(&w, "20261026-100000", "2026-10-26 10:00:00", "wav");
+        put(&w, &entry_path("20261026-100000", "audio.wav"), b"RIFF");
+        put_entry(&w, "20261026-110000", "2026-10-26 11:00:00", "m4a");
+        put(&w, &entry_path("20261026-110000", "audio.m4a"), b"m4a");
+        put_entry(&w, "20261026-120000", "2026-10-26 12:00:00", "both");
+        put(&w, &entry_path("20261026-120000", "audio.m4a"), b"half");
+        put(&w, &entry_path("20261026-120000", "audio.wav"), b"RIFF");
+        put(
+            &w,
+            &entry_path("20261026-120000", "segments/audio.m4a"),
+            b"no",
+        );
+        put_entry(&w, "20261026-130000", "2026-10-26 13:00:00", "nested");
+        put(
+            &w,
+            &entry_path("20261026-130000", "segments/audio.wav"),
+            b"no",
+        );
+        assert_eq!(
+            list(&w.files),
+            [
+                entry("20261026-130000", "2026-10-26 13:00:00", "nested"),
+                heard(
+                    "20261026-120000",
+                    "2026-10-26 12:00:00",
+                    "both",
+                    "audio.wav"
+                ),
+                heard("20261026-110000", "2026-10-26 11:00:00", "m4a", "audio.m4a"),
+                heard("20261026-100000", "2026-10-26 10:00:00", "wav", "audio.wav"),
+                entry("20261026-090000", "2026-10-26 09:00:00", "none"),
+            ],
+            "the wav while it is there (an m4a beside it may be half written), else the m4a, else none"
+        );
     }
 
     #[test]
@@ -324,8 +382,13 @@ mod tests {
         );
         assert_eq!(
             list(&w.files),
-            [entry(ID, "2026-10-26 14:03:09", "Part 1. Part 2.")],
-            "listed"
+            [heard(
+                ID,
+                "2026-10-26 14:03:09",
+                "Part 1. Part 2.",
+                "audio.wav"
+            )],
+            "listed, with its audio"
         );
         let jobs = library_jobs(&w);
         assert_eq!(jobs.len(), 2, "an encode and a summary: {jobs:?}");
@@ -772,8 +835,9 @@ mod tests {
                 let before = d.snapshot(&p);
                 let after = d.complete(w.run_with(&encode, &p), &p);
                 assert_eq!(
-                    after, before,
-                    "an encode without a summarizer changes nothing in the session"
+                    after,
+                    bumped(&before),
+                    "an encode without a summarizer only relists the library"
                 );
                 assert_eq!(
                     *w.encoder.calls.borrow(),
@@ -833,8 +897,21 @@ mod tests {
         let w = World::default();
         let (mut d, encode, _) = archived(&w);
         let before = d.snapshot(&w.library_ports());
+        put(&w, &entry_path(ID, "audio.m4a"), b"m4a");
         let s = d.complete(w.run_with(&encode, &w.library_ports()), &w.library_ports());
-        assert_eq!(s, before, "an encode changes nothing in the session");
+        assert_eq!(
+            s,
+            bumped(&before),
+            "an encode changes nothing in the session but relists the library"
+        );
+        assert_eq!(
+            list(&w.files)
+                .first()
+                .and_then(|e| e.audio.clone())
+                .as_deref(),
+            Some("audio.m4a"),
+            "the entry now names its m4a"
+        );
         assert_eq!(
             *w.encoder.calls.borrow(),
             [(
@@ -1081,7 +1158,7 @@ mod tests {
         let s = d.complete(w.run_with(&summary, &p), &p);
         assert_eq!(
             list(&w.files),
-            [entry(ID, "2026-10-26 14:03:09", "A summary.")],
+            [heard(ID, "2026-10-26 14:03:09", "A summary.", "audio.wav")],
             "the entry is summarized"
         );
         assert_eq!(s.library_revision, before.library_revision + 1, "bumped");
@@ -1340,7 +1417,7 @@ mod tests {
         );
         assert_eq!(
             list(&w.files),
-            [entry(ID, "2026-10-26 14:03:09", "Board notes")],
+            [heard(ID, "2026-10-26 14:03:09", "Board notes", "audio.wav")],
             "listed by its name"
         );
         w.summarizer

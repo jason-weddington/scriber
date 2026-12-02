@@ -176,6 +176,10 @@ pub struct LibraryEntry {
     /// One sentence: the local model's summary, or an excerpt of the
     /// transcript.
     pub summary: String,
+    /// The file in its folder that holds its audio: `audio.wav` until it is
+    /// encoded (and for good when encoding fails), then `audio.m4a`; `None`
+    /// when it keeps neither.
+    pub audio: Option<String>,
 }
 
 /// [`Action::RenameEntry`]'s text: which entry, and the name the user gave

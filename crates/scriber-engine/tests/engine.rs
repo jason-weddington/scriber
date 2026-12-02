@@ -776,13 +776,16 @@ mod tests {
             "2026-10-26 14:03:09",
             "titled by the clock"
         );
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump the revision.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             engine.library(),
             [LibraryEntry {
                 id: "20261026-140309".to_string(),
                 title: "2026-10-26 14:03:09".to_string(),
                 summary: "A dictated note.".to_string(),
+                // The fake encoder writes no m4a, and the encode removed the wav.
+                audio: None,
             }],
             "the summary"
         );
@@ -799,7 +802,7 @@ mod tests {
         let settings_bytes = br#"{"summaries":true}"#;
         write(&dir, "settings.json", settings_bytes);
         let fakes = Fakes::default();
-        let (engine, _rx) = fakes.open(EngineConfig {
+        let (engine, rx) = fakes.open(EngineConfig {
             library_summaries: false,
             ..library_config(&dir)
         });
@@ -810,13 +813,18 @@ mod tests {
             "text"
         );
         let id = "20261026-140309";
+        let listed: Vec<_> = engine
+            .library()
+            .into_iter()
+            .map(|e| (e.id, e.title, e.summary))
+            .collect();
         assert_eq!(
-            engine.library(),
-            [LibraryEntry {
-                id: id.to_string(),
-                title: "2026-10-26 14:03:09".to_string(),
-                summary: "hello world".to_string(),
-            }],
+            listed,
+            [(
+                id.to_string(),
+                "2026-10-26 14:03:09".to_string(),
+                "hello world".to_string()
+            )],
             "the excerpt stays"
         );
         assert_eq!(
@@ -843,10 +851,16 @@ mod tests {
             fakes.summarizer.models.lock().unwrap().is_empty(),
             "summarizer is never called"
         );
+        let _encoded = until(&rx, |s| s.library_revision == 2).unwrap();
         assert_eq!(
             engine.state().library_revision,
-            1,
-            "only the archive bumped the library revision"
+            2,
+            "only the archive and the encode bumped the library revision"
+        );
+        assert_eq!(
+            engine.library().first().map(|e| e.audio.clone()),
+            Some(None),
+            "the fake encoder writes no m4a, and the wav is gone"
         );
     }
 
@@ -1746,9 +1760,9 @@ mod tests {
         let (engine, rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         engine.library_delete("20261026-140309").unwrap();
-        let relisted = until(&rx, |s| s.library_revision == 3).unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 4).unwrap();
         assert_eq!(
             scriber_engine::Snapshot {
                 revision: summarized.revision,
@@ -1903,11 +1917,11 @@ mod tests {
         let (engine, rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         engine
             .library_rename("20261026-140309", "  Board\n notes ")
             .unwrap();
-        let relisted = until(&rx, |s| s.library_revision == 3).unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 4).unwrap();
         assert_eq!(
             scriber_engine::Snapshot {
                 revision: summarized.revision,
@@ -3324,7 +3338,8 @@ mod tests {
             .unwrap();
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump it.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             *fakes.summarizer.models.lock().unwrap(),
             ["gemma3:4b"],
@@ -3339,7 +3354,8 @@ mod tests {
         let (engine, rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump it.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             *fakes.summarizer.models.lock().unwrap(),
             [""],
