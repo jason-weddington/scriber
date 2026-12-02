@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.18.0 - 2026-12-02
+#### Features
+- Add VocabularyOrder::VocabularyFirst to scriber-core and scriber-engine - (09359e0) - vortac-dispatch
+- Add VocabularyOrder::VocabularyFirst and Ollama Cloud cleanup to scriber-core and scriber-engine - (1990a0b) - vortac-dispatch
+
+- - -
+
 ## v0.17.0 - 2026-12-01
 #### Features
 - Add application-managed speech model lifecycle to scriber-core and scriber-engine - (41f9310) - vortac-dispatch
