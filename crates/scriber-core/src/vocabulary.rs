@@ -43,21 +43,50 @@ pub fn prompt(file: &str) -> String {
     prompt_for(&terms(file))
 }
 
-/// The glossary as the transcriber and the cleanup pass see it: the
-/// `learned` terms first ([`crate::learn`]), then the `vocabulary` terms
-/// not equal to a learned one case-insensitively.
+/// How the user's glossary file (`vocabulary.txt`) and learned list
+/// (`learned.txt`) are ordered in Whisper's prompt and AI cleanup's glossary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VocabularyOrder {
+    /// Learned terms first, then vocabulary terms not equal to a learned one
+    /// case-insensitively (the default for standalone Scriber).
+    #[default]
+    LearnedFirst,
+    /// Parsed vocabulary terms first in exact file order and spelling, then
+    /// learned terms not equal to a vocabulary term case-insensitively.
+    VocabularyFirst,
+}
+
+/// The glossary as the transcriber and the cleanup pass see it, ordered by
+/// `order`: the leading list in full, followed by terms from the trailing
+/// list not equal to any leading term case-insensitively.
 #[must_use]
-pub fn glossary(learned: &[String], vocabulary: &[String]) -> Vec<String> {
-    let lowered: Vec<String> = learned.iter().map(|t| t.to_lowercase()).collect();
-    learned
+pub fn glossary_ordered(
+    order: VocabularyOrder,
+    learned: &[String],
+    vocabulary: &[String],
+) -> Vec<String> {
+    let (first, second) = match order {
+        VocabularyOrder::LearnedFirst => (learned, vocabulary),
+        VocabularyOrder::VocabularyFirst => (vocabulary, learned),
+    };
+    let lowered: Vec<String> = first.iter().map(|t| t.to_lowercase()).collect();
+    first
         .iter()
         .chain(
-            vocabulary
+            second
                 .iter()
                 .filter(|t| !lowered.contains(&t.to_lowercase())),
         )
         .cloned()
         .collect()
+}
+
+/// The glossary as the transcriber and the cleanup pass see it: the
+/// `learned` terms first ([`crate::learn`]), then the `vocabulary` terms
+/// not equal to a learned one case-insensitively.
+#[must_use]
+pub fn glossary(learned: &[String], vocabulary: &[String]) -> Vec<String> {
+    glossary_ordered(VocabularyOrder::LearnedFirst, learned, vocabulary)
 }
 
 /// The prompt for a list of terms, by the same budget rule as [`prompt`].
@@ -90,6 +119,21 @@ pub fn prompt_for(terms: &[String]) -> String {
 /// spelling for duplicates and giving unused space back to user terms.
 #[must_use]
 pub fn prompt_with_app(app: &[crate::app_terms::AppTerm], user: &[String]) -> String {
+    prompt_with_app_ordered(VocabularyOrder::LearnedFirst, app, user)
+}
+
+/// Like [`prompt_with_app`], respecting `order`: under
+/// [`VocabularyOrder::LearnedFirst`], duplicate app terms promote the user's
+/// spelling into the app prefix; under [`VocabularyOrder::VocabularyFirst`],
+/// only app terms absent from `user` enter the app prefix, keeping overlaps in
+/// their user position and spelling while preserving the same character
+/// budgets and first-overflow truncation.
+#[must_use]
+pub fn prompt_with_app_ordered(
+    order: VocabularyOrder,
+    app: &[crate::app_terms::AppTerm],
+    user: &[String],
+) -> String {
     let mut remaining = user.to_vec();
     let mut prefix = Vec::new();
     let mut length: usize = 0;
@@ -97,6 +141,9 @@ pub fn prompt_with_app(app: &[crate::app_terms::AppTerm], user: &[String]) -> St
         let found = remaining
             .iter()
             .position(|t| t.to_lowercase() == a.term.to_lowercase());
+        if order == VocabularyOrder::VocabularyFirst && found.is_some() {
+            continue;
+        }
         let text = found
             .and_then(|i| remaining.get(i))
             .unwrap_or(&a.term)

@@ -45,7 +45,7 @@ use crate::settings;
 use crate::store;
 use crate::sync::lock;
 use crate::transcript::{is_silent, join, kept_text, trim_trailing_silence};
-use crate::vocabulary;
+use crate::vocabulary::{self, VocabularyOrder};
 use serde::Serialize;
 
 /// Who owns preparing, loading and releasing the speech model.
@@ -494,11 +494,10 @@ fn log_model(ports: &Ports<'_>, line: &impl Serialize) {
     }
 }
 
-/// The glossary's terms: the learned ones first, then the vocabulary's
-/// ([`vocabulary::glossary`]).
-fn glossary(ports: &Ports<'_>) -> Vec<String> {
+/// The glossary's terms ordered by `order` ([`vocabulary::glossary_ordered`]).
+fn glossary(order: VocabularyOrder, ports: &Ports<'_>) -> Vec<String> {
     let learned = store::learned(ports.files).unwrap_or_default();
-    vocabulary::glossary(&learned, &vocabulary_terms(ports))
+    vocabulary::glossary_ordered(order, &learned, &vocabulary_terms(ports))
 }
 
 /// The terms of the user's glossary file.
@@ -579,6 +578,9 @@ pub struct Dictation {
     source: Option<Source>,
     /// Who owns preparing, loading and releasing the speech model.
     lifecycle: ModelLifecycle,
+    /// How `vocabulary.txt` and `learned.txt` are ordered in Whisper's prompt
+    /// and AI cleanup's glossary.
+    vocabulary_order: VocabularyOrder,
     /// While the cleanup model works on the transcript: Whisper's
     /// transcript and the glossary terms sent with it.
     cleaning: Option<(String, Vec<String>, Vec<AppTerm>)>,
@@ -736,6 +738,23 @@ impl Dictation {
         self.lifecycle
     }
 
+    /// Configures how `vocabulary.txt` and `learned.txt` are ordered in
+    /// Whisper's prompt and AI cleanup's glossary. If a recovered failed
+    /// session already built its prompt, it is rebuilt under `order`.
+    #[must_use]
+    pub fn with_vocabulary_order(mut self, order: VocabularyOrder, ports: &Ports<'_>) -> Self {
+        self.vocabulary_order = order;
+        if self.prompt.is_some() {
+            self.prompt_user_terms = glossary(self.vocabulary_order, ports);
+            self.prompt = Some(vocabulary::prompt_with_app_ordered(
+                self.vocabulary_order,
+                &self.app_terms,
+                &self.prompt_user_terms,
+            ));
+        }
+        self
+    }
+
     /// Whether the session currently owns or expects speech-model activity
     /// (recording, paused, transcribing or downloading the model).
     #[must_use]
@@ -811,8 +830,12 @@ impl Dictation {
                 .iter()
                 .map(|i| (*i, Slot::Failed("interrupted".to_string())))
                 .collect();
-            this.prompt_user_terms = glossary(ports);
-            this.prompt = Some(vocabulary::prompt_with_app(&[], &this.prompt_user_terms));
+            this.prompt_user_terms = glossary(this.vocabulary_order, ports);
+            this.prompt = Some(vocabulary::prompt_with_app_ordered(
+                this.vocabulary_order,
+                &[],
+                &this.prompt_user_terms,
+            ));
             this.phase = Phase::Failed;
             this.error = Some(format!(
                 "The last session was not transcribed. Retry to transcribe its {} recorded {}, or start a new session.",
@@ -934,9 +957,10 @@ impl Dictation {
         self.slots.clear();
         self.next_index = 0;
         self.recorded_ms = 0;
-        self.prompt_user_terms = glossary(ports);
+        self.prompt_user_terms = glossary(self.vocabulary_order, ports);
         self.prompt_app_terms = self.app_terms.iter().map(|a| a.term.clone()).collect();
-        self.prompt = Some(vocabulary::prompt_with_app(
+        self.prompt = Some(vocabulary::prompt_with_app_ordered(
+            self.vocabulary_order,
             &self.app_terms,
             &self.prompt_user_terms,
         ));
@@ -1094,7 +1118,8 @@ impl Dictation {
         self.start(Action::Record, Phase::Ready, ports)?;
         let written: Vec<String> = self.app_terms.iter().map(|a| a.term.clone()).collect();
         if written != self.prompt_app_terms {
-            self.prompt = Some(vocabulary::prompt_with_app(
+            self.prompt = Some(vocabulary::prompt_with_app_ordered(
+                self.vocabulary_order,
                 &self.app_terms,
                 &self.prompt_user_terms,
             ));
@@ -1415,7 +1440,7 @@ impl Dictation {
         }
         let text = join(texts);
         if !text.is_empty() && ports.cleaner.is_some() && settings::load(ports.files).cleanup {
-            let mut terms = glossary(ports);
+            let mut terms = glossary(self.vocabulary_order, ports);
             terms.truncate(cleanup::MAX_TERMS);
             let mut app_terms = Vec::new();
             for app in &self.app_terms {

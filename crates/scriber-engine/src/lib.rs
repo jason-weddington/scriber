@@ -101,6 +101,7 @@ pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
     Recorder, Summarizer, Transcriber, fail,
 };
+pub use scriber_core::vocabulary::VocabularyOrder;
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
 pub use warm::Warmer;
 pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
@@ -226,6 +227,9 @@ pub struct EngineConfig {
     /// ([`Engine::set_context`]) and vocabulary learning, resolved once at
     /// open; [`LexiconSource::None`] disables those dictionary checks.
     pub lexicon: LexiconSource,
+    /// How `vocabulary.txt` and `learned.txt` are ordered in Whisper's prompt
+    /// and AI cleanup's glossary (default [`VocabularyOrder::LearnedFirst`]).
+    pub vocabulary_order: VocabularyOrder,
 }
 
 impl EngineConfig {
@@ -233,8 +237,9 @@ impl EngineConfig {
     /// `data_dir`, no clipboard, no library (with [`Self::library_summaries`]
     /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
     /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
-    /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals, and
-    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary.
+    /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals,
+    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary, and
+    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -250,6 +255,7 @@ impl EngineConfig {
             keep_warm_every: KEEP_WARM_INTERVAL,
             recorder: None,
             lexicon: LexiconSource::Bundled,
+            vocabulary_order: VocabularyOrder::LearnedFirst,
         }
     }
 }
@@ -813,6 +819,7 @@ impl Engine {
             keep_warm_every,
             recorder: _,
             lexicon,
+            vocabulary_order,
         } = config;
         let can_download = matches!(model, ModelSource::Download(_));
         let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
@@ -863,7 +870,8 @@ impl Engine {
             (ModelLifecycle::Managed, ModelSource::Download(source)) => {
                 Dictation::launch_managed_from(source, &ports)
             }
-        };
+        }
+        .with_vocabulary_order(vocabulary_order, &ports);
         drop(guard);
         let engine = Self(inner);
         engine.0.keep_warm.refresh(|| engine.settings());

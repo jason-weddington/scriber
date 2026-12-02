@@ -181,6 +181,8 @@ pub(crate) struct FakeTranscriber {
     pub(crate) eager_decodes: Arc<AtomicU32>,
     /// Calls to `transcribe_loaded`.
     pub(crate) loaded_decodes: Arc<AtomicU32>,
+    /// Prompts passed to `transcribe` and `transcribe_loaded`, in call order.
+    pub(crate) prompts: Arc<Mutex<Vec<Option<String>>>>,
     /// Told when a transcription has the model, before its gate.
     pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
     /// Told when the context initializer starts, before `load_gate`.
@@ -359,9 +361,13 @@ impl Transcriber for FakeTranscriber {
         })
     }
 
-    fn transcribe(&self, samples: &[f32], _prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
         let _eager = self.eager_decodes.fetch_add(1, Ordering::SeqCst);
+        self.prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(prompt.map(str::to_string));
         self.once
             .with(&mut || self.init(), &mut |_| self.decode(samples))
     }
@@ -369,10 +375,14 @@ impl Transcriber for FakeTranscriber {
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        _prompt: Option<&str>,
+        prompt: Option<&str>,
     ) -> Result<Vec<Phrase>, PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
         let _loaded = self.loaded_decodes.fetch_add(1, Ordering::SeqCst);
+        self.prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(prompt.map(str::to_string));
         self.once.with_loaded(&mut |_| self.decode(samples))
     }
 

@@ -20,7 +20,7 @@ mod tests {
         Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
         ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
         OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
-        StreamRecorder, WordList, level_sink,
+        StreamRecorder, VocabularyOrder, WordList, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -5418,5 +5418,153 @@ mod tests {
             );
         }
         let _r1 = engine.shutdown();
+    }
+
+    #[test]
+    fn engine_config_defaults_to_learned_first_and_applies_vocabulary_order_for_fresh_sessions() {
+        assert_eq!(
+            EngineConfig::new("/data").vocabulary_order,
+            VocabularyOrder::LearnedFirst,
+            "EngineConfig::new defaults to LearnedFirst"
+        );
+        assert_eq!(
+            VocabularyOrder::default(),
+            VocabularyOrder::LearnedFirst,
+            "VocabularyOrder::default is LearnedFirst"
+        );
+
+        let paths = [
+            (
+                ModelLifecycle::Eager,
+                ModelSource::Local(PathBuf::from("/model.bin")),
+            ),
+            (
+                ModelLifecycle::Eager,
+                ModelSource::Download(Source::default()),
+            ),
+            (
+                ModelLifecycle::Managed,
+                ModelSource::Local(PathBuf::from("/model.bin")),
+            ),
+            (
+                ModelLifecycle::Managed,
+                ModelSource::Download(Source::default()),
+            ),
+        ];
+
+        for (lifecycle, model) in paths {
+            let dir = TempDir::new().unwrap();
+            write(&dir, "learned.txt", b"tightbeam\nonlylearned\n");
+            write(&dir, "vocabulary.txt", b"First\nTightBeam\n");
+            let fakes = Fakes::default();
+            let (engine, _events) = fakes.open(EngineConfig {
+                model_lifecycle: lifecycle,
+                model,
+                vocabulary_order: VocabularyOrder::VocabularyFirst,
+                ..config(&dir)
+            });
+            if lifecycle == ModelLifecycle::Managed {
+                engine.load_model().unwrap();
+            }
+            let _rec = engine.record().unwrap();
+            let _text = engine.stop_and_wait(PATIENCE).unwrap();
+            let prompt = fakes
+                .transcriber
+                .prompts
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .flatten()
+                .unwrap();
+            assert!(
+                prompt.ends_with("Glossary: First, TightBeam, onlylearned."),
+                "fresh {lifecycle:?} prompt: {prompt}"
+            );
+            let _report = engine.shutdown();
+        }
+
+        let default_dir = TempDir::new().unwrap();
+        write(&default_dir, "learned.txt", b"tightbeam\nonlylearned\n");
+        write(&default_dir, "vocabulary.txt", b"First\nTightBeam\n");
+        let default_fakes = Fakes::default();
+        let (default_engine, _default_events) = default_fakes.open(config(&default_dir));
+        let _default_rec = default_engine.record().unwrap();
+        let _default_text = default_engine.stop_and_wait(PATIENCE).unwrap();
+        let default_prompt = default_fakes
+            .transcriber
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten()
+            .unwrap();
+        assert!(
+            default_prompt.ends_with("Glossary: tightbeam, onlylearned, First."),
+            "default LearnedFirst prompt: {default_prompt}"
+        );
+        let _default_report = default_engine.shutdown();
+    }
+
+    #[test]
+    fn engine_with_adapters_applies_vocabulary_order_to_recovered_sessions_on_every_launch_path() {
+        let wav = scriber_core::audio::encode_wav(&vec![0.5_f32; 16_000]);
+        let paths = [
+            (
+                ModelLifecycle::Eager,
+                ModelSource::Local(PathBuf::from("/model.bin")),
+            ),
+            (
+                ModelLifecycle::Eager,
+                ModelSource::Download(Source::default()),
+            ),
+            (
+                ModelLifecycle::Managed,
+                ModelSource::Local(PathBuf::from("/model.bin")),
+            ),
+            (
+                ModelLifecycle::Managed,
+                ModelSource::Download(Source::default()),
+            ),
+        ];
+
+        for (lifecycle, model) in paths {
+            let dir = TempDir::new().unwrap();
+            write(&dir, "learned.txt", b"tightbeam\nonlylearned\n");
+            write(&dir, "vocabulary.txt", b"First\nTightBeam\n");
+            write(&dir, "segments/segment-0000.wav", &wav);
+            let fakes = Fakes::default();
+            let (engine, _events) = fakes.open(EngineConfig {
+                model_lifecycle: lifecycle,
+                model,
+                vocabulary_order: VocabularyOrder::VocabularyFirst,
+                ..config(&dir)
+            });
+            assert_eq!(
+                engine.state().phase,
+                Phase::Failed,
+                "recovered interrupted session starts Failed"
+            );
+            if lifecycle == ModelLifecycle::Managed {
+                engine.load_model().unwrap();
+            }
+            let _retrying = engine.retry().unwrap();
+            let _text = engine.wait(PATIENCE).unwrap();
+            let prompt = fakes
+                .transcriber
+                .prompts
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .flatten()
+                .unwrap();
+            assert!(
+                prompt.ends_with("Glossary: First, TightBeam, onlylearned."),
+                "recovered {lifecycle:?} prompt: {prompt}"
+            );
+            let _report = engine.shutdown();
+        }
     }
 }

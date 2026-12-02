@@ -12,7 +12,7 @@ mod tests {
     };
     use scriber_core::model::{Action, Phase, Snapshot};
     use scriber_core::ports::{Captured, Phrase, PortError};
-    use scriber_core::vocabulary::STYLE;
+    use scriber_core::vocabulary::{STYLE, VocabularyOrder};
 
     use scriber_core::library::{entry_path, list};
     use scriber_core::ports::Files as _;
@@ -3413,6 +3413,187 @@ mod tests {
             calls.first().and_then(|(_, prompt)| prompt.clone()),
             Some(format!("{STYLE} Glossary: tightbeam, Rust.")),
             "prompt"
+        );
+    }
+
+    #[test]
+    fn vocabulary_first_preserves_order_with_overlapping_app_terms_and_cleanup_truncation() {
+        let w = World::default();
+        cleanup_on(&w);
+        w.files.write(LEARNED, b"tightbeam\nonlylearned\n").unwrap();
+        w.files
+            .set_vocabulary(Some("FirstVocab\nSecondVocab\nTightBeam\n"));
+        let p = w.library_cleaner_ports();
+        let mut d = idle(&w).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
+        d.set_terms(vec![
+            app("secondvocab", Some("second vocab")),
+            app("AppOnly", Some("app only")),
+        ]);
+        d.set_context(strings(&["Use StreamRecorder now"]));
+        d.new_session(&p).unwrap();
+        // Record-time app refresh must also keep VocabularyFirst order.
+        d.set_terms(vec![
+            app("secondvocab", Some("second vocab")),
+            app("AppRefreshed", None),
+        ]);
+        d.record(&p).unwrap();
+        let segment = d.pause(&p).unwrap().unwrap();
+        assert!(d.done(&p).unwrap().is_none(), "paused");
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Ok(CLAWED.to_string()));
+        let s = d.complete(w.run(&segment), &p);
+        assert_eq!(s.phase, Phase::Transcribing, "waiting for cleanup");
+        let calls = w.transcriber.calls.borrow().clone();
+        let (_, prompt) = calls.first().unwrap();
+        assert_eq!(
+            prompt.as_deref(),
+            Some(
+                format!(
+                    "{STYLE} Glossary: AppRefreshed, FirstVocab, SecondVocab, TightBeam, onlylearned."
+                )
+                .as_str()
+            ),
+            "fresh Whisper prompt preserves file order even when second vocab term is in app terms"
+        );
+        let job = w.queue.jobs.borrow_mut().pop().unwrap();
+        let _outcome = w.run_with(&job, &p);
+        let requests = w.cleaner.calls.borrow();
+        let (_, request) = requests.first().unwrap();
+        assert_eq!(
+            request,
+            &format!(
+                "Glossary:\nFirstVocab\nSecondVocab\nTightBeam\nonlylearned\nAppRefreshed\nStreamRecorder\n\nTranscript:\n{CLAWED}"
+            ),
+            "cleanup request keeps VocabularyFirst user terms before appended app and context terms"
+        );
+    }
+
+    #[test]
+    fn vocabulary_first_cleanup_truncates_to_200_ordered_user_terms_before_app_and_context() {
+        let w = World::default();
+        cleanup_on(&w);
+        let mut vocab = String::new();
+        for i in 1..=199 {
+            writeln!(vocab, "vocab{i:03}").unwrap();
+        }
+        w.files.set_vocabulary(Some(&vocab));
+        w.files
+            .write(LEARNED, b"learnedKept\nlearnedDropped\n")
+            .unwrap();
+        let p = w.library_cleaner_ports();
+        let mut d = idle(&w).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
+        d.set_terms(vec![app("AppTail", None)]);
+        d.set_context(strings(&["Check StreamRecorder"]));
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let segment = d.pause(&p).unwrap().unwrap();
+        assert!(d.done(&p).unwrap().is_none(), "paused");
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Ok(CLAWED.to_string()));
+        let s = d.complete(w.run(&segment), &p);
+        assert_eq!(s.phase, Phase::Transcribing, "waiting for cleanup");
+        let job = w.queue.jobs.borrow_mut().pop().unwrap();
+        let _outcome = w.run_with(&job, &p);
+        let requests = w.cleaner.calls.borrow();
+        let (_, request) = requests.first().unwrap();
+        let glossary_block = request
+            .strip_prefix("Glossary:\n")
+            .unwrap()
+            .split("\n\nTranscript:\n")
+            .next()
+            .unwrap();
+        let lines: Vec<&str> = glossary_block.lines().collect();
+        assert_eq!(lines.len(), 202, "200 user + 1 app + 1 context");
+        assert_eq!(lines[0], "vocab001", "first vocab term");
+        assert_eq!(lines[198], "vocab199", "199th vocab term");
+        assert_eq!(lines[199], "learnedKept", "200th user slot goes to learned");
+        assert!(
+            !lines.contains(&"learnedDropped"),
+            "201st user term truncated"
+        );
+        assert_eq!(lines[200], "AppTail", "app term follows 200 user terms");
+        assert_eq!(
+            lines[201], "StreamRecorder",
+            "context term follows app terms"
+        );
+    }
+
+    #[test]
+    fn a_recovered_session_with_vocabulary_first_rebuilds_prompt_for_retry() {
+        let w = World::default();
+        w.files.write(LEARNED, b"tightbeam\nonlylearned\n").unwrap();
+        w.files.set_vocabulary(Some("Rust\nTightBeam\n"));
+        // Idle recovery has no cached prompt, so with_vocabulary_order does not read glossary files.
+        let p = w.ports();
+        let idle_session = Dictation::recover(&p);
+        w.files.reads.borrow_mut().clear();
+        let _idle_vocab_first =
+            idle_session.with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
+        assert!(
+            w.files.reads.borrow().is_empty(),
+            "idle session without cached prompt skips rebuilding glossary: {:?}",
+            w.files.reads.borrow()
+        );
+
+        // Recovered failed session rebuilds cached prompt and prompt_user_terms on with_vocabulary_order.
+        w.files.put_segment(0, encode_wav(&speech(16_000)));
+        let mut d =
+            Dictation::recover(&p).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
+        let jobs = d.retry(&p).unwrap();
+        let _: Snapshot = d.complete(w.run(jobs.first().unwrap()), &p);
+        let calls = w.transcriber.calls.borrow();
+        assert_eq!(
+            calls.first().and_then(|(_, prompt)| prompt.clone()),
+            Some(format!("{STYLE} Glossary: Rust, TightBeam, onlylearned.")),
+            "recovered Retry prompt uses VocabularyFirst"
+        );
+
+        // Rebuilding a Ready session via with_vocabulary_order updates prompt_user_terms for record-time refresh.
+        let w2 = World::default();
+        w2.files.write(LEARNED, b"tightbeam\n").unwrap();
+        w2.files.set_vocabulary(Some("Rust\nTightBeam\n"));
+        let p2 = w2.ports();
+        let mut ready = idle(&w2);
+        ready.new_session(&p2).unwrap();
+        let mut ready = ready.with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p2);
+        ready.set_terms(vec![app("tightbeam", None), app("AppOnly", None)]);
+        ready.record(&p2).unwrap();
+        app_heard(&mut ready, &w2, &p2, "Hello.");
+        assert_eq!(
+            last_prompt(&w2),
+            format!("{STYLE} Glossary: AppOnly, Rust, TightBeam."),
+            "record-time app refresh uses rebuilt VocabularyFirst prompt_user_terms"
+        );
+    }
+
+    #[test]
+    fn learned_spellings_are_enforced_with_vocabulary_first() {
+        let w = World::default();
+        w.files.write(LEARNED, b"tightbeam\n").unwrap();
+        w.files.set_vocabulary(Some("First\nTightBeam\n"));
+        let p = w.ports();
+        let mut d = idle(&w).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let job = d.pause(&p).unwrap().unwrap();
+        assert!(d.done(&p).unwrap().is_none(), "paused");
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Ok("open tight beam and TightBeam now".to_string()));
+        let s = d.complete(w.run(&job), &p);
+        assert_eq!(
+            s.text, "open tightbeam and tightbeam now",
+            "learned split and spelling enforced independently of VocabularyFirst merge precedence"
+        );
+        assert_eq!(
+            *w.clipboard.writes.borrow(),
+            ["open tightbeam and tightbeam now"],
+            "clipboard gets enforced text"
         );
     }
 

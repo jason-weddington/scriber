@@ -3,7 +3,8 @@
 #[cfg(test)]
 mod tests {
     use scriber_core::vocabulary::{
-        MAX_PROMPT_CHARS, PREFIX, SEPARATOR, STYLE, glossary, prompt, prompt_for,
+        MAX_PROMPT_CHARS, PREFIX, SEPARATOR, STYLE, VocabularyOrder, glossary, glossary_ordered,
+        prompt, prompt_for,
     };
 
     #[test]
@@ -143,6 +144,37 @@ mod tests {
             "the same rule"
         );
     }
+
+    #[test]
+    fn vocabulary_first_preserves_vocabulary_order_and_spelling_and_appends_learned() {
+        assert_eq!(
+            VocabularyOrder::default(),
+            VocabularyOrder::LearnedFirst,
+            "default order is LearnedFirst"
+        );
+        let learned = strings(&["tightbeam", "OnlyLearned", "VORTAC"]);
+        let vocab = strings(&["Rust", "TightBeam", "Vortac"]);
+        assert_eq!(
+            glossary_ordered(VocabularyOrder::LearnedFirst, &learned, &vocab),
+            glossary(&learned, &vocab),
+            "LearnedFirst matches glossary"
+        );
+        assert_eq!(
+            glossary_ordered(VocabularyOrder::VocabularyFirst, &learned, &vocab),
+            strings(&["Rust", "TightBeam", "Vortac", "OnlyLearned"]),
+            "vocabulary order and spelling preserved; absent learned terms appended"
+        );
+        assert_eq!(
+            glossary_ordered(VocabularyOrder::VocabularyFirst, &learned, &[]),
+            learned,
+            "learned alone when vocabulary is empty"
+        );
+        assert_eq!(
+            glossary_ordered(VocabularyOrder::VocabularyFirst, &[], &vocab),
+            vocab,
+            "vocabulary alone when learned is empty"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +221,77 @@ mod app_tests {
         assert!(
             prompt_with_app(&[app("a".repeat(201)), app("z".into())], &["User".into()])
                 .ends_with("Glossary: User.")
+        );
+    }
+
+    #[test]
+    fn vocabulary_first_app_prefix_skips_overlaps_and_keeps_user_order_and_budgets() {
+        use scriber_core::app_terms::AppTerm;
+        use scriber_core::vocabulary::{
+            STYLE, VocabularyOrder, prompt_with_app, prompt_with_app_ordered,
+        };
+        let app = |term: String| AppTerm {
+            term,
+            spoken: Some("never spoken here".into()),
+        };
+        let user = vec![
+            "First".to_string(),
+            "Second".to_string(),
+            "Third".to_string(),
+        ];
+        let apps = vec![app("second".into()), app("AppOnly".into())];
+        assert_eq!(
+            prompt_with_app_ordered(VocabularyOrder::LearnedFirst, &apps, &user),
+            prompt_with_app(&apps, &user),
+            "LearnedFirst delegates identically to prompt_with_app"
+        );
+        assert_eq!(
+            prompt_with_app(&apps, &user),
+            format!("{STYLE} Glossary: Second, AppOnly, First, Third."),
+            "LearnedFirst promotes duplicate app term ahead of First"
+        );
+        assert_eq!(
+            prompt_with_app_ordered(VocabularyOrder::VocabularyFirst, &apps, &user),
+            format!("{STYLE} Glossary: AppOnly, First, Second, Third."),
+            "VocabularyFirst keeps AppOnly in prefix and keeps Second in file position and user spelling"
+        );
+
+        // Overlapping app term does not consume app share or trigger app-prefix overflow,
+        // while first-overflow truncation still applies to absent app terms and total prompt length.
+        let boundary_apps = vec![
+            app("a".repeat(64)),
+            app("b".repeat(64)),
+            app("c".repeat(64)),
+            app("second".into()),
+            app("dd".into()),
+        ];
+        let boundary_user = vec!["Second".to_string(), "u".repeat(200)];
+        let got = prompt_with_app_ordered(
+            VocabularyOrder::VocabularyFirst,
+            &boundary_apps,
+            &boundary_user,
+        );
+        assert_eq!(got.chars().count(), 500, "exact 500-char prompt budget");
+        assert!(
+            got.ends_with(&format!("dd, Second, {}.", "u".repeat(200))),
+            "overlap stayed in user position while absent app terms filled 200-char share: {got}"
+        );
+
+        let overflow_apps = vec![
+            app("a".repeat(64)),
+            app("b".repeat(64)),
+            app("c".repeat(64)),
+            app("ddd".into()),
+            app("z".into()),
+        ];
+        let overflow_got = prompt_with_app_ordered(
+            VocabularyOrder::VocabularyFirst,
+            &overflow_apps,
+            &["First".to_string()],
+        );
+        assert!(
+            overflow_got.ends_with(&format!("{}, First.", "c".repeat(64))),
+            "first overflowing app term stops app prefix and returns unused share to user terms: {overflow_got}"
         );
     }
 }

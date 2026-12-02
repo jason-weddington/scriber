@@ -208,6 +208,8 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
     pub(crate) fail_read_suffix: RefCell<Option<String>>,
+    /// Paths requested via [`Files::read`].
+    pub(crate) reads: RefCell<Vec<String>>,
 }
 
 impl FakeFiles {
@@ -243,6 +245,7 @@ impl FakeFiles {
 
 impl Files for FakeFiles {
     fn read(&self, path: &str) -> Result<Vec<u8>, PortError> {
+        self.reads.borrow_mut().push(path.to_string());
         if self.fail_read.get()
             || self
                 .fail_read_suffix
