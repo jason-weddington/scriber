@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.18.1 - 2026-12-03
+#### Bug Fixes
+- Configure native-tls platform roots in Ollama ureq client and catch job panics in Engine - (423ca3d) - vortac-dispatch
+- Fix iPadOS Home Screen top scroll-edge fade and traffic-light overlap in Scriber Web - (c8b5fcb) - vortac-dispatch
+
+- - -
+
 ## v0.18.0 - 2026-12-02
 #### Features
 - Add VocabularyOrder::VocabularyFirst to scriber-core and scriber-engine - (09359e0) - vortac-dispatch
