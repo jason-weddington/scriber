@@ -27,8 +27,23 @@ function webPwaHtml(): Plugin {
         tags: [
           { tag: 'meta', attrs: { name: 'apple-mobile-web-app-capable', content: 'yes' }, injectTo: 'head' },
           { tag: 'meta', attrs: { name: 'apple-mobile-web-app-title', content: 'Scriber' }, injectTo: 'head' },
+          {
+            tag: 'meta',
+            attrs: { name: 'theme-color', content: '#f6f5f3', media: '(prefers-color-scheme: light)' },
+            injectTo: 'head',
+          },
+          {
+            tag: 'meta',
+            attrs: { name: 'theme-color', content: '#1c1a19', media: '(prefers-color-scheme: dark)' },
+            injectTo: 'head',
+          },
           { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }, injectTo: 'head' },
           { tag: 'link', attrs: { rel: 'manifest', href: '/manifest.webmanifest' }, injectTo: 'head' },
+          {
+            tag: 'div',
+            attrs: { class: 'ios-status-bar-band', 'aria-hidden': 'true' },
+            injectTo: 'body-prepend',
+          },
         ],
       };
     },

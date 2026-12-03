@@ -48,10 +48,36 @@ body,
   margin: 0;
 }
 
+html,
 body {
   background: var(--bg);
+}
+
+body {
   color: var(--text);
   overflow: hidden;
+}
+
+/* iPadOS 26 Home Screen standalone web apps: a top-edge background sampling
+   strip that prevents UIScrollEdgeEffect liquid-glass blur from washing over
+   the header controls. Hidden outside standalone WebKit. */
+.ios-status-bar-band {
+  display: none;
+}
+
+@media (display-mode: standalone) {
+  @supports (-webkit-touch-callout: none) {
+    .ios-status-bar-band {
+      display: block;
+      position: fixed;
+      inset: 0 0 auto;
+      height: 12px;
+      background-color: var(--bg);
+      background-clip: text;
+      pointer-events: none;
+      z-index: 2147483647;
+    }
+  }
 }
 
 /* The band on top, the library drawer on the left, the recorder (or an entry) beside it. The document order differs (main first, so Tab reaches the recorder's controls first); the grid places each part. */
@@ -65,7 +91,7 @@ body {
   height: 100%;
 }
 
-/* The top band holds the pane's controls and drags the window; windowed it starts after the traffic lights (titleBarStyle Overlay in tauri.conf.json), and in full screen, where the lights leave the window, at --band-inset. */
+/* The top band holds the pane's controls and drags the window; windowed on macOS (titleBarStyle Overlay in tauri.conf.json) and in iPadOS Home Screen standalone web launches it starts after the traffic lights (--traffic-lights), and in macOS full screen, browser tabs, or iPhone Home Screen launches at --band-inset. */
 .band {
   grid-area: band;
   position: relative;

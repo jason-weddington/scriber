@@ -2533,10 +2533,13 @@ test('built web HTML/manifest/icons satisfy PWA contract, desktop/mock HTML stay
     const desktopHtml = readFileSync(join(desktopTempDir, 'index.html'), 'utf8');
     const desktopViewports = desktopHtml.match(/<meta\s+name="viewport"[^>]*>/g) ?? [];
     expect(desktopViewports).toEqual(['<meta name="viewport" content="width=device-width, initial-scale=1.0" />']);
+    expect(desktopHtml).not.toContain('viewport-fit');
     expect(desktopHtml).not.toContain('apple-mobile-web-app-capable');
     expect(desktopHtml).not.toContain('apple-mobile-web-app-title');
+    expect(desktopHtml).not.toContain('theme-color');
     expect(desktopHtml).not.toContain('apple-touch-icon');
     expect(desktopHtml).not.toContain('manifest.webmanifest');
+    expect(desktopHtml).not.toContain('ios-status-bar-band');
   } finally {
     rmSync(desktopTempDir, { recursive: true, force: true });
   }
@@ -2547,21 +2550,144 @@ test('built web HTML/manifest/icons satisfy PWA contract, desktop/mock HTML stay
     await page.locator('meta[name="viewport"]').evaluateAll((els) => els.map((e) => e.getAttribute('content'))),
   ).toEqual(['width=device-width, initial-scale=1.0']);
   await expect(page.locator('meta[name="apple-mobile-web-app-capable"]')).toHaveCount(0);
+  await expect(page.locator('meta[name="theme-color"]')).toHaveCount(0);
   await expect(page.locator('link[rel="manifest"]')).toHaveCount(0);
   await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveCount(0);
+  await expect(page.locator('.ios-status-bar-band')).toHaveCount(0);
 
   // Built web HTML served from stand-in server.
   const server = await startStandInServer({ distDir: testDistDir });
   try {
     await openWeb(page, server.url);
 
-    expect(
-      await page.locator('meta[name="viewport"]').evaluateAll((els) => els.map((e) => e.getAttribute('content'))),
-    ).toEqual(['width=device-width, initial-scale=1.0, user-scalable=no']);
+    const webViewports = await page
+      .locator('meta[name="viewport"]')
+      .evaluateAll((els) => els.map((e) => e.getAttribute('content')));
+    expect(webViewports).toEqual(['width=device-width, initial-scale=1.0, user-scalable=no']);
+    expect(webViewports[0]).not.toContain('viewport-fit=cover');
+
     await expect(page.locator('meta[name="apple-mobile-web-app-capable"]')).toHaveAttribute('content', 'yes');
     await expect(page.locator('meta[name="apple-mobile-web-app-title"]')).toHaveAttribute('content', 'Scriber');
+    expect(
+      await page.locator('meta[name="theme-color"]').evaluateAll((els) =>
+        els.map((el) => ({
+          media: el.getAttribute('media'),
+          content: el.getAttribute('content'),
+        })),
+      ),
+    ).toEqual([
+      { media: '(prefers-color-scheme: light)', content: '#f6f5f3' },
+      { media: '(prefers-color-scheme: dark)', content: '#1c1a19' },
+    ]);
     await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute('href', '/apple-touch-icon.png');
     await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
+
+    // Web HTML prepends the top-edge sampling strip first in <body>, hidden in browser tabs.
+    await expect(page.locator('.ios-status-bar-band')).toHaveCount(1);
+    const firstBodyChild = await page.evaluate(() => {
+      const first = document.body.firstElementChild;
+      return first === null
+        ? null
+        : {
+            tagName: first.tagName,
+            className: first.className,
+            ariaHidden: first.getAttribute('aria-hidden'),
+            outerHTML: first.outerHTML,
+          };
+    });
+    expect(firstBodyChild).toEqual({
+      tagName: 'DIV',
+      className: 'ios-status-bar-band',
+      ariaHidden: 'true',
+      outerHTML: '<div class="ios-status-bar-band" aria-hidden="true"></div>',
+    });
+    await expect(page.locator('.ios-status-bar-band')).toHaveCSS('display', 'none');
+
+    // Both html and body carry the same opaque --bg background in light and dark schemes.
+    for (const [scheme, expectedHex, expectedRgb] of [
+      ['light', '#f6f5f3', 'rgb(246, 245, 243)'],
+      ['dark', '#1c1a19', 'rgb(28, 26, 25)'],
+    ] as const) {
+      await page.emulateMedia({ colorScheme: scheme });
+      const bg = await page.evaluate(() => ({
+        token: getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(),
+        htmlBg: getComputedStyle(document.documentElement).backgroundColor,
+        bodyBg: getComputedStyle(document.body).backgroundColor,
+      }));
+      expect(bg, `${scheme} scheme html/body background`).toEqual({
+        token: expectedHex,
+        htmlBg: expectedRgb,
+        bodyBg: expectedRgb,
+      });
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+
+    // Inspect app.css emitted rules: standalone + WebKit supports guard and strip declarations.
+    const stripRules = await page.evaluate(() => {
+      interface StripRuleInfo {
+        media: string;
+        supports: string;
+        selector: string;
+        display: string;
+        position: string;
+        top: string;
+        right: string;
+        bottom: string;
+        left: string;
+        height: string;
+        backgroundColor: string;
+        backgroundClip: string;
+        pointerEvents: string;
+        zIndex: string;
+      }
+      const found: StripRuleInfo[] = [];
+      for (const sheet of [...document.styleSheets]) {
+        for (const rule of [...sheet.cssRules]) {
+          if (!(rule instanceof CSSMediaRule)) continue;
+          for (const nested of [...rule.cssRules]) {
+            if (!(nested instanceof CSSSupportsRule)) continue;
+            for (const inner of [...nested.cssRules]) {
+              if (inner instanceof CSSStyleRule && inner.selectorText === '.ios-status-bar-band') {
+                found.push({
+                  media: rule.conditionText,
+                  supports: nested.conditionText,
+                  selector: inner.selectorText,
+                  display: inner.style.getPropertyValue('display').trim(),
+                  position: inner.style.getPropertyValue('position').trim(),
+                  top: inner.style.getPropertyValue('top').trim(),
+                  right: inner.style.getPropertyValue('right').trim(),
+                  bottom: inner.style.getPropertyValue('bottom').trim(),
+                  left: inner.style.getPropertyValue('left').trim(),
+                  height: inner.style.getPropertyValue('height').trim(),
+                  backgroundColor: inner.style.getPropertyValue('background-color').trim(),
+                  backgroundClip: inner.style.getPropertyValue('background-clip').trim(),
+                  pointerEvents: inner.style.getPropertyValue('pointer-events').trim(),
+                  zIndex: inner.style.getPropertyValue('z-index').trim(),
+                });
+              }
+            }
+          }
+        }
+      }
+      return found;
+    });
+    expect(stripRules).toHaveLength(1);
+    expect(stripRules[0]?.media.replaceAll(/\s+/g, '')).toBe('(display-mode:standalone)');
+    expect(stripRules[0]?.supports.replaceAll(/\s+/g, '')).toBe('(-webkit-touch-callout:none)');
+    expect(stripRules[0]).toMatchObject({
+      selector: '.ios-status-bar-band',
+      display: 'block',
+      position: 'fixed',
+      top: '0px',
+      right: '0px',
+      bottom: 'auto',
+      left: '0px',
+      height: '12px',
+      backgroundColor: 'var(--bg)',
+      backgroundClip: 'text',
+      pointerEvents: 'none',
+      zIndex: '2147483647',
+    });
 
     // Fetch manifest and verify schema.
     const manifestRes = await page.request.get(`${server.url}/manifest.webmanifest`);
@@ -3515,5 +3641,191 @@ test('changing normalized origin clears prior server data, blocks stale completi
   } finally {
     await serverA.close();
     await serverB.close();
+  }
+});
+
+// ---- iPadOS Home Screen standalone inset, drawer toggle, no shift & axe ----
+
+async function emulateLaunchEnvironment(
+  page: Page,
+  env: {
+    displayModeStandalone: boolean;
+    navigatorStandalone?: unknown;
+    userAgent: string;
+    platform: string;
+    maxTouchPoints: number;
+  },
+): Promise<void> {
+  await page.addInitScript((cfg) => {
+    const originalMatchMedia = window.matchMedia.bind(window);
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => {
+        if (query === '(display-mode: standalone)') {
+          return {
+            matches: cfg.displayModeStandalone,
+            media: query,
+            onchange: null,
+            addListener: () => undefined,
+            removeListener: () => undefined,
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+            dispatchEvent: () => false,
+          } as unknown as MediaQueryList;
+        }
+        return originalMatchMedia(query);
+      },
+    });
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => cfg.userAgent });
+    Object.defineProperty(navigator, 'platform', { configurable: true, get: () => cfg.platform });
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, get: () => cfg.maxTouchPoints });
+    if ('navigatorStandalone' in cfg) {
+      Object.defineProperty(navigator, 'standalone', { configurable: true, get: () => cfg.navigatorStandalone });
+    } else {
+      delete (navigator as { standalone?: unknown }).standalone;
+    }
+  }, env);
+}
+
+async function waitForWebBandSettled(
+  page: Page,
+  server: Awaited<ReturnType<typeof startStandInServer>>,
+): Promise<void> {
+  await expect(status(page)).toHaveText('Click New to start a dictation.');
+  await expect
+    .poll(() => server.log.some((entry) => entry.kind === 'rpc' && entry.call === 'window_fullscreen'))
+    .toBe(true);
+  // Wait for windowFullscreen() promise resolution and Svelte DOM flush.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            resolve();
+          });
+        });
+      }),
+  );
+}
+
+test('iPad Home Screen launch via iPad UA + display-mode: standalone keeps 96px inset, toggles drawer without shift and passes axe', async ({
+  page,
+}) => {
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    initialLibrary: [{ entry: SHAPES.libraryEntry, transcript: 'iPad standalone transcript.' }],
+  });
+  try {
+    await emulateLaunchEnvironment(page, {
+      displayModeStandalone: true,
+      userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPad',
+      maxTouchPoints: 0,
+    });
+    await openWeb(page, server.url);
+    await waitForWebBandSettled(page, server);
+
+    const band = page.locator('.band');
+    const libraryBtn = button(page, 'Library');
+    const drawer = page.locator('#library');
+
+    await expect(band).not.toHaveClass(/\bfullscreen\b/);
+    await expect(band).toHaveCSS('padding-left', '96px');
+    expect((await libraryBtn.boundingBox())?.x).toBe(96);
+
+    // Drawer open state passes axe.
+    await expect(drawer).toBeVisible();
+    await expect(libraryBtn).toHaveAttribute('aria-expanded', 'true');
+    await expectNoAxeViolations(page);
+
+    // Closing the drawer leaves the header Library button in place and passes axe.
+    await expectNoShift(page, libraryBtn, async () => {
+      await libraryBtn.click();
+      await expect(drawer).toBeHidden();
+    });
+    await expect(libraryBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(band).toHaveCSS('padding-left', '96px');
+    expect((await libraryBtn.boundingBox())?.x).toBe(96);
+    await expectNoAxeViolations(page);
+
+    // Reopening the drawer also leaves the header Library button in place.
+    await expectNoShift(page, libraryBtn, async () => {
+      await libraryBtn.click();
+      await expect(drawer).toBeVisible();
+    });
+    await expect(libraryBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(band).toHaveCSS('padding-left', '96px');
+    expect((await libraryBtn.boundingBox())?.x).toBe(96);
+  } finally {
+    await server.close();
+  }
+});
+
+test('iPad Home Screen launch via MacIntel touch + navigator.standalone fallback keeps 96px inset', async ({
+  page,
+}) => {
+  const server = await startStandInServer({ distDir: testDistDir });
+  try {
+    await emulateLaunchEnvironment(page, {
+      displayModeStandalone: false,
+      navigatorStandalone: true,
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    });
+    await openWeb(page, server.url);
+    await waitForWebBandSettled(page, server);
+
+    const band = page.locator('.band');
+    await expect(band).not.toHaveClass(/\bfullscreen\b/);
+    await expect(band).toHaveCSS('padding-left', '96px');
+    expect((await button(page, 'Library').boundingBox())?.x).toBe(96);
+  } finally {
+    await server.close();
+  }
+});
+
+test('iPad browser tab uses the existing 16px .band inset', async ({ page }) => {
+  const server = await startStandInServer({ distDir: testDistDir });
+  try {
+    await emulateLaunchEnvironment(page, {
+      displayModeStandalone: false,
+      navigatorStandalone: false,
+      userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    });
+    await openWeb(page, server.url);
+    await waitForWebBandSettled(page, server);
+
+    const band = page.locator('.band');
+    await expect(band).toHaveClass(/\bfullscreen\b/);
+    await expect(band).toHaveCSS('padding-left', '16px');
+    expect((await button(page, 'Library').boundingBox())?.x).toBe(16);
+  } finally {
+    await server.close();
+  }
+});
+
+test('iPhone Home Screen launch uses the existing 16px .band inset', async ({ page }) => {
+  const server = await startStandInServer({ distDir: testDistDir });
+  try {
+    await emulateLaunchEnvironment(page, {
+      displayModeStandalone: true,
+      navigatorStandalone: true,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    await openWeb(page, server.url);
+    await waitForWebBandSettled(page, server);
+
+    const band = page.locator('.band');
+    await expect(band).toHaveClass(/\bfullscreen\b/);
+    await expect(band).toHaveCSS('padding-left', '16px');
+    expect((await button(page, 'Library').boundingBox())?.x).toBe(16);
+  } finally {
+    await server.close();
   }
 });
