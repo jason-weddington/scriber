@@ -578,6 +578,94 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('ready, Record meeting focused, with the earphones hint', async ({ page }) => {
+      await open(page);
+      await press(page, 'New');
+      await button(page, 'Record meeting').focus();
+      await expect(page.locator('main .hint')).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('the meeting consent open', async ({ page }) => {
+      await open(page);
+      await press(page, 'New', 'Record meeting');
+      await expect(page.getByRole('dialog', { name: 'Record a meeting?' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('recording a meeting, both meters moving', async ({ page }) => {
+      await open(page, { meetingConsent: '1' });
+      await press(page, 'New', 'Record meeting');
+      await expect(page.locator('main .meter.others .wave')).toHaveAttribute('data-count', /^[1-9]/);
+      await expect(page.locator('main .meter.labelled:not(.others) .wave')).toHaveAttribute('data-count', /^[1-9]/);
+      await expectNoViolations(page);
+    });
+
+    test('a meeting paused, both meters frozen', async ({ page }) => {
+      await open(page, { meetingConsent: '1' });
+      await press(page, 'New', 'Record meeting');
+      await expect(page.locator('main .meter.others .wave')).toHaveAttribute('data-count', /^[1-9]/);
+      await press(page, 'Pause');
+      await expect(page.locator('main .meter.frozen')).toHaveCount(2);
+      await expectNoViolations(page);
+    });
+
+    test('a meeting not hearing the others, Open System Settings… offered', async ({ page }) => {
+      await open(page, { meetingConsent: '1', others: 'fail' });
+      await press(page, 'New', 'Record meeting');
+      await expect(button(page, 'Open System Settings…')).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('a finished meeting, Open meeting offered', async ({ page }) => {
+      await open(page, { meetingConsent: '1' });
+      await hold(page, 'notes');
+      await press(page, 'New', 'Record meeting', 'Done');
+      await expect(button(page, 'Open meeting')).toBeVisible();
+      await expectNoViolations(page);
+      await release(page, 'notes');
+    });
+
+    test('a finished meeting whose system audio was silent', async ({ page }) => {
+      await open(page, { meetingConsent: '1', others: 'silent' });
+      await press(page, 'New', 'Record meeting', 'Done');
+      await expect(page.locator('main .status-row [role="alert"]')).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('a meeting entry with its notes, the notes focused', async ({ page }) => {
+      await open(page, { meetingConsent: '1' });
+      await press(page, 'New', 'Record meeting', 'Done', 'Open meeting');
+      await page.getByRole('region', { name: 'Meeting notes' }).focus();
+      await expectNoViolations(page);
+    });
+
+    test('a meeting entry whose notes failed', async ({ page }) => {
+      await open(page, { meetingConsent: '1', notes: 'fail' });
+      await hold(page, 'notes');
+      await press(page, 'New', 'Record meeting', 'Done', 'Open meeting');
+      await release(page, 'notes');
+      await expect(page.locator('main .status-row [role="alert"]')).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('a meeting entry writing its notes', async ({ page }) => {
+      await open(page, { meetingConsent: '1' });
+      await hold(page, 'notes');
+      await press(page, 'New', 'Record meeting', 'Done', 'Open meeting');
+      await expect(button(page, 'Write notes')).toBeDisabled();
+      await expectNoViolations(page);
+      await release(page, 'notes');
+    });
+
+    test('the library with a meeting row, hovered', async ({ page }) => {
+      await open(page, { meetingConsent: '1', library: '1' });
+      await press(page, 'New', 'Record meeting', 'Done');
+      await page.locator('#library li').first().hover();
+      await expect(page.locator('#library .entry-kind')).toHaveCount(1);
+      await expectNoViolations(page);
+    });
+
     test('session unreadable', async ({ page }) => {
       await open(page, { fail: 'dictation_state' });
       await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();

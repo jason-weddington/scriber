@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, CleanupBackend, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
+import type { Action, CleanupBackend, Download, EntryEdit, EntryExport, EntryRename, EntryStatus, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -43,12 +43,103 @@ export const CONTROLS: Readonly<Record<Phase, readonly Control[]>> = {
   failed: [{ action: 'retry', label: 'Retry', rank: 'primary' }, DISCARD],
 };
 
-export function controlsFor(phase: Phase): readonly Control[] {
-  return CONTROLS[phase];
+/**
+ * Record meeting: a secondary button beside Record in ready (Record keeps the
+ * primary rank and Space; a meeting has no shortcut, so a stray Space never
+ * records other people). Offered only where meetings can be recorded (the Mac
+ * app, not the web build).
+ */
+export const MEETING_CONTROL: Control = { action: 'recordMeeting', label: 'Record meeting', rank: 'secondary' };
+
+/** The buttons the recorder row offers in `phase`, with Record meeting after Record in ready when `meetings` can be recorded. */
+export function controlsFor(phase: Phase, meetings = false): readonly Control[] {
+  const row = CONTROLS[phase];
+  return meetings && phase === 'ready' ? [row[0] as Control, MEETING_CONTROL, ...row.slice(1)] : row;
 }
 
+/** Whether the core accepts `action` in `phase`: the LEGAL table, plus Record meeting, which the core takes only in ready (outside its table). */
 export function allowed(phase: Phase, action: Action): boolean {
-  return LEGAL[phase].includes(action);
+  return action === 'recordMeeting' ? phase === 'ready' : LEGAL[phase].includes(action);
+}
+
+// ---- meetings ------------------------------------------------------------------
+
+/** The line under the ready row's Record meeting. */
+export const MEETING_HINT = "Works best with earphones: Scriber hears your microphone and the other apps' sound.";
+
+/** The first-use consent notice before a meeting records (Settings.meetingConsent). */
+export const MEETING_CONSENT = 'Recording others may require their consent. Let everyone in the meeting know you are recording.';
+
+/** The meeting entry's notes pane while it has none and nothing says why. */
+export const NO_NOTES_YET = 'This meeting has no notes yet.';
+
+/**
+ * Why meeting `id` has no notes: the core's entryStatus for it while the notes
+ * are being written or after they failed (its sentence names the reason),
+ * else NO_NOTES_YET.
+ */
+export function notesReason(status: EntryStatus | null, id: string): string {
+  return status !== null && status.id === id && status.state !== 'done' ? status.text : NO_NOTES_YET;
+}
+
+/** A run of a notes line: its text, and whether it was between `**` marks. */
+export interface NotesRun {
+  text: string;
+  bold: boolean;
+}
+
+/** One block of a meeting's notes, as the note view draws it. */
+export type NotesBlock =
+  | { kind: 'heading'; level: 4 | 5 | 6; runs: NotesRun[] }
+  | { kind: 'list'; items: NotesRun[][] }
+  | { kind: 'paragraph'; runs: NotesRun[] };
+
+/** `text` split into runs at `**bold**` pairs; an unpaired `**` stays as it is. */
+export function notesRuns(text: string): NotesRun[] {
+  return text
+    .split(/\*\*(.+?)\*\*/)
+    .map((part, i) => ({ text: part, bold: i % 2 === 1 }))
+    .filter((run) => run.text !== '');
+}
+
+const HEADING = /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+const BULLET = /^\s*[-*+]\s+(.*)$/;
+
+/**
+ * A meeting's notes (Markdown, as the core accepts them) as blocks to draw:
+ * `#` to `######` headings (shown as h4 to h6, under the pane's own h3: `#`
+ * and `##` are h4), `-`, `*` or `+` bullets (consecutive ones one list),
+ * `**bold**` runs, and every other non-blank line a paragraph (consecutive
+ * lines joined by a space). It returns plain text only, which Svelte escapes
+ * when it draws it: nothing in the notes is ever read as HTML.
+ */
+export function notesBlocks(markdown: string): NotesBlock[] {
+  const blocks: NotesBlock[] = [];
+  let open: NotesBlock | null = null;
+  for (const line of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+    const heading = HEADING.exec(line);
+    const bullet = BULLET.exec(line);
+    if (line.trim() === '') {
+      open = null;
+    } else if (heading !== null) {
+      const level = Math.min(6, Math.max(4, String(heading[1]).length + 2)) as 4 | 5 | 6;
+      blocks.push({ kind: 'heading', level, runs: notesRuns(String(heading[2])) });
+      open = null;
+    } else if (bullet !== null) {
+      const runs = notesRuns(String(bullet[1]).trim());
+      if (open?.kind === 'list') open.items.push(runs);
+      else {
+        open = { kind: 'list', items: [runs] };
+        blocks.push(open);
+      }
+    } else if (open?.kind === 'paragraph') {
+      open.runs.push(...notesRuns(` ${line.trim()}`));
+    } else {
+      open = { kind: 'paragraph', runs: notesRuns(line.trim()) };
+      blocks.push(open);
+    }
+  }
+  return blocks;
 }
 
 /** Recorded time as m:ss (h:mm:ss from an hour), rounded down to the second. */
@@ -171,11 +262,11 @@ export function statusLine(s: Snapshot, copiedShown = true, backend: CleanupBack
     : statusText(shown, backend);
 }
 
-/** The alert the status row shows instead of the status text, if any. */
+/** The alert the status row shows instead of the status text, if any: an action's error, a failed session's, why a meeting does not hear the others, the speech model's. */
 export function statusAlert(s: Snapshot, actionError: string | null): string | null {
   if (actionError !== null) return actionError;
   if (s.phase === 'failed' && s.error !== null) return s.error;
-  return s.modelError;
+  return s.othersError ?? s.modelError;
 }
 
 // ---- the microphone ------------------------------------------------------------------

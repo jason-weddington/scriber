@@ -12,11 +12,17 @@
   // ConfirmDiscard), cleaned up or transcribed again in the background (the
   // core's entryStatus says how it goes), and, when Whisper's text is kept,
   // shown as the changes from it (ChangesView); so can the finished session's.
+  // Record meeting (beside Record, Mac only) records the microphone and the
+  // Mac's system audio, asking once first (ConfirmMeeting); while it records,
+  // two meters say who is heard (You, Others). A meeting entry shows its
+  // notes (NotesView) above its transcript, with Copy notes and Write notes
+  // again, and is never cleaned up or transcribed again.
   import { onMount, tick, untrack } from 'svelte';
 
   import {
     accessibilityOpen,
     act,
+    audioCaptureOpen,
     appVersion,
     configureWebConnection,
     dictationState,
@@ -40,11 +46,15 @@
     libraryCleanAgain,
     libraryEdit,
     libraryTranscribeAgain,
+    meetingRecord,
+    notesCopy,
+    notesWrite,
     observeWebConnectDecision,
     onDictationChanged,
     ollamaModels,
     onFullscreenChanged,
     onLevel,
+    onOthersLevel,
     onWebRebind,
     onWebUiStateChanged,
     pickModelFolder,
@@ -98,6 +108,8 @@
     opensSettings,
     SETTINGS_SHORTCUT,
     LIBRARY_WIDTH_DEFAULT,
+    MEETING_HINT,
+    notesReason,
     SHORTCUTS,
     statusAlert,
     statusLine,
@@ -106,14 +118,16 @@
   import ChangesView from './lib/ChangesView.svelte';
   import ConfirmDelete from './lib/ConfirmDelete.svelte';
   import ConfirmDiscard from './lib/ConfirmDiscard.svelte';
+  import ConfirmMeeting from './lib/ConfirmMeeting.svelte';
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
   import LibraryDrawer from './lib/LibraryDrawer.svelte';
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
+  import NotesView from './lib/NotesView.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
   import TrashIcon from './lib/TrashIcon.svelte';
   import VocabularyEditor from './lib/VocabularyEditor.svelte';
-  import type { Action, CleanupBackend, DeleteTarget, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
+  import type { Action, CleanupBackend, DeleteTarget, EntryKind, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -128,6 +142,10 @@
   // The input levels the waveform draws, oldest first. Kept while paused,
   // cleared once the session leaves recording and paused.
   let levels = $state<number[]>([]);
+  // In a meeting, the system audio's levels (the others), kept and cleared the same way.
+  let othersLevels = $state<number[]>([]);
+  // Whether the meeting consent notice is open (the first Record meeting asks it).
+  let consentOpen = $state(false);
   // The waveform's width in px, which sets how many bars fit.
   let waveWidth = $state(0);
   // Set when a Space keydown ran a shortcut, so its keyup cannot also click
@@ -185,9 +203,11 @@
   let matches = $state<LibraryEntry[] | null>(null);
   let searching = 0;
   // The library entry shown in place of the recorder, if any; `summary` is
-  // its name, `audio` its audio file and `raw` whether it keeps Whisper's
-  // text, kept up to date by each listing.
-  let entry = $state<{ id: string; title: string; summary: string; audio: string | null; raw: boolean; transcript: string | null } | null>(null);
+  // its name, `audio` its audio file, `raw` whether it keeps Whisper's text,
+  // `kind` whether it is a meeting and `notes` a meeting's notes, kept up to
+  // date by each listing.
+  type Shown = { id: string; title: string; summary: string; audio: string | null; raw: boolean; kind: EntryKind; notes: string | null; transcript: string | null };
+  let entry = $state<Shown | null>(null);
   // Editing the shown entry's transcript: whether its box is editable, what
   // it holds, and whether the save is in flight.
   let editing = $state(false);
@@ -306,6 +326,9 @@
   });
   const alert = $derived(snapshot === null ? null : statusAlert(snapshot, actionError));
   const latest = $derived(levels.at(-1) ?? 0);
+  const othersLatest = $derived(othersLevels.at(-1) ?? 0);
+  // The finished meeting's library entry, once the drawer lists it (Open meeting).
+  const archivedMeeting = $derived(snapshot?.phase === 'finished' && snapshot.meeting ? entries.find((e) => e.id === snapshot?.archived) : undefined);
 
   /** Takes a snapshot unless a newer one has already arrived (commands and events race). */
   function accept(next: Snapshot): void {
@@ -318,7 +341,10 @@
       recordingSince = t - Math.max(0, snapshot.recordedMs + t - recordingSince - next.recordedMs);
     if (next.phase === 'recording') recordingSince ??= Date.now();
     else recordingSince = null;
-    if (next.phase !== 'recording' && next.phase !== 'paused') levels = [];
+    if (next.phase !== 'recording' && next.phase !== 'paused') {
+      levels = [];
+      othersLevels = [];
+    }
     if (next.phase === 'finished' && (snapshot?.phase !== 'finished' || snapshot.text !== next.text)) draft = next.text;
     if (next.phase !== 'finished') sessionChangesOn = false;
     const becameReady = next.phase === 'ready' && snapshot?.phase !== 'ready';
@@ -349,6 +375,8 @@
           current.summary = shown.summary;
           current.audio = shown.audio;
           current.raw = shown.raw;
+          current.kind = shown.kind;
+          current.notes = shown.notes;
         }
       }
       if (query.trim() !== '') search(query);
@@ -790,7 +818,7 @@
   async function select(chosen: LibraryEntry): Promise<void> {
     const gen = sessionGeneration;
     const req = ++entryRequest;
-    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, audio: chosen.audio, raw: chosen.raw, transcript: null };
+    entry = { id: chosen.id, title: chosen.title, summary: chosen.summary, audio: chosen.audio, raw: chosen.raw, kind: chosen.kind, notes: chosen.notes, transcript: null };
     entryError = null;
     entryStatus = '';
     renaming = false;
@@ -800,7 +828,7 @@
     try {
       const transcript = await libraryGet(chosen.id);
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
-        entry = { ...(entry as { id: string; title: string; summary: string; audio: string | null; raw: boolean }), transcript };
+        entry = { ...entry, transcript };
       }
     } catch (e) {
       if (gen === sessionGeneration && req === entryRequest && showing(chosen.id)) {
@@ -1195,6 +1223,64 @@
     if (snapshot?.phase === 'recording') levels = pushLevel(levels, level);
   }
 
+  /** A level from the system audio while a meeting records; dropped after Pause like the microphone's. */
+  function hearOthers(level: number): void {
+    if (snapshot?.phase === 'recording') othersLevels = pushLevel(othersLevels, level);
+  }
+
+  /** A recorder row button: Record meeting goes through startMeeting, every other one to the core. */
+  function pressControl(action: Action): void {
+    if (action === 'recordMeeting') startMeeting();
+    else void run(action);
+  }
+
+  /** Record meeting: asks first while the consent notice has never been acknowledged, else records the meeting. */
+  function startMeeting(): void {
+    if (settings.meetingConsent) void run('recordMeeting');
+    else consentOpen = true;
+  }
+
+  /** I understand: the consent is saved, then the meeting records; a failed save records nothing and says why. */
+  function consentGiven(): void {
+    consentOpen = false;
+    saveSettings(
+      { ...settings, meetingConsent: true },
+      () => {
+        void run('recordMeeting');
+      },
+      (msg) => {
+        settings = { ...settings, meetingConsent: false };
+        actionError = msg;
+      },
+    );
+  }
+
+  /** Open System Settings… beside othersError: Privacy & Security, Screen & System Audio Recording. */
+  async function openAudioCapture(): Promise<void> {
+    try {
+      accept(await audioCaptureOpen());
+      actionError = null;
+    } catch (e) {
+      actionError = errorText(e);
+    }
+  }
+
+  /** Open meeting (offered only once the drawer lists it): the finished meeting's entry, shown from the library. */
+  function openMeeting(): void {
+    pick(archivedMeeting as LibraryEntry);
+  }
+
+  /** Copy notes: the core puts the meeting's notes on the clipboard. */
+  async function copyNotes(id: string): Promise<void> {
+    const gen = sessionGeneration;
+    try {
+      accept(await notesCopy(id));
+      if (gen === sessionGeneration && showing(id)) flashEntry(COPIED_NOTICE);
+    } catch (e) {
+      if (gen === sessionGeneration && showing(id)) entryError = errorText(e);
+    }
+  }
+
   async function loadSession(): Promise<void> {
     const gen = sessionGeneration;
     loadError = null;
@@ -1482,7 +1568,7 @@
     busy = true;
     const gen = sessionGeneration;
     try {
-      const next = await act(action, action === 'copy' ? draft : '');
+      const next = await (action === 'recordMeeting' ? meetingRecord() : act(action, action === 'copy' ? draft : ''));
       if (gen === sessionGeneration) {
         accept(next);
         actionError = null;
@@ -1511,6 +1597,7 @@
   onMount(() => {
     void onDictationChanged(accept);
     void onLevel(hear);
+    void onOthersLevel(hearOthers);
     void onFullscreenChanged((on) => {
       fullscreen = on;
     });
@@ -1554,7 +1641,7 @@
     if (snapshot === null || busy) return false;
     if (action === 'downloadModel') return snapshot.modelError !== null && snapshot.download === null;
     const modelReady = snapshot.modelError === null && snapshot.download === null;
-    if ((action === 'record' || action === 'resume') && !modelReady) return false;
+    if ((action === 'record' || action === 'recordMeeting' || action === 'resume') && !modelReady) return false;
     return allowed(snapshot.phase, action);
   }
 
@@ -1576,13 +1663,13 @@
   function settingsClosed(): void { settingsOpen = false; settingsButton?.focus(); focusFromPointer = settingsFromPointer; pointerDown = false; }
 
   // In-window shortcuts: ⌘, opens Settings (in every phase, unless Settings is open or the focus is in a menu); ⌘N is New, Space is Record, Pause and Resume, Return
-  // is Done; with an entry shown, ⌘⌫ asks to move it to the Trash. None acts while Settings, Connect or the Trash confirmation is open. A key whose action the phase does not allow does nothing here.
+  // is Done; with an entry shown, ⌘⌫ asks to move it to the Trash. None acts while Settings, Connect, the meeting consent or the Trash confirmation is open. Record meeting has no key. A key whose action the phase does not allow does nothing here.
   // Handling one cancels its default, so a button that merely has focus from
   // a click is not clicked as well; a button reached with Tab keeps Space and
   // Return for itself. A held key's repeats are swallowed.
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === 'Tab') pointerDown = false;
-    if (settingsOpen || connectOpen || deleteTarget !== null || leaving !== null) return;
+    if (settingsOpen || connectOpen || consentOpen || deleteTarget !== null || leaving !== null) return;
     if (e.target instanceof Element && e.target.closest('[role="menu"]') !== null) return;
     if (opensSettings(e)) {
       e.preventDefault();
@@ -1738,9 +1825,58 @@
           {/key}
         {/key}
       {/if}
+      {#if entry.kind === 'meeting'}
+        <section class="notes" aria-labelledby="notes-name">
+          <div class="transcript-head">
+            <h3 class="transcript-name" id="notes-name">Notes</h3>
+            <div class="transcript-tools">
+              {#if entry.notes !== null}
+                {#if !webBackend}
+                  <button
+                    type="button"
+                    class="tool"
+                    onclick={() => {
+                      if (entry !== null) void copyNotes(entry.id);
+                    }}
+                  >
+                    Copy notes
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="tool"
+                  disabled={redoWorking}
+                  onclick={() => {
+                    if (entry !== null) void redo(entry.id, notesWrite);
+                  }}
+                >
+                  Write notes again
+                </button>
+              {/if}
+            </div>
+          </div>
+          {#if entry.notes !== null}
+            <NotesView notes={entry.notes} />
+          {:else}
+            <div class="notes-none">
+              <p>{notesReason(snapshot?.entryStatus ?? null, entry.id)}</p>
+              <button
+                type="button"
+                class="tool"
+                disabled={redoWorking}
+                onclick={() => {
+                  if (entry !== null) void redo(entry.id, notesWrite);
+                }}
+              >
+                Write notes
+              </button>
+            </div>
+          {/if}
+        </section>
+      {/if}
       {#if entry.transcript !== null}
         {@const transcript = entry.transcript}
-        <div class="transcript">
+        <div class="transcript" class:beside-notes={entry.kind === 'meeting'}>
           <div class="transcript-head">
             {#if entryChanges === null}
               <label for="entry-transcript">Transcript</label>
@@ -1779,6 +1915,7 @@
                     </svg>
                   </button>
                 {/if}
+                {#if entry.kind !== 'meeting'}
                 <button
                   type="button"
                   class="icon entry-action"
@@ -1807,6 +1944,7 @@
                     <path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.5h-2.5" />
                   </svg>
                 </button>
+                {/if}
                 <button
                   type="button"
                   class="icon entry-action"
@@ -1870,6 +2008,12 @@
         {#if snapshot.modelError !== null}
           <button type="button" class="row-action" onclick={() => run('downloadModel')} disabled={!can('downloadModel')}>Retry download</button>
         {/if}
+        {#if snapshot.othersError !== null}
+          <button type="button" class="row-action" onclick={openAudioCapture}>Open System Settings…</button>
+        {/if}
+        {#if archivedMeeting !== undefined}
+          <button type="button" class="row-action" onclick={openMeeting}>Open meeting</button>
+        {/if}
         {#if trashNotice !== null}
           <button type="button" class="row-action" onclick={undoDelete}>Undo</button>
         {:else if snapshot.phase === 'finished' && snapshot.learned.length > 0}
@@ -1903,15 +2047,16 @@
       {/if}
 
       <div class="controls">
-        {#each controlsFor(snapshot.phase) as control (control.action)}
+        {#each controlsFor(snapshot.phase, !webBackend) as control (control.action)}
           {@const keys = SHORTCUTS[control.action]}
           <button
             type="button"
             class={control.rank}
             disabled={!can(control.action)}
             aria-keyshortcuts={keys?.aria}
+            aria-haspopup={control.action === 'recordMeeting' && !settings.meetingConsent ? 'dialog' : undefined}
             onclick={(e) => {
-              if (e.detail <= 1) void run(control.action);
+              if (e.detail <= 1) pressControl(control.action);
             }}
           >
             {control.label}
@@ -1920,8 +2065,15 @@
         {/each}
       </div>
 
+      {#if !webBackend && snapshot.phase === 'ready'}
+        <p class="hint">{MEETING_HINT}</p>
+      {/if}
+
       {#if metering}
-        <div class="meter" class:frozen={snapshot.phase === 'paused'}>
+        <!-- A meeting keeps both meters, You and Others, for as long as it records: the second is
+             never added or taken away within it (expectNoShift in tests/e2e/meeting.spec.ts). -->
+        <div class="meter" class:frozen={snapshot.phase === 'paused'} class:labelled={snapshot.meeting}>
+          {#if snapshot.meeting}<span class="meter-label" aria-hidden="true">You</span>{/if}
           <div class="wave" aria-hidden="true" data-count={levels.length} data-slots={barCount(waveWidth)} bind:clientWidth={waveWidth}>
             {#each bars(levels, barCount(waveWidth)) as level, i (i)}
               <span class="bar" style:--level={level}></span>
@@ -1931,13 +2083,35 @@
             <span class="level-fill" style:--level={latest}></span>
           </div>
           <span class="visually-hidden">
-            {snapshot.phase === 'paused'
+            {snapshot.meeting ? 'You: ' : ''}{snapshot.phase === 'paused'
               ? 'The microphone is off while paused.'
               : latest > 0
                 ? 'The microphone is picking up sound.'
                 : 'Listening for sound from the microphone.'}
           </span>
         </div>
+        {#if snapshot.meeting}
+          <div class="meter labelled others" class:frozen={snapshot.phase === 'paused'}>
+            <span class="meter-label" aria-hidden="true">Others</span>
+            <div class="wave" aria-hidden="true" data-count={othersLevels.length}>
+              {#each bars(othersLevels, barCount(waveWidth)) as level, i (i)}
+                <span class="bar" style:--level={level}></span>
+              {/each}
+            </div>
+            <div class="level" aria-hidden="true">
+              <span class="level-fill" style:--level={othersLatest}></span>
+            </div>
+            <span class="visually-hidden">
+              Others: {snapshot.othersError !== null
+                ? "The other apps' sound is not being captured."
+                : snapshot.phase === 'paused'
+                  ? "The other apps' sound is off while paused."
+                  : othersLatest > 0
+                    ? 'The other apps are playing sound.'
+                    : 'Listening for sound from the other apps.'}
+            </span>
+          </div>
+        {/if}
         {#if snapshot.partial !== ''}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div class="partial" role="region" aria-label="Heard so far" tabindex="0">{snapshot.partial}</div>
@@ -2022,6 +2196,9 @@
     <div class="band-spacer" data-tauri-drag-region></div>
     {#if toggleError !== null}
       <p class="error" role="alert" title={toggleError}>{toggleError}</p>
+    {/if}
+    {#if snapshot !== null && snapshot.meeting && entry === null}
+      <span class="meeting-label" class:live={snapshot.phase === 'recording'} data-tauri-drag-region>Meeting</span>
     {/if}
     {#if snapshot !== null && snapshot.phase !== 'idle' && entry === null}
       <span class="time" class:live={snapshot.phase === 'recording'} title="Recorded time" data-tauri-drag-region>
@@ -2118,6 +2295,14 @@
     ondiscard={discardConfirmed}
     oncancel={() => {
       leaving = null;
+    }}
+  />
+
+  <ConfirmMeeting
+    open={consentOpen}
+    onconfirm={consentGiven}
+    oncancel={() => {
+      consentOpen = false;
     }}
   />
 

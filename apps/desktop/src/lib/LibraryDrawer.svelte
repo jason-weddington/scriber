@@ -1,7 +1,8 @@
 <script lang="ts">
   // The recording library: past dictations, newest first, grouped by day.
   // Each row leads with its summary (up to two lines) and the local time
-  // beneath it. Selecting one shows it in the main pane; the small trash
+  // beneath it (a meeting's time follows a small two-person glyph, named
+  // "Meeting" for assistive tech). Selecting one shows it in the main pane; the small trash
   // button at its top right (shown on hover, focus or selection) asks to move
   // it to the Trash. The search field at the top lists only the entries whose
   // summary or transcript holds what is typed (the core matches it; Escape
@@ -17,10 +18,10 @@
     LIBRARY_WIDTH_MIN,
     LIBRARY_WIDTH_STEP,
     rowSummary,
-    timeLabel,
   } from './format';
   import { tick as nextTick } from 'svelte';
 
+  import EntryTime from './EntryTime.svelte';
   import TrashIcon from './TrashIcon.svelte';
   import type { LibraryEntry } from './types';
 
@@ -235,7 +236,7 @@
                 />
                 <span class="entry-text">
                   <span class="entry-summary">{rowSummary(entry.summary)}</span>
-                  <span class="entry-time">{timeLabel(entry.title)}</span>
+                  <EntryTime {entry} />
                 </span>
               </label>
             </li>
@@ -249,7 +250,7 @@
               }}
             >
               <span class="entry-summary">{rowSummary(entry.summary)}</span>
-              <span class="entry-time">{timeLabel(entry.title)}</span>
+              <EntryTime {entry} />
             </button>
             <button
               type="button"

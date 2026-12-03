@@ -11,8 +11,13 @@ import { open } from './helpers';
 // command names and argument keys it sent against the #[tauri::command]
 // signatures in src-tauri/src/lib.rs, which it reads as text. A command
 // renamed, an argument added or an event renamed on one side fails here.
+// The meeting's system-audio level event is named in the engine
+// (scriber_engine::OTHERS_LEVEL_EVENT, which other apps share) and only
+// emitted by lib.rs, so its name is read from the engine's lib.rs, and
+// lib.rs is checked to import it from there and emit it for Event::OthersLevel.
 
 const LIB_RS = resolve(process.cwd(), 'src-tauri/src/lib.rs');
+const ENGINE_RS = resolve(process.cwd(), '../../crates/scriber-engine/src/lib.rs');
 
 function camel(snake: string): string {
   return snake.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -62,7 +67,7 @@ function registered(src: string): string[] {
 
 function constant(src: string, name: string): string {
   const m = new RegExp(`pub const ${name}: &str = "([^"]+)";`).exec(src);
-  if (!m?.[1]) throw new Error(`${name} not found in lib.rs`);
+  if (!m?.[1]) throw new Error(`${name} not found`);
   return m[1];
 }
 
@@ -154,7 +159,15 @@ const SNAPSHOT = {
 
 test.describe('bridge.ts against the Rust command signatures', () => {
   const src = readFileSync(LIB_RS, 'utf8');
+  const engine = readFileSync(ENGINE_RS, 'utf8');
   const rust = rustCommands(src);
+
+  test('lib.rs takes the others-level event name from the engine and emits it for Event::OthersLevel', () => {
+    expect(constant(engine, 'OTHERS_LEVEL_EVENT')).toBe('dictation-others-level');
+    expect(src).not.toMatch(/pub const OTHERS_LEVEL_EVENT/);
+    expect(src).toMatch(/use scriber_engine::\{[^}]*\bOTHERS_LEVEL_EVENT\b/);
+    expect(src).toMatch(/Event::OthersLevel\(\w+\) => handle\.emit\(OTHERS_LEVEL_EVENT, \w+\)/);
+  });
 
   test('the parser sees every command, and every command is registered with the handler', () => {
     expect(rust.size).toBeGreaterThanOrEqual(2);
@@ -210,30 +223,32 @@ test.describe('bridge.ts against the Rust command signatures', () => {
         const received: unknown[] = [];
         await bridge.onDictationChanged?.((p: unknown) => received.push(p));
         await bridge.onLevel?.((p: unknown) => received.push(p));
+        await bridge.onOthersLevel?.((p: unknown) => received.push(['others', p]));
         // Tauri delivers an event as { event, id, payload }; the bridge hands on the payload.
         callbacks[0]?.({ event: 'dictation-changed', id: 1, payload: snapshot });
         callbacks[1]?.({ event: 'dictation-level', id: 2, payload: 0.5 });
+        callbacks[2]?.({ event: 'dictation-others-level', id: 3, payload: 0.25 });
         log.push({ command: 'received', args: { received } });
         const read = await bridge.windowFullscreen?.();
         const resized: unknown[] = [];
         await bridge.onFullscreenChanged?.((on: unknown) => resized.push(on));
         const tick = () => new Promise((r) => setTimeout(r));
-        const resize = { event: 'tauri://resize', id: 3, payload: { width: 800, height: 600 } };
-        callbacks[2]?.(resize);
+        const resize = { event: 'tauri://resize', id: 4, payload: { width: 800, height: 600 } };
+        callbacks[3]?.(resize);
         await tick();
         fullscreen = false;
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         fullscreen = 'reject';
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         let answerFirst: (on: boolean) => void = () => undefined;
         fullscreen = new Promise<boolean>((r) => {
           answerFirst = r;
         });
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         fullscreen = true;
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         answerFirst(false);
         await tick();
@@ -268,7 +283,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     const listened = sent
       .filter((c) => c.command === 'plugin:event|listen')
       .map((c) => (c.args as { event: string }).event);
-    expect(listened).toEqual([constant(src, 'DICTATION_EVENT'), constant(src, 'LEVEL_EVENT'), 'tauri://resize']);
+    expect(listened).toEqual([constant(src, 'DICTATION_EVENT'), constant(src, 'LEVEL_EVENT'), constant(engine, 'OTHERS_LEVEL_EVENT'), 'tauri://resize']);
 
     // Full screen is read through Tauri's window API, re-read on each resize; the latest answer wins and a failed read delivers nothing.
     expect(sent.find((c) => c.command === 'fullscreen')?.args).toEqual({ read: true, resized: [true, false, true] });
@@ -276,7 +291,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     expect(reads).toHaveLength(6);
     for (const r of reads) expect(r.args).toEqual({ label: 'main' });
 
-    expect(sent.find((c) => c.command === 'received')?.args).toEqual({ received: [SNAPSHOT, 0.5] });
+    expect(sent.find((c) => c.command === 'received')?.args).toEqual({ received: [SNAPSHOT, 0.5, ['others', 0.25]] });
 
     // The vocabulary file's open panel goes through the dialog plugin, a file or null back.
     const panels = sent.filter((c) => c.command === 'plugin:dialog|open');

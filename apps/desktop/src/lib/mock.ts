@@ -119,7 +119,10 @@
 // transcribing, and reads as postProcessing true; the mock cleaner answers the transcript unchanged.) A finished session with a transcript is
 // archived into the library like the core does it (crates/scriber-core/src/library.rs). While recording the
 // mock emits a synthetic input level every LEVEL_MS, like the core's 50 ms
-// windows. The settings' vocabulary is kept like the engine keeps it: '' for
+// windows; while a meeting records it also emits the system audio's level
+// (onOthersLevel, the core's Event::OthersLevel) on the same beat:
+// syntheticOthersLevel, 0 under ?others=silent (the tap hears only zeros), and
+// none under ?others=fail (the system audio never started). The settings' vocabulary is kept like the engine keeps it: '' for
 // the default (answered as MOCK_VOCABULARY), and settings_set's '' keeps the
 // saved path while MOCK_VOCABULARY is saved as ''. The learned list is kept
 // the same way, answered as DEFAULT_LEARNED_VOCABULARY, and the model folder
@@ -234,8 +237,12 @@ export const MEETING_SPLIT_MS = 1000;
 /** Why the system audio will not start under ?others=fail, and why notes fail under ?notes=fail. */
 export const OTHERS_REASON = 'there is no output device';
 export const NOTES_REASON = 'connection refused';
-/** The notes the mock cleaner writes. */
-export const MOCK_NOTES = '## Summary\nA mock meeting.\n\n## Decisions\n- None.\n\n## Action items\n- None.\n\n## Open questions\n- None.\n';
+/** The notes the mock cleaner writes: the core's four sections, with bold runs, an HTML injection attempt (drawn as text) and enough lines to scroll. */
+export const MOCK_NOTES =
+  '## Summary\nA mock meeting about **the launch plan**. Nobody typed <img src=x onerror=alert(1)> on purpose.\n\n' +
+  '## Decisions\n- Ship the beta on **Friday**.\n- Keep the old export.\n\n' +
+  '## Action items\n- Priya: send the draft by Friday.\n- Sam: book the room.\n- You: write the release notes.\n\n' +
+  '## Open questions\n- Who owns support?\n- Is the date firm?\n';
 
 /** The core's others_not_captured and notes_failed. */
 export function othersNotCaptured(why: string): string {
@@ -649,6 +656,11 @@ export function downloadFailed(reason: string): string {
   return `Could not download the speech model: ${reason}.`;
 }
 
+/** The mock system audio's level for its `n`th window: swells out of step with the microphone's, deterministic. */
+export function syntheticOthersLevel(n: number): number {
+  return Math.min(1, 0.08 + 0.7 * Math.abs(Math.cos(n * 0.31)) * (0.6 + 0.4 * Math.cos(n * 0.07)));
+}
+
 /** The mock microphone's level for its `n`th window: speech-like swells, deterministic. */
 export function syntheticLevel(n: number): number {
   return Math.min(1, 0.1 + 0.75 * Math.abs(Math.sin(n * 0.45)) * (0.7 + 0.3 * Math.sin(n * 0.13)));
@@ -1005,6 +1017,7 @@ export class Mock {
   private failing: string | null;
   private readonly listeners = new Set<(s: Snapshot) => void>();
   private readonly levelListeners = new Set<(level: number) => void>();
+  private readonly othersLevelListeners = new Set<(level: number) => void>();
   private readonly acts: Action[] = [];
   private readonly held = new Map<string, { promise: Promise<void>; open: () => void }>();
   private readonly copied: string[] = [];
@@ -1475,6 +1488,12 @@ export class Mock {
   onLevel(cb: (level: number) => void): () => void {
     this.levelListeners.add(cb);
     return () => this.levelListeners.delete(cb);
+  }
+
+  /** The system audio's level while a meeting records (the core's Event::OthersLevel). */
+  onOthersLevel(cb: (level: number) => void): () => void {
+    this.othersLevelListeners.add(cb);
+    return () => this.othersLevelListeners.delete(cb);
   }
 
   private announce(): void {
@@ -1993,12 +2012,16 @@ export class Mock {
     return this.silent ? null : heard(index, this.long);
   }
 
-  /** The fake microphone: a level every LEVEL_MS while recording. */
+  /** The fake microphone: a level every LEVEL_MS while recording; in a meeting whose system audio started, its level too (0 when silent). */
   private startLevels(): void {
+    const others = this.meeting && this.others !== 'fail';
     this.levelTimer = setInterval(() => {
-      const level = syntheticLevel(this.levelCount);
+      const n = this.levelCount;
       this.levelCount += 1;
-      for (const cb of this.levelListeners) cb(level);
+      for (const cb of this.levelListeners) cb(syntheticLevel(n));
+      if (!others) return;
+      const level = this.others === 'silent' ? 0 : syntheticOthersLevel(n);
+      for (const cb of this.othersLevelListeners) cb(level);
     }, LEVEL_MS);
   }
 

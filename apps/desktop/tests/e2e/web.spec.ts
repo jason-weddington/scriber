@@ -2776,8 +2776,13 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(page.locator('button.mic')).toHaveCount(0);
     await expect(page.locator('[aria-haspopup="menu"]')).toHaveCount(0);
     await expect(page.getByRole('menu')).toHaveCount(0);
+    // Meetings need the Mac app (the server has no system audio): no Record meeting, no earphones hint.
+    await expect(page.getByRole('button', { name: 'Record meeting' })).toHaveCount(0);
+    await expect(page.locator('main .hint')).toHaveCount(0);
+    await expect(page.locator('.controls button')).toHaveText([/^Record/, 'Discard']);
 
     await press(page, 'Record');
+    await expect(page.locator('.band .meeting-label')).toHaveCount(0);
     await expect(page.locator('.mic-indicator')).toHaveText('Browser microphone');
     await expect(page.locator('button.mic')).toHaveCount(0);
 

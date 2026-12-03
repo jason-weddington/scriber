@@ -54,6 +54,9 @@ export const DICTATION_EVENT = 'dictation-changed';
 /** The event src-tauri emits with the input level while recording (LEVEL_EVENT in lib.rs). */
 export const LEVEL_EVENT = 'dictation-level';
 
+/** The event src-tauri emits with the system audio's level while a meeting records (scriber_engine::OTHERS_LEVEL_EVENT, emitted in lib.rs). */
+export const OTHERS_LEVEL_EVENT = 'dictation-others-level';
+
 /** True inside the Tauri webview rather than a plain browser. */
 export function underTauri(): boolean {
   return '__TAURI_INTERNALS__' in window;
@@ -446,6 +449,20 @@ export async function onLevel(cb: (level: number) => void): Promise<() => void> 
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return Promise.resolve(web().onLevel(cb));
   if (!underTauri()) return mock().onLevel(cb);
   return listen<number>(LEVEL_EVENT, (e) => {
+    cb(e.payload);
+  });
+}
+
+/**
+ * Subscribes to the system audio's level (0 to 1, about 20 a second) while a
+ * meeting records and the system audio captures: the others on the call.
+ * Never called back in the web build (the server has no system audio and
+ * never sends the event). Resolves to the unsubscribe function.
+ */
+export async function onOthersLevel(cb: (level: number) => void): Promise<() => void> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return Promise.resolve(() => undefined);
+  if (!underTauri()) return mock().onOthersLevel(cb);
+  return listen<number>(OTHERS_LEVEL_EVENT, (e) => {
     cb(e.payload);
   });
 }

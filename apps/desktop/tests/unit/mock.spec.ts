@@ -68,6 +68,7 @@ import {
   refusal,
   rememberTerms,
   syntheticLevel,
+  syntheticOthersLevel,
   title,
   wordList,
 } from '../../src/lib/mock';
@@ -539,6 +540,73 @@ test('while recording the mock microphone sends a level every LEVEL_MS, and stop
   await mock.act('done', '');
   await new Promise((resolve) => setTimeout(resolve, LEVEL_MS * 3));
   expect(levels.length, 'silent once discarded or done').toBe(heardWhileRecording);
+});
+
+test('while a meeting records the mock system audio sends its level on the same beat, like Event::OthersLevel', async () => {
+  const wait = (n: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, LEVEL_MS * n));
+  const mock = new Mock('');
+  const mine: number[] = [];
+  const others: number[] = [];
+  mock.onLevel((l) => mine.push(l));
+  mock.onOthersLevel((l) => others.push(l));
+  await mock.act('new', '');
+  await mock.act('record', '');
+  await wait(3);
+  await mock.act('discard', '');
+  expect(mine.length).toBeGreaterThan(0);
+  expect(others, 'a dictation has no system audio').toEqual([]);
+  await mock.act('recordMeeting', '');
+  await wait(5);
+  await mock.act('pause', '');
+  const heard = others.length;
+  expect(heard).toBeGreaterThan(0);
+  expect(others, 'the same windows as the microphone, its own swells').toEqual(mine.slice(-heard).map((_, i) => syntheticOthersLevel(mine.length - heard + i)));
+  expect(new Set(others).size, 'it moves').toBeGreaterThan(1);
+  for (const l of others) expect(l >= 0 && l <= 1, String(l)).toBe(true);
+  await wait(3);
+  expect(others.length, 'silent while paused').toBe(heard);
+  await mock.act('resume', '');
+  await wait(3);
+  expect(others.length, 'Resume restarts it').toBeGreaterThan(heard);
+  await mock.act('done', '');
+  const done = others.length;
+  await wait(3);
+  expect(others.length, 'silent once done').toBe(done);
+  // A long run of windows stays on the 0..1 scale.
+  for (let n = 0; n < 500; n++) expect(syntheticOthersLevel(n) >= 0 && syntheticOthersLevel(n) <= 1).toBe(true);
+});
+
+test('under ?others=silent the system audio sends only zeros, and under ?others=fail nothing', async () => {
+  const wait = (n: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, LEVEL_MS * n));
+  const silent = new Mock('?others=silent');
+  const zeros: number[] = [];
+  silent.onOthersLevel((l) => zeros.push(l));
+  await silent.act('new', '');
+  await silent.act('recordMeeting', '');
+  await wait(4);
+  await silent.act('discard', '');
+  expect(zeros.length).toBeGreaterThan(0);
+  expect(new Set(zeros)).toEqual(new Set([0]));
+  const failing = new Mock('?others=fail');
+  const none: number[] = [];
+  const mine: number[] = [];
+  failing.onOthersLevel((l) => none.push(l));
+  failing.onLevel((l) => mine.push(l));
+  await failing.act('new', '');
+  await failing.act('recordMeeting', '');
+  await wait(4);
+  await failing.act('discard', '');
+  expect(mine.length, 'the microphone still records').toBeGreaterThan(0);
+  expect(none, 'the system audio never started').toEqual([]);
+  // Unsubscribed, a listener hears no more.
+  const later: number[] = [];
+  const unsubscribe = silent.onOthersLevel((l) => later.push(l));
+  unsubscribe();
+  await silent.act('recordMeeting', '');
+  await wait(3);
+  await silent.act('discard', '');
+  expect(later).toEqual([]);
+  expect(zeros.length, 'still subscribed').toBeGreaterThan(4);
 });
 
 test('the mock logs every action asked for, allowed or not', async () => {
@@ -1743,4 +1811,6 @@ test('a meeting merges its tracks into turns and speaks the core sentences', () 
   expect(AUDIO_CAPTURE_PANE).toBe('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
   expect(MEETING_SPLIT_MS).toBe(1000);
   expect(MOCK_NOTES.startsWith('## Summary\n'), 'notes the core accepts').toBe(true);
+  expect(MOCK_NOTES.endsWith('\n') && !MOCK_NOTES.endsWith('\n\n'), 'as meeting::accept leaves them: one final newline').toBe(true);
+  expect(MOCK_NOTES.match(/^## .+$/gm), "the prompt's four sections").toEqual(['## Summary', '## Decisions', '## Action items', '## Open questions']);
 });

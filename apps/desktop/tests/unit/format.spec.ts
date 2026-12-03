@@ -52,6 +52,13 @@ import {
   exportFileName,
   exportRequest,
   renameRequest,
+  MEETING_CONSENT,
+  MEETING_CONTROL,
+  MEETING_HINT,
+  NO_NOTES_YET,
+  notesBlocks,
+  notesReason,
+  notesRuns,
 } from '../../src/lib/format';
 import type { InputDevices, LibraryEntry, Phase, Snapshot } from '../../src/lib/types';
 
@@ -428,6 +435,146 @@ test('once the copied notice has had its moment the status line says what it wou
   expect(statusLine(rec, false)).toBe('Recording. Pause to think, Done when you have said it all.');
 });
 
+test('the recorder row offers Record meeting beside Record in ready, only where meetings can be recorded', () => {
+  const ready = controlsFor('ready', true);
+  expect(ready.map((c) => c.label)).toEqual(['Record', 'Record meeting', 'Discard']);
+  expect(ready[1]).toEqual(MEETING_CONTROL);
+  expect(MEETING_CONTROL).toEqual({ action: 'recordMeeting', label: 'Record meeting', rank: 'secondary' });
+  expect(controlsFor('ready', false), 'the web build offers no meeting').toEqual(controlsFor('ready'));
+  expect(controlsFor('ready').map((c) => c.label)).toEqual(['Record', 'Discard']);
+  for (const phase of ['idle', 'recording', 'paused', 'transcribing', 'finished', 'failed'] as Phase[]) {
+    expect(controlsFor(phase, true), phase).toEqual(controlsFor(phase));
+  }
+  expect(SHORTCUTS.recordMeeting, 'a meeting has no shortcut, so Space never records other people').toBeUndefined();
+});
+
+test('Record meeting is allowed only in ready, like the core (outside its LEGAL table)', () => {
+  for (const phase of Object.keys(LEGAL) as Phase[]) {
+    expect(allowed(phase, 'recordMeeting'), phase).toBe(phase === 'ready');
+    expect(LEGAL[phase], phase).not.toContain('recordMeeting');
+  }
+});
+
+test('the meeting sentences', () => {
+  expect(MEETING_HINT).toBe("Works best with earphones: Scriber hears your microphone and the other apps' sound.");
+  expect(MEETING_CONSENT).toBe('Recording others may require their consent. Let everyone in the meeting know you are recording.');
+  expect(NO_NOTES_YET).toBe('This meeting has no notes yet.');
+});
+
+test("why a meeting has no notes: its status while they are written or after they failed, else that it has none yet", () => {
+  const working = { id: 'm', state: 'working' as const, text: 'Writing the meeting notes…' };
+  const failed = { id: 'm', state: 'failed' as const, text: 'Could not write the notes: connection refused.' };
+  expect(notesReason(null, 'm')).toBe(NO_NOTES_YET);
+  expect(notesReason(working, 'm')).toBe('Writing the meeting notes…');
+  expect(notesReason(failed, 'm')).toBe('Could not write the notes: connection refused.');
+  expect(notesReason({ ...failed, id: 'other' }, 'm'), "another entry's status").toBe(NO_NOTES_YET);
+  expect(notesReason({ id: 'm', state: 'done', text: 'Notes written.' }, 'm')).toBe(NO_NOTES_YET);
+});
+
+test('notes runs split at **bold** pairs, an unpaired ** staying as text', () => {
+  expect(notesRuns('plain')).toEqual([{ text: 'plain', bold: false }]);
+  expect(notesRuns('a **b** c')).toEqual([
+    { text: 'a ', bold: false },
+    { text: 'b', bold: true },
+    { text: ' c', bold: false },
+  ]);
+  expect(notesRuns('**all**')).toEqual([{ text: 'all', bold: true }]);
+  expect(notesRuns('**one** and **two**')).toEqual([
+    { text: 'one', bold: true },
+    { text: ' and ', bold: false },
+    { text: 'two', bold: true },
+  ]);
+  expect(notesRuns('2 ** 3 is **8')).toEqual([
+    { text: '2 ', bold: false },
+    { text: ' 3 is ', bold: true },
+    { text: '8', bold: false },
+  ]);
+  expect(notesRuns('a ** b')).toEqual([{ text: 'a ** b', bold: false }]);
+  expect(notesRuns('****')).toEqual([{ text: '****', bold: false }]);
+  expect(notesRuns('')).toEqual([]);
+});
+
+test('notes become headings, lists and paragraphs', () => {
+  const md = '## Summary\nWe met.\nIt went **well**.\n\n## Decisions\n- Ship it.\n* Keep **both**.\n+ Third.\n\n## Open questions\n- None.\n';
+  expect(notesBlocks(md)).toEqual([
+    { kind: 'heading', level: 4, runs: [{ text: 'Summary', bold: false }] },
+    {
+      kind: 'paragraph',
+      runs: [
+        { text: 'We met.', bold: false },
+        { text: ' It went ', bold: false },
+        { text: 'well', bold: true },
+        { text: '.', bold: false },
+      ],
+    },
+    { kind: 'heading', level: 4, runs: [{ text: 'Decisions', bold: false }] },
+    {
+      kind: 'list',
+      items: [
+        [{ text: 'Ship it.', bold: false }],
+        [
+          { text: 'Keep ', bold: false },
+          { text: 'both', bold: true },
+          { text: '.', bold: false },
+        ],
+        [{ text: 'Third.', bold: false }],
+      ],
+    },
+    { kind: 'heading', level: 4, runs: [{ text: 'Open questions', bold: false }] },
+    { kind: 'list', items: [[{ text: 'None.', bold: false }]] },
+  ]);
+});
+
+test('heading levels sit under the pane: # and ## are h4, ### h5, deeper h6; closing #s go', () => {
+  const levels = notesBlocks('# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six ##\n####### Seven').map((b) =>
+    b.kind === 'heading' ? [b.level, b.runs.map((r) => r.text).join('')] : [b.kind],
+  );
+  expect(levels).toEqual([
+    [4, 'One'],
+    [4, 'Two'],
+    [5, 'Three'],
+    [6, 'Four'],
+    [6, 'Five'],
+    [6, 'Six'],
+    ['paragraph'],
+  ]);
+  expect(notesBlocks('#hashtag'), 'no space: not a heading').toEqual([{ kind: 'paragraph', runs: [{ text: '#hashtag', bold: false }] }]);
+  expect(notesBlocks('## C# notes'), 'a # inside stays').toEqual([{ kind: 'heading', level: 4, runs: [{ text: 'C# notes', bold: false }] }]);
+});
+
+test('a blank line ends a list or a paragraph; a heading ends either; Windows line endings read the same', () => {
+  expect(notesBlocks('- a\n\n- b').map((b) => b.kind)).toEqual(['list', 'list']);
+  expect(notesBlocks('one\n\ntwo').map((b) => b.kind)).toEqual(['paragraph', 'paragraph']);
+  expect(notesBlocks('- a\nafter').map((b) => b.kind), 'a line after a list starts a paragraph').toEqual(['list', 'paragraph']);
+  expect(notesBlocks('para\n- a').map((b) => b.kind)).toEqual(['paragraph', 'list']);
+  expect(notesBlocks('- a\n## H\n- b').map((b) => b.kind)).toEqual(['list', 'heading', 'list']);
+  expect(notesBlocks('text\n## H\nmore').map((b) => b.kind)).toEqual(['paragraph', 'heading', 'paragraph']);
+  expect(notesBlocks('## A\r\n- b\r\n\r\nc\rd')).toEqual(notesBlocks('## A\n- b\n\nc\nd'));
+  expect(notesBlocks('  - indented')).toEqual([{ kind: 'list', items: [[{ text: 'indented', bold: false }]] }]);
+  expect(notesBlocks('-not a bullet')).toEqual([{ kind: 'paragraph', runs: [{ text: '-not a bullet', bold: false }] }]);
+  expect(notesBlocks('')).toEqual([]);
+  expect(notesBlocks('\n  \n\t\n')).toEqual([]);
+});
+
+test('notes never carry markup: an injection attempt is plain text in the blocks', () => {
+  const attack = '<img src=x onerror=alert(1)>';
+  const md = `## Summary <script>alert(1)</script>\n${attack}\n- **<b onclick=alert(1)>x</b>**\n- [link](javascript:alert(1)) &amp; &lt;`;
+  const blocks = notesBlocks(md);
+  expect(blocks).toEqual([
+    { kind: 'heading', level: 4, runs: [{ text: 'Summary <script>alert(1)</script>', bold: false }] },
+    { kind: 'paragraph', runs: [{ text: attack, bold: false }] },
+    {
+      kind: 'list',
+      items: [[{ text: '<b onclick=alert(1)>x</b>', bold: true }], [{ text: '[link](javascript:alert(1)) &amp; &lt;', bold: false }]],
+    },
+  ]);
+  // Every block is text runs and nothing else: no field holds HTML for the view to inject.
+  for (const block of blocks) {
+    const runs = block.kind === 'list' ? block.items.flat() : block.runs;
+    for (const run of runs) expect(Object.keys(run).sort()).toEqual(['bold', 'text']);
+  }
+});
+
 test('the status alert: action error, then failure, then model error', () => {
   const failed: Snapshot = { ...base, phase: 'failed', error: 'boom', modelError: 'no model' };
   expect(statusAlert(failed, 'act')).toBe('act');
@@ -436,6 +583,11 @@ test('the status alert: action error, then failure, then model error', () => {
   expect(statusAlert({ ...failed, phase: 'ready' }, null)).toBe('no model');
   expect(statusAlert({ ...base, modelError: 'no model' }, 'act')).toBe('act');
   expect(statusAlert(base, null)).toBeNull();
+  const others = "Others' voices are not being captured: there is no output device. Only your microphone is recording.";
+  const meeting: Snapshot = { ...base, phase: 'recording', meeting: true, othersError: others, modelError: 'no model' };
+  expect(statusAlert(meeting, null), "why the others are not heard, before the model's error").toBe(others);
+  expect(statusAlert(meeting, 'act')).toBe('act');
+  expect(statusAlert({ ...meeting, phase: 'failed', error: 'boom' }, null)).toBe('boom');
 });
 
 test('the default toggle shortcut is the core\'s Opt+Cmd+D', () => {
