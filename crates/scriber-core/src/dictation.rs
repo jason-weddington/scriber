@@ -218,6 +218,16 @@ impl Job {
         }
     }
 
+    /// Builds a failed [`Outcome`] for this job with `reason`, preserving its
+    /// mark and identifiers for [`Dictation::complete`].
+    #[must_use]
+    pub fn failed(&self, reason: impl Into<String>) -> Outcome {
+        Outcome {
+            mark: self.mark(),
+            result: Err(reason.into()),
+        }
+    }
+
     /// Does the work. A silent segment is not sent to the transcriber, any
     /// other segment is trimmed of trailing silence before transcription, and
     /// the hallucination length test measures the trimmed audio, because that

@@ -5567,4 +5567,112 @@ mod tests {
             let _report = engine.shutdown();
         }
     }
+
+    #[test]
+    fn a_panicking_cleaner_falls_back_to_raw_transcript_and_allows_another_recording() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(&dir, "vocabulary.txt", b"Zed\n");
+        let fakes = cleaning(Ok("Zed world"));
+        fakes.cleaner.panic_on_clean.store(true, Ordering::SeqCst);
+        let (engine, _rx) = fakes.open(library_config(&dir));
+
+        let _rec1 = engine.record().unwrap();
+        let first = engine.stop_and_wait(PATIENCE).unwrap();
+        assert_eq!(first, "hello world", "panicking cleaner falls back to raw");
+        assert_eq!(
+            engine.state().phase,
+            Phase::Finished,
+            "session finishes instead of wedging in Transcribing"
+        );
+        assert!(
+            !engine.state().post_processing,
+            "post_processing cleared after cleaner panic"
+        );
+        let entry_text =
+            std::fs::read_to_string(dir.path().join("library/20261026-140309/entry.json")).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(&entry_text).unwrap();
+        assert_eq!(entry["cleanup"], "failed", "library records cleanup failed");
+        assert_eq!(
+            entry["cleanup_error"], "the worker panicked",
+            "fixed panic reason without leaking panic payload"
+        );
+
+        // Same engine finishes another recording normally after fallback.
+        let _rec2 = engine.record().unwrap();
+        let second = engine.stop_and_wait(PATIENCE).unwrap();
+        assert_eq!(
+            second, "Zed world",
+            "second recording completes normally on the same engine"
+        );
+        assert_eq!(
+            fakes.cleaner.calls.load(Ordering::SeqCst),
+            2,
+            "cleaner invoked for both recordings"
+        );
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn a_panicking_segment_transcriber_fails_wait_and_allows_unload_model() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(managed_config(&dir));
+        engine.load_model().unwrap();
+        assert!(engine.model_status().loaded, "model loaded before decode");
+
+        fakes
+            .transcriber
+            .panic_on_decode
+            .store(true, Ordering::SeqCst);
+        let _rec = engine.record().unwrap();
+        let _stopped = engine.stop().unwrap();
+        let err = engine.wait(PATIENCE).unwrap_err();
+        assert_eq!(
+            err,
+            EngineError::Failed(
+                "Part 1 of 1 could not be transcribed: the worker panicked. Retry to try again."
+                    .to_string()
+            ),
+            "wait returns EngineError::Failed with fixed panic reason"
+        );
+        assert_eq!(
+            engine.state().phase,
+            Phase::Failed,
+            "session transitions to Phase::Failed"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Ok(true),
+            "unload_model succeeds once panicking segment fails the session"
+        );
+        assert!(
+            !engine.model_status().loaded,
+            "model unloaded after segment panic"
+        );
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn a_panicking_model_downloader_clears_download_and_reports_fixed_model_error() {
+        let dir = TempDir::new().unwrap();
+        let (fakes, c) = downloading(&dir);
+        fakes.downloader.panic_on_open.store(true, Ordering::SeqCst);
+        let (engine, rx) = fakes.open(c);
+
+        let failed = until(&rx, |s| s.download.is_none() && s.model_error.is_some()).unwrap();
+        assert_eq!(failed.download, None, "download cleared on panic");
+        assert_eq!(
+            failed.model_error.as_deref(),
+            Some("Could not download the speech model: the worker panicked."),
+            "model_error carries fixed panic reason without leaking panic payload"
+        );
+        let state = engine.state();
+        assert_eq!(state.download, None, "state download cleared");
+        assert_eq!(
+            state.model_error, failed.model_error,
+            "state matches emitted failure event"
+        );
+        let _report = engine.shutdown();
+    }
 }
