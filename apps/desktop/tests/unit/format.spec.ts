@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { expect, test } from '@playwright/test';
 
 import {
@@ -21,6 +24,8 @@ import {
   DEFAULT_TOGGLE_SHORTCUT,
   formatBytes,
   formatElapsed,
+  NO_AUDIO_TITLE,
+  playbackTime,
   type KeyPress,
   LEGAL,
   opensSettings,
@@ -35,7 +40,18 @@ import {
   shortcutGlyphs,
   statusText,
   statusLine,
+  COPIED_MS,
+  COPIED_NOTICE,
+  NEW_TITLE,
   statusAlert,
+  DELETE_SHORTCUT,
+  DELETE_TITLE,
+  deletesEntry,
+  entryMarkdown,
+  exportedNotice,
+  exportFileName,
+  exportRequest,
+  renameRequest,
 } from '../../src/lib/format';
 import type { InputDevices, Phase, Snapshot } from '../../src/lib/types';
 
@@ -56,6 +72,9 @@ const base: Snapshot = {
   partial: '',
   rawText: null,
   postProcessing: false,
+  entryStatus: null,
+  changes: null,
+  vocabularyView: null,
 };
 
 test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
@@ -72,6 +91,9 @@ test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
     [-5, '0:00'],
   ];
   for (const [ms, want] of cases) expect(formatElapsed(ms), String(ms)).toBe(want);
+  expect(playbackTime(1_500, 3_000), 'the player: elapsed / total').toBe('0:01 / 0:03');
+  expect(playbackTime(0, 3_723_000)).toBe('0:00 / 1:02:03');
+  expect(NO_AUDIO_TITLE).toBe('No audio was kept for this recording');
 });
 
 test('parts are counted in words', () => {
@@ -131,6 +153,9 @@ test('the status line says what to do next in every phase', () => {
     [{ phase: 'failed', error: 'Part 1 of 1 could not be transcribed.' }, 'The transcript is not ready.'],
   ];
   for (const [patch, want] of cases) expect(statusText({ ...base, ...patch }), JSON.stringify(patch)).toBe(want);
+  const cleaning = { ...base, phase: 'transcribing' as const, postProcessing: true };
+  expect(statusText(cleaning, 'claude'), 'Claude is named, never local AI').toBe('Post-processing with Claude…');
+  expect(statusText(cleaning, 'ollama')).toBe('Post-processing with local AI…');
 });
 
 test('the bar geometry is 4 px bars 2 px apart, at most 512 levels', () => {
@@ -312,7 +337,7 @@ test('rowSummary falls back for a blank summary', () => {
 
 test('groupByDay groups by label in order of first appearance', () => {
   const now = new Date(2026, 9, 30, 12, 0);
-  const e = (id: string, title: string) => ({ id, title, summary: id });
+  const e = (id: string, title: string) => ({ id, title, summary: id, audio: null, raw: false });
   expect(groupByDay([], now)).toEqual([]);
   const a = e('a', '2026-10-30 10:00:00');
   const b = e('b', '2026-10-29 10:00:00');
@@ -384,6 +409,20 @@ test('the status line adds what a Copy learned, only when finished', () => {
   expect(statusLine({ ...fin, learned: [] })).toBe('Copied to the clipboard.');
   const rec: Snapshot = { ...fin, phase: 'recording', notice: null };
   expect(statusLine(rec)).toBe(statusText(rec));
+});
+
+test('once the copied notice has had its moment the status line says what it would without it', () => {
+  const fin: Snapshot = { ...base, phase: 'finished', notice: COPIED_NOTICE, learned: ['tightbeam'] };
+  expect(COPIED_NOTICE).toBe('Copied to the clipboard.');
+  expect(COPIED_MS).toBe(2500);
+  expect(NEW_TITLE).toBe(`New (${String(SHORTCUTS.new?.hint)})`);
+  expect(statusLine(fin, true)).toBe('Copied to the clipboard. Learned: tightbeam.');
+  expect(statusLine(fin, false)).toBe('The transcript is ready. Learned: tightbeam.');
+  expect(statusLine({ ...fin, learned: [] }, false)).toBe('The transcript is ready.');
+  const more = { ...fin, notice: 'Copied to the clipboard. Could not keep troubleshooting audio: disk full.' };
+  expect(statusLine(more, false), 'a notice with more to say stays').toBe(`${more.notice} Learned: tightbeam.`);
+  const rec: Snapshot = { ...fin, phase: 'recording', notice: COPIED_NOTICE };
+  expect(statusLine(rec, false)).toBe('Recording. Pause to think, Done when you have said it all.');
 });
 
 test('the status alert: action error, then failure, then model error', () => {
@@ -473,4 +512,40 @@ test('capturing a shortcut reads the key code, not the character', () => {
   expect(capture({ altKey: true, metaKey: true }, 'Escape')).toEqual({ kind: 'cancel' });
   expect(capture({}, '')).toEqual({ kind: 'badKey' });
   expect(capture({ altKey: true }, 'ArrowLeft')).toEqual({ kind: 'badKey' });
+});
+
+test('⌘⌫ asks to move the shown entry to the Trash, and only ⌘⌫ alone', () => {
+  expect(deletesEntry(press('Backspace', { metaKey: true }))).toBe(true);
+  expect(deletesEntry(press('Backspace'))).toBe(false);
+  expect(deletesEntry(press('Delete', { metaKey: true }))).toBe(false);
+  for (const mod of ['ctrlKey', 'altKey', 'shiftKey'] as const) {
+    expect(deletesEntry(press('Backspace', { metaKey: true, [mod]: true })), mod).toBe(false);
+  }
+  expect(DELETE_SHORTCUT).toEqual({ aria: 'Meta+Backspace', hint: '⌘⌫' });
+  expect(DELETE_TITLE).toBe(`Move to Trash (${DELETE_SHORTCUT.hint})`);
+});
+
+test('an entry exports as the core writes it: name heading, blank line, transcript, one newline', () => {
+  expect(entryMarkdown('Board notes', 'First.\n\nSecond. \n\n')).toBe('# Board notes\n\nFirst.\n\nSecond.\n');
+  expect(entryMarkdown('x', 'kept\u00a0\u3000')).toBe('# x\n\nkept\n');
+  expect(entryMarkdown('x', 'zero width\uFEFF')).toBe('# x\n\nzero width\uFEFF\n');
+  expect(entryMarkdown('x', '')).toBe('# x\n\n\n');
+});
+
+test('Export suggests a file name from the entry name', () => {
+  expect(exportFileName('Board notes')).toBe('Board notes.md');
+  expect(exportFileName(' a/b: c ')).toBe('a-b- c.md');
+  expect(exportFileName('   ')).toBe('Recording.md');
+  expect(exportFileName('A dictated note.')).toBe('A dictated note.md');
+  expect(exportFileName(' ... ')).toBe('Recording.md');
+  expect(exportFileName('é'.repeat(120))).toBe(`${'é'.repeat(100)}.md`);
+  expect(exportFileName(`${'a'.repeat(99)} b`)).toBe(`${'a'.repeat(99)}.md`);
+  expect(exportedNotice('/Users/me/Board notes.md')).toBe('Exported to Board notes.md.');
+  expect(exportedNotice('Board notes.md')).toBe('Exported to Board notes.md.');
+});
+
+test('rename and export requests are the fixture shapes as JSON', () => {
+  const shapes = JSON.parse(readFileSync(resolve(process.cwd(), '../../crates/scriber-core/tests/fixtures/bridge-shapes.json'), 'utf8')) as Record<string, Record<string, unknown>>;
+  expect(JSON.parse(renameRequest('20261026-140309', 'Board notes'))).toEqual(shapes.entryRename);
+  expect(JSON.parse(exportRequest('20261026-140309', '/Users/me/Documents/Board notes.md'))).toEqual(shapes.entryExport);
 });

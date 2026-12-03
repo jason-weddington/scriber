@@ -27,6 +27,9 @@ serde_json = "1"
 # The extractor's model and audio checksums.
 sha2 = "0.10"
 thiserror = "2"
+# The user's Trash: NSFileManager on macOS, the freedesktop Trash elsewhere
+# (its jiff and Windows COM defaults are not needed).
+trash = { version = "5.4.0", default-features = false, features = ["freedesktop"] }
 # The speech model's download when it is missing, and the local Ollama
 # summary (plain HTTP to 127.0.0.1): HTTPS, blocking, on a job
 # thread. native-tls is Security.framework on macOS, so the download trusts
@@ -40,6 +43,10 @@ ureq = { version = "3.5.0", default-features = false, features = ["native-tls-no
 whisper-rs = "0.16.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Whether Scriber is the frontmost app, before the paste keystroke.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSRunningApplication", "std"] }
+# The paste keystroke (CGEventPost) and its permission check.
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGEvent", "CGEventTypes", "CGRemoteOperation", "std"] }
 whisper-rs = { version = "0.16.0", features = ["metal"] }
 
 [dev-dependencies]

@@ -4,6 +4,8 @@ import { extname, join, resolve } from 'node:path';
 
 import { build } from 'vite';
 
+import type { Page } from '@playwright/test';
+
 import { expect, test } from './fixtures';
 
 import { press } from './helpers';
@@ -33,7 +35,8 @@ test.afterAll(() => {
   rmSync(dist, { recursive: true, force: true });
 });
 
-test('the built app runs under the production CSP with no violations', async ({ page }) => {
+/** Serves the built app under the production CSP; answers every violation reported, as console text. */
+async function underCsp(page: Page): Promise<string[]> {
   const conf = JSON.parse(readFileSync(CONF, 'utf8')) as { app: { security: { csp: string } } };
   const csp = conf.app.security.csp;
   await page.route(`${ORIGIN}/**`, async (route) => {
@@ -54,6 +57,11 @@ test('the built app runs under the production CSP with no violations', async ({ 
       console.error(`Content Security Policy violation: ${e.violatedDirective} ${e.blockedURI}`);
     });
   });
+  return violations;
+}
+
+test('the built app runs under the production CSP with no violations', async ({ page }) => {
+  const violations = await underCsp(page);
   await page.goto(`${ORIGIN}/`);
   await expect(page.locator('html')).toHaveAttribute('data-bridge', 'mock');
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
@@ -66,4 +74,18 @@ test('the built app runs under the production CSP with no violations', async ({ 
   await press(page, 'Record', 'Pause', 'Resume', 'Done');
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toBeVisible();
   expect(violations).toEqual([]);
+});
+
+test('the production CSP plays media from the asset protocol only', async ({ page }) => {
+  // The mock's audio is a data: URL, which media-src refuses: the player's
+  // markup raises nothing else, and the refusal reads as a failed playback.
+  const violations = await underCsp(page);
+  await page.goto(`${ORIGIN}/?library=1`);
+  await expect(page.locator('html')).toHaveAttribute('data-bridge', 'mock');
+  await page.locator('#library li').first().getByRole('button').first().click();
+  await expect(page.getByRole('main').getByRole('alert')).toHaveText("Could not play this recording's audio.");
+  await expect(page.getByRole('button', { name: 'Play recording' })).toBeDisabled();
+  expect(violations.length).toBeGreaterThan(0);
+  for (const v of violations) expect(v).toMatch(/media-src/);
+  expect(violations.some((v) => v.includes('data:'))).toBe(true);
 });

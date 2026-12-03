@@ -9,6 +9,7 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   type CaptureObservation,
 } from './browser-capture';
+import { entryMarkdown } from './format';
 import type { Action, InputDevices, LibraryEntry, Phase, Settings, Snapshot } from './types';
 
 export const WEB_ENDPOINT_KEY = 'scriber.web.endpoint';
@@ -252,6 +253,8 @@ function snapshotsEqual(a: Snapshot, b: Snapshot): boolean {
     a.partial === b.partial &&
     a.rawText === b.rawText &&
     a.postProcessing === b.postProcessing &&
+    JSON.stringify(a.entryStatus) === JSON.stringify(b.entryStatus) &&
+    JSON.stringify(a.changes) === JSON.stringify(b.changes) &&
     JSON.stringify(a.download) === JSON.stringify(b.download) &&
     JSON.stringify(a.learned) === JSON.stringify(b.learned)
   );
@@ -530,8 +533,27 @@ export class WebBridge {
     return snap;
   }
 
-  async libraryList(): Promise<LibraryEntry[]> {
-    return (await this.callWithId<LibraryEntry[]>('library_list', {})).promise;
+  /** library_list: `{}` for every entry, `{ query }` for the matching ones. */
+  async libraryList(query = ''): Promise<LibraryEntry[]> {
+    return (await this.callWithId<LibraryEntry[]>('library_list', query === '' ? {} : { query })).promise;
+  }
+
+  /**
+   * Export… in a browser: no save panel, and the server must not write on its
+   * own disk, so the entry's Markdown (entryMarkdown over library_get) is
+   * downloaded as `file`. Resolves to `file`.
+   */
+  async libraryExport(id: string, name: string, file: string): Promise<string> {
+    const transcript = await this.libraryGet(id);
+    const url = URL.createObjectURL(new Blob([entryMarkdown(name, transcript)], { type: 'text/markdown' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = file;
+    link.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+    return file;
   }
 
   async libraryGet(id: string): Promise<string> {

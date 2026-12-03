@@ -787,7 +787,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
     initialSettings: { ...makeDefaultSettings(), summaries: true },
     initialLibrary: [
       {
-        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording' },
+        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a', raw: false },
         transcript: 'Old text.',
       },
     ],
@@ -816,7 +816,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
       initialSettings: { ...makeDefaultSettings(), summaries: false },
       initialLibrary: [
         {
-          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording' },
+          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a', raw: false },
           transcript: 'Fresh text.',
         },
       ],
@@ -2345,6 +2345,8 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     id: '20261122-110000',
     title: '2026-11-22 11:00:00',
     summary: 'Library clipboard test',
+    audio: 'audio.m4a',
+    raw: false,
   };
   const server = await startStandInServer({
     distDir: testDistDir,
@@ -2356,7 +2358,7 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     await installClipboardHarness(page, 'hold');
     await openWeb(page, server.url);
 
-    await page.locator('#library li').first().getByRole('button').click();
+    await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.locator('#entry-transcript')).toHaveValue('Library entry transcript.');
 
     // Click Copy while clipboard write is held -> success MUST wait until write resolves.
@@ -2402,6 +2404,71 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
       return h.records.every((r) => r.inGesture);
     });
     expect(inGesture).toBe(true);
+  } finally {
+    await server.close();
+  }
+});
+
+// ---- the library's search, rename and export over the web; no Reveal in Finder, no player
+
+test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal and the player are not offered', async ({
+  page,
+}) => {
+  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a', raw: false };
+  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null, raw: false };
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    initialLibrary: [
+      { entry, transcript: 'The budget is fine. \n' },
+      { entry: other, transcript: 'Nothing new.' },
+    ],
+  });
+
+  try {
+    await attachWebTestHook(page);
+    await openWeb(page, server.url);
+    await expect(page.locator('#library li')).toHaveCount(2);
+
+    await page.getByRole('searchbox', { name: 'Search recordings' }).fill('BUDGET');
+    await expect(page.locator('#library li')).toHaveCount(1);
+    const queried = server.log.filter((e) => e.kind === 'rpc' && e.call === 'library_list').map((e) => (e as { argKeys: string[] }).argKeys);
+    expect(queried[0], 'a plain listing sends {}').toEqual([]);
+    expect(queried.at(-1), 'a search sends its query').toEqual(['query']);
+    await page.getByRole('searchbox', { name: 'Search recordings' }).press('Escape');
+    await expect(page.locator('#library li')).toHaveCount(2);
+
+    await page.locator('#library li').first().getByRole('button').first().click();
+    await expect(page.locator('#entry-transcript')).toHaveValue('The budget is fine. \n');
+    await expect(page.getByRole('main').getByRole('button', { name: 'Reveal in Finder' })).toHaveCount(0);
+    // The server serves no audio (docs/design-web.md): no player, though the entry lists audio.m4a.
+    await expect(page.getByRole('button', { name: 'Play recording' })).toHaveCount(0);
+    await expect(page.getByRole('slider', { name: 'Playback position' })).toHaveCount(0);
+    await expect(page.locator('audio')).toHaveCount(0);
+    expect(
+      await page.evaluate(async (e) => {
+        const b = window.__scriberWebTest?.bridge as { libraryAudio: (entry: LibraryEntry) => Promise<string | null> };
+        return b.libraryAudio(e);
+      }, entry),
+      'the web bridge answers no audio',
+    ).toBeNull();
+
+    const download = page.waitForEvent('download');
+    await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe('Board- notes.md');
+    const path = await file.path();
+    expect(readFileSync(path, 'utf8')).toBe('# Board: notes.\n\nThe budget is fine.\n');
+    await expect(page.locator('.entry-status')).toHaveText('Exported to Board- notes.md.');
+    expect(server.log.some((e) => e.kind === 'rpc' && 'action' in e && e.action === 'exportEntry'), 'no exportEntry over the wire').toBe(false);
+
+    await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+    await page.getByRole('textbox', { name: 'Name' }).fill('Budget');
+    await page.getByRole('textbox', { name: 'Name' }).press('Enter');
+    await expect(page.getByRole('main').getByRole('heading', { level: 2 })).toHaveText('Budget');
+    await expect(page.locator('#library li').first().locator('.entry-summary')).toHaveText('Budget');
+    expect(server.log.some((e) => e.kind === 'rpc' && 'action' in e && e.action === 'renameEntry')).toBe(true);
+    // The download's object URL is let go a second after the click.
+    await page.waitForTimeout(1200);
   } finally {
     await server.close();
   }
@@ -2682,7 +2749,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     modelFolder: '/mac/custom/models',
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
-    copySound: false,
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -2724,9 +2791,14 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('group', { name: 'Vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Learned vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: /^Manage .*vocabulary…$/ }), 'no vocabulary editor over the web').toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Toggle dictation shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Pause shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toHaveCount(0);
+    await expect(dialog.getByRole('switch', { name: 'Paste into the app you were using' })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Open System Settings…' })).toHaveCount(0);
+    await expect(dialog.getByRole('combobox', { name: 'Cleanup backend' }), 'the server never offers Claude').toHaveCount(0);
+    await expect(dialog.getByText('Transcripts stay on this Mac.')).toHaveCount(0);
     await expect(dialog.getByRole('switch')).toHaveCount(2);
 
     await expect(dialog.getByLabel('Split into parts at a pause')).toHaveValue('1500');
@@ -3377,7 +3449,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-a/models',
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
-    copySound: true,
+    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3394,7 +3466,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-b/models',
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
-    copySound: false,
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
   };
 
   let releaseStaleEntryA: (() => void) | null = null;
@@ -3407,7 +3479,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsA,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a', raw: false },
         transcript: 'Transcript from Server A.',
       },
     ],
@@ -3418,7 +3490,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsB,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B' },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a', raw: false },
         transcript: 'Transcript from Server B.',
       },
     ],
@@ -3455,8 +3527,8 @@ test('changing normalized origin clears prior server data, blocks stale completi
       }
       return false;
     });
-    await page.locator('#library li').first().getByRole('button').click();
-    await expect(page.getByRole('heading', { level: 2 })).toHaveText('2026-11-22 10:00:00');
+    await page.locator('#library li').first().getByRole('button').first().click();
+    await expect(page.getByRole('heading', { level: 2 })).toHaveText('Summary from Server A');
     await expect.poll(() => releaseStaleEntryA !== null).toBe(true);
 
     // Switch from Server A to Server B via Settings -> Connect.
@@ -3510,7 +3582,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     await expect(status(page)).toHaveText('Click New to start a dictation.');
     await expect(page.getByText('Summary from Server B')).toBeVisible();
     await expect(page.getByText('Summary from Server A')).toHaveCount(0);
-    await page.locator('#library li').first().getByRole('button').click();
+    await page.locator('#library li').first().getByRole('button').first().click();
     await expect(page.locator('#entry-transcript')).toHaveValue('Transcript from Server B.');
   } finally {
     await serverA.close();

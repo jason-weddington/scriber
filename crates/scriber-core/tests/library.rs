@@ -8,11 +8,12 @@ mod common;
 #[cfg(test)]
 mod tests {
     use scriber_core::audio::decode_wav;
-    use scriber_core::dictation::{Dictation, Job};
+    use scriber_core::dictation::{Dictation, DictationError, Job};
     use scriber_core::library::{
-        base_id, clean_summary, entry_path, excerpt, list, title, transcript, valid_id,
+        base_id, clean_name, clean_summary, entry_path, excerpt, list, markdown, search, title,
+        transcript, valid_id,
     };
-    use scriber_core::model::{LibraryEntry, Phase, Snapshot};
+    use scriber_core::model::{Action, LibraryEntry, Phase, Snapshot};
     use scriber_core::ports::{Files as _, Library, LocalTime, Ports};
     use serde_json::{Value, json};
 
@@ -157,7 +158,66 @@ mod tests {
             id: id.to_string(),
             title: title.to_string(),
             summary: summary.to_string(),
+            audio: None,
+            raw: false,
         }
+    }
+
+    /// `entry` with its audio kept in `file`.
+    fn heard(id: &str, title: &str, summary: &str, file: &str) -> LibraryEntry {
+        LibraryEntry {
+            audio: Some(file.to_string()),
+            ..entry(id, title, summary)
+        }
+    }
+
+    /// `before` with the library's revision (and so the snapshot's) bumped once.
+    fn bumped(before: &Snapshot) -> Snapshot {
+        Snapshot {
+            library_revision: before.library_revision.wrapping_add(1),
+            revision: before.revision.wrapping_add(1),
+            ..before.clone()
+        }
+    }
+
+    #[test]
+    fn an_entry_names_the_audio_it_keeps() {
+        let w = World::default();
+        put_entry(&w, "20261026-090000", "2026-10-26 09:00:00", "none");
+        put_entry(&w, "20261026-100000", "2026-10-26 10:00:00", "wav");
+        put(&w, &entry_path("20261026-100000", "audio.wav"), b"RIFF");
+        put_entry(&w, "20261026-110000", "2026-10-26 11:00:00", "m4a");
+        put(&w, &entry_path("20261026-110000", "audio.m4a"), b"m4a");
+        put_entry(&w, "20261026-120000", "2026-10-26 12:00:00", "both");
+        put(&w, &entry_path("20261026-120000", "audio.m4a"), b"half");
+        put(&w, &entry_path("20261026-120000", "audio.wav"), b"RIFF");
+        put(
+            &w,
+            &entry_path("20261026-120000", "segments/audio.m4a"),
+            b"no",
+        );
+        put_entry(&w, "20261026-130000", "2026-10-26 13:00:00", "nested");
+        put(
+            &w,
+            &entry_path("20261026-130000", "segments/audio.wav"),
+            b"no",
+        );
+        assert_eq!(
+            list(&w.files),
+            [
+                entry("20261026-130000", "2026-10-26 13:00:00", "nested"),
+                heard(
+                    "20261026-120000",
+                    "2026-10-26 12:00:00",
+                    "both",
+                    "audio.wav"
+                ),
+                heard("20261026-110000", "2026-10-26 11:00:00", "m4a", "audio.m4a"),
+                heard("20261026-100000", "2026-10-26 10:00:00", "wav", "audio.wav"),
+                entry("20261026-090000", "2026-10-26 09:00:00", "none"),
+            ],
+            "the wav while it is there (an m4a beside it may be half written), else the m4a, else none"
+        );
     }
 
     #[test]
@@ -323,8 +383,13 @@ mod tests {
         );
         assert_eq!(
             list(&w.files),
-            [entry(ID, "2026-10-26 14:03:09", "Part 1. Part 2.")],
-            "listed"
+            [heard(
+                ID,
+                "2026-10-26 14:03:09",
+                "Part 1. Part 2.",
+                "audio.wav"
+            )],
+            "listed, with its audio"
         );
         let jobs = library_jobs(&w);
         assert_eq!(jobs.len(), 2, "an encode and a summary: {jobs:?}");
@@ -771,8 +836,9 @@ mod tests {
                 let before = d.snapshot(&p);
                 let after = d.complete(w.run_with(&encode, &p), &p);
                 assert_eq!(
-                    after, before,
-                    "an encode without a summarizer changes nothing in the session"
+                    after,
+                    bumped(&before),
+                    "an encode without a summarizer only relists the library"
                 );
                 assert_eq!(
                     *w.encoder.calls.borrow(),
@@ -832,8 +898,21 @@ mod tests {
         let w = World::default();
         let (mut d, encode, _) = archived(&w);
         let before = d.snapshot(&w.library_ports());
+        put(&w, &entry_path(ID, "audio.m4a"), b"m4a");
         let s = d.complete(w.run_with(&encode, &w.library_ports()), &w.library_ports());
-        assert_eq!(s, before, "an encode changes nothing in the session");
+        assert_eq!(
+            s,
+            bumped(&before),
+            "an encode changes nothing in the session but relists the library"
+        );
+        assert_eq!(
+            list(&w.files)
+                .first()
+                .and_then(|e| e.audio.clone())
+                .as_deref(),
+            Some("audio.m4a"),
+            "the entry now names its m4a"
+        );
         assert_eq!(
             *w.encoder.calls.borrow(),
             [(
@@ -1080,7 +1159,7 @@ mod tests {
         let s = d.complete(w.run_with(&summary, &p), &p);
         assert_eq!(
             list(&w.files),
-            [entry(ID, "2026-10-26 14:03:09", "A summary.")],
+            [heard(ID, "2026-10-26 14:03:09", "A summary.", "audio.wav")],
             "the entry is summarized"
         );
         assert_eq!(s.library_revision, before.library_revision + 1, "bumped");
@@ -1130,5 +1209,620 @@ mod tests {
         }
         assert!(w.encoder.calls.borrow().is_empty(), "no encode");
         assert!(w.summarizer.transcripts.borrow().is_empty(), "no summary");
+    }
+
+    fn library_files(w: &World) -> Vec<String> {
+        w.files
+            .files
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with("library/"))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn deleting_moves_an_entry_to_the_trash() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.library_ports());
+        assert_eq!(d.delete_entry(ID, &w.library_ports()), Ok(()), "deleted");
+        assert_eq!(
+            *w.files.moved.borrow(),
+            [(format!("library/{ID}"), format!("library-trash/{ID}"))],
+            "held for Undo"
+        );
+        assert!(w.files.trashed.borrow().is_empty(), "not in the Trash yet");
+        assert_eq!(ids(&w), Vec::<String>::new(), "no longer listed");
+        assert_eq!(
+            library_files(&w),
+            Vec::<String>::new(),
+            "nothing left behind"
+        );
+        let s = d.snapshot(&w.library_ports());
+        assert_eq!(s.library_revision, before.library_revision + 1, "relisted");
+        assert_eq!(s.revision, before.revision + 1, "a new snapshot");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                library_revision: before.library_revision,
+                ..s
+            },
+            before,
+            "the session is untouched"
+        );
+    }
+
+    #[test]
+    fn only_a_listed_entry_is_deleted() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        put(
+            &w,
+            "library/20261026-150000/transcript.txt",
+            b"no entry.json",
+        );
+        put(&w, "segments/entry.json", b"{}");
+        let files = library_files(&w);
+        let before = d.snapshot(&w.library_ports());
+        for id in [
+            "../segments",
+            "segments",
+            "20261026-150000",
+            "20261026-160000",
+            "",
+        ] {
+            assert_eq!(
+                d.delete_entry(id, &w.library_ports()),
+                Err(DictationError::NotInLibrary),
+                "{id:?}"
+            );
+        }
+        assert!(w.files.trashed.borrow().is_empty(), "nothing trashed");
+        assert_eq!(library_files(&w), files, "nothing moved");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn with_the_library_off_nothing_is_deleted() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.ports());
+        assert_eq!(
+            d.delete_entry(ID, &w.ports()),
+            Err(DictationError::NotInLibrary),
+            "library off"
+        );
+        assert!(w.files.trashed.borrow().is_empty(), "nothing trashed");
+        assert_eq!(ids(&w), [ID], "still listed");
+        assert_eq!(d.snapshot(&w.ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn a_failed_trash_keeps_the_entry() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        w.files.fail_move.set(true);
+        let before = d.snapshot(&w.library_ports());
+        let e = d.delete_entry(ID, &w.library_ports()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Could not move the recording to the Trash: the folder is in use",
+            "the reason"
+        );
+        assert_eq!(ids(&w), [ID], "still listed");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn library_jobs_for_a_deleted_entry_leave_nothing_behind() {
+        let w = World::default();
+        let (mut d, encode, summary) = archived(&w);
+        assert_eq!(d.delete_entry(ID, &w.library_ports()), Ok(()), "deleted");
+        w.encoder.fail.set(true);
+        w.summarizer
+            .answers
+            .borrow_mut()
+            .push_back(Ok("A note.".to_string()));
+        let before = d.snapshot(&w.library_ports());
+        for job in [&encode, &summary] {
+            let s = d.complete(w.run_with(job, &w.library_ports()), &w.library_ports());
+            assert_eq!(s, before, "{job:?}: nothing changed");
+        }
+        assert_eq!(
+            library_files(&w),
+            Vec::<String>::new(),
+            "no folder made again"
+        );
+    }
+
+    #[test]
+    fn delete_entry_is_an_action_legal_while_recording() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let p = w.library_ports();
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let before = d.snapshot(&p);
+        let s = d.apply(Action::DeleteEntry, ID, &p).unwrap();
+        assert_eq!(s.phase, Phase::Recording, "still recording");
+        assert_eq!(s.library_revision, before.library_revision + 1, "relisted");
+        assert!(s.revision > before.revision, "a newer snapshot");
+        assert_eq!(ids(&w), Vec::<String>::new(), "deleted");
+        assert_eq!(
+            d.apply(Action::DeleteEntry, ID, &p),
+            Err(DictationError::NotInLibrary),
+            "gone"
+        );
+        assert_eq!(
+            DictationError::NotInLibrary.to_string(),
+            "That recording is no longer in the library.",
+            "the sentence"
+        );
+    }
+
+    fn rename_text(id: &str, name: &str) -> String {
+        json!({"id": id, "name": name}).to_string()
+    }
+
+    fn export_text(id: &str, path: &str) -> String {
+        json!({"id": id, "path": path}).to_string()
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(
+            clean_name("  Board\n\t notes  ").as_deref(),
+            Some("Board notes"),
+            "one line"
+        );
+        assert_eq!(
+            clean_name("\"Quoted\"").as_deref(),
+            Some("\"Quoted\""),
+            "quotes kept"
+        );
+        assert_eq!(clean_name(" \n "), None, "blank");
+        assert_eq!(clean_name(""), None, "empty");
+    }
+
+    #[test]
+    fn renaming_names_an_entry_for_good() {
+        let w = World::default();
+        let (mut d, _, summary) = archived(&w);
+        let original = entry_json(&w, ID);
+        let before = d.snapshot(&w.library_ports());
+        let s = d
+            .apply(
+                Action::RenameEntry,
+                &rename_text(ID, "  Board\n notes "),
+                &w.library_ports(),
+            )
+            .unwrap();
+        assert_eq!(s.library_revision, before.library_revision + 1, "relisted");
+        assert!(s.revision > before.revision, "a newer snapshot");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                library_revision: before.library_revision,
+                ..s.clone()
+            },
+            before,
+            "the session is untouched"
+        );
+        let mut want = original.as_object().unwrap().clone();
+        let _: Option<Value> = want.insert("summary".to_string(), json!("Board notes"));
+        let _: Option<Value> = want.insert("summary_source".to_string(), json!("user"));
+        assert_eq!(entry_json(&w, ID), Value::Object(want), "only the name");
+        assert!(
+            w.files.read(&entry_path(ID, "entry.json.partial")).is_err(),
+            "no partial entry"
+        );
+        assert_eq!(
+            list(&w.files),
+            [heard(ID, "2026-10-26 14:03:09", "Board notes", "audio.wav")],
+            "listed by its name"
+        );
+        w.summarizer
+            .answers
+            .borrow_mut()
+            .push_back(Ok("A note from the model.".to_string()));
+        let after = d.complete(w.run_with(&summary, &w.library_ports()), &w.library_ports());
+        assert_eq!(after, s, "a later summary changes nothing");
+        assert_eq!(
+            entry_json(&w, ID).get("summary"),
+            Some(&json!("Board notes")),
+            "the name stays"
+        );
+        assert_eq!(
+            entry_json(&w, ID).get("summary_source"),
+            Some(&json!("user")),
+            "named by the user"
+        );
+    }
+
+    #[test]
+    fn a_rename_needs_a_request_a_name_and_a_listed_entry() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        put(
+            &w,
+            "library/20261026-150000/transcript.txt",
+            b"no entry.json",
+        );
+        let original = entry_json(&w, ID);
+        let before = d.snapshot(&w.library_ports());
+        for (text, want) in [
+            (
+                "not json".to_string(),
+                DictationError::BadRequest(Action::RenameEntry),
+            ),
+            (
+                json!({"id": ID}).to_string(),
+                DictationError::BadRequest(Action::RenameEntry),
+            ),
+            (
+                json!({"id": ID, "name": "x", "extra": 1}).to_string(),
+                DictationError::BadRequest(Action::RenameEntry),
+            ),
+            (rename_text(ID, " \n "), DictationError::EmptyName),
+            (
+                rename_text("../segments", "x"),
+                DictationError::NotInLibrary,
+            ),
+            (
+                rename_text("20261026-150000", "x"),
+                DictationError::NotInLibrary,
+            ),
+            (
+                rename_text("20261026-160000", "x"),
+                DictationError::NotInLibrary,
+            ),
+        ] {
+            assert_eq!(
+                d.apply(Action::RenameEntry, &text, &w.library_ports()),
+                Err(want),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            d.apply(Action::RenameEntry, &rename_text(ID, "x"), &w.ports()),
+            Err(DictationError::NotInLibrary),
+            "library off"
+        );
+        assert_eq!(entry_json(&w, ID), original, "untouched");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+        assert_eq!(
+            DictationError::BadRequest(Action::RenameEntry).to_string(),
+            "That request to rename the recording is not valid.",
+            "bad request sentence"
+        );
+        assert_eq!(
+            DictationError::EmptyName.to_string(),
+            "A recording needs a name.",
+            "empty sentence"
+        );
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_entry() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let original = entry_json(&w, ID);
+        let before = d.snapshot(&w.library_ports());
+        w.files.fail_rename.set(true);
+        let e = d
+            .rename_entry(&rename_text(ID, "Board notes"), &w.library_ports())
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("Could not rename the recording: "),
+            "{e}"
+        );
+        assert!(matches!(e, DictationError::Rename(_)), "{e:?}");
+        assert_eq!(entry_json(&w, ID), original, "untouched");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+    }
+
+    #[test]
+    fn a_rename_keeps_a_model_summary_written_before_it_out() {
+        let w = World::default();
+        let (mut d, _, summary) = archived(&w);
+        let _: Snapshot = d.complete(w.run_with(&summary, &w.library_ports()), &w.library_ports());
+        assert_eq!(
+            entry_json(&w, ID).get("summary_source"),
+            Some(&json!("ollama")),
+            "summarized first"
+        );
+        d.rename_entry(&rename_text(ID, "Mine"), &w.library_ports())
+            .unwrap();
+        let after = entry_json(&w, ID);
+        assert_eq!(after.get("summary"), Some(&json!("Mine")), "renamed");
+        assert_eq!(after.get("summary_source"), Some(&json!("user")), "user");
+    }
+
+    fn search_world() -> World {
+        let w = World::default();
+        put_entry(
+            &w,
+            "20261026-090000",
+            "2026-10-26 09:00:00",
+            "Budget review",
+        );
+        put(
+            &w,
+            &entry_path("20261026-090000", "transcript.txt"),
+            b"We went over the numbers.",
+        );
+        put_entry(&w, "20261026-100000", "2026-10-26 10:00:00", "Standup");
+        put(
+            &w,
+            &entry_path("20261026-100000", "transcript.txt"),
+            b"The BUDGET is\nfine for   next quarter.",
+        );
+        put_entry(&w, "20261026-110000", "2026-10-26 11:00:00", "Lunch");
+        w
+    }
+
+    fn found(w: &World, query: &str) -> Vec<String> {
+        search(&w.files, query).into_iter().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn search_matches_summaries_and_transcripts_ignoring_case_and_spacing() {
+        let w = search_world();
+        assert_eq!(
+            found(&w, "  "),
+            ["20261026-110000", "20261026-100000", "20261026-090000"],
+            "blank lists all, newest first"
+        );
+        assert_eq!(found(&w, ""), found(&w, "  "), "empty too");
+        assert_eq!(
+            found(&w, "budget"),
+            ["20261026-100000", "20261026-090000"],
+            "summary or transcript"
+        );
+        assert_eq!(found(&w, "LUNCH"), ["20261026-110000"], "summary, any case");
+        assert_eq!(
+            found(&w, " is  fine\tfor "),
+            ["20261026-100000"],
+            "transcript, whitespace runs as one space"
+        );
+        assert_eq!(found(&w, "numbers"), ["20261026-090000"], "transcript only");
+        assert_eq!(found(&w, "nowhere"), Vec::<String>::new(), "no match");
+        assert_eq!(
+            search(&w.files, "lunch"),
+            [entry("20261026-110000", "2026-10-26 11:00:00", "Lunch")],
+            "the entries as listed"
+        );
+    }
+
+    #[test]
+    fn a_summary_match_reads_no_transcript() {
+        let w = search_world();
+        w.files.reads.borrow_mut().clear();
+        assert_eq!(found(&w, "standup"), ["20261026-100000"], "found");
+        let transcripts: Vec<String> = w
+            .files
+            .reads
+            .borrow()
+            .iter()
+            .filter(|p| p.ends_with("transcript.txt"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            transcripts,
+            [
+                entry_path("20261026-110000", "transcript.txt"),
+                entry_path("20261026-090000", "transcript.txt"),
+            ],
+            "only the entries whose summary did not match"
+        );
+    }
+
+    #[test]
+    fn markdown_is_the_name_then_the_transcript() {
+        let w = World::default();
+        put_entry(
+            &w,
+            "20261026-090000",
+            "2026-10-26 09:00:00",
+            "Budget review",
+        );
+        put(
+            &w,
+            &entry_path("20261026-090000", "transcript.txt"),
+            b"First line.\n\nSecond line. \n\n",
+        );
+        assert_eq!(
+            markdown(&w.files, "20261026-090000").as_deref(),
+            Some("# Budget review\n\nFirst line.\n\nSecond line.\n"),
+            "heading, blank line, transcript"
+        );
+        put_entry(
+            &w,
+            "20261026-100000",
+            "2026-10-26 10:00:00",
+            "No transcript",
+        );
+        put(
+            &w,
+            "library/segments/entry.json",
+            br#"{"title":"t","summary":"s"}"#,
+        );
+        put(&w, "library/segments/transcript.txt", b"x");
+        for id in [
+            "20261026-100000",
+            "20261026-110000",
+            "segments",
+            "../segments",
+        ] {
+            assert_eq!(markdown(&w.files, id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn exporting_writes_the_markdown_where_asked() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.library_ports());
+        let s = d
+            .apply(
+                Action::ExportEntry,
+                &export_text(ID, "/Users/me/Notes/Part.MD"),
+                &w.library_ports(),
+            )
+            .unwrap();
+        assert_eq!(
+            w.files.read("/Users/me/Notes/Part.MD").unwrap(),
+            b"# Part 1.\n\nPart 1.\n",
+            "the markdown"
+        );
+        assert_eq!(s.revision, before.revision + 1, "a new snapshot");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                ..s
+            },
+            before,
+            "nothing else changed, the library included"
+        );
+    }
+
+    #[test]
+    fn an_export_needs_a_request_a_markdown_path_and_a_listed_entry() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let files = w.files.files.borrow().clone();
+        let before = d.snapshot(&w.library_ports());
+        for (text, want) in [
+            (
+                "{}".to_string(),
+                DictationError::BadRequest(Action::ExportEntry),
+            ),
+            (export_text(ID, "Notes/x.md"), DictationError::ExportPath),
+            (
+                export_text(ID, "/Users/me/x.txt"),
+                DictationError::ExportPath,
+            ),
+            (
+                export_text(ID, "/Users/me/x.md.txt"),
+                DictationError::ExportPath,
+            ),
+            (
+                export_text("20261026-160000", "/Users/me/x.md"),
+                DictationError::NotInLibrary,
+            ),
+            (
+                export_text("../segments", "/Users/me/x.md"),
+                DictationError::NotInLibrary,
+            ),
+        ] {
+            assert_eq!(
+                d.apply(Action::ExportEntry, &text, &w.library_ports()),
+                Err(want),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            d.apply(
+                Action::ExportEntry,
+                &export_text(ID, "/Users/me/x.md"),
+                &w.ports()
+            ),
+            Err(DictationError::NotInLibrary),
+            "library off"
+        );
+        assert_eq!(*w.files.files.borrow(), files, "nothing written");
+        assert_eq!(d.snapshot(&w.library_ports()), before, "not bumped");
+        w.files.fail_write.set(true);
+        let e = d
+            .apply(
+                Action::ExportEntry,
+                &export_text(ID, "/Users/me/x.md"),
+                &w.library_ports(),
+            )
+            .unwrap_err();
+        assert!(matches!(e, DictationError::Export(_)), "{e:?}");
+        assert!(
+            e.to_string()
+                .starts_with("Could not export the recording: "),
+            "{e}"
+        );
+        assert_eq!(
+            DictationError::ExportPath.to_string(),
+            "A recording is exported to a Markdown file (.md).",
+            "path sentence"
+        );
+        assert_eq!(
+            DictationError::BadRequest(Action::ExportEntry).to_string(),
+            "That request to export the recording is not valid.",
+            "bad request sentence"
+        );
+    }
+
+    #[test]
+    fn revealing_shows_the_entry_folder() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let before = d.snapshot(&w.library_ports());
+        let s = d
+            .apply(Action::RevealEntry, ID, &w.library_ports())
+            .unwrap();
+        assert_eq!(
+            *w.files.revealed.borrow(),
+            [format!("library/{ID}")],
+            "the folder"
+        );
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                ..s
+            },
+            before,
+            "nothing else changed"
+        );
+        put(
+            &w,
+            "library/20261026-150000/transcript.txt",
+            b"no entry.json",
+        );
+        for id in ["20261026-150000", "20261026-160000", "../segments", ""] {
+            assert_eq!(
+                d.apply(Action::RevealEntry, id, &w.library_ports()),
+                Err(DictationError::NotInLibrary),
+                "{id:?}"
+            );
+        }
+        assert_eq!(
+            d.apply(Action::RevealEntry, ID, &w.ports()),
+            Err(DictationError::NotInLibrary),
+            "library off"
+        );
+        w.files.fail_reveal.set(true);
+        assert_eq!(
+            d.apply(Action::RevealEntry, ID, &w.library_ports())
+                .unwrap_err()
+                .to_string(),
+            "Could not show the recording in the Finder: the Finder is unavailable",
+            "the reason"
+        );
+        assert_eq!(w.files.revealed.borrow().len(), 1, "once");
+    }
+
+    #[test]
+    fn rename_export_and_reveal_are_legal_while_recording() {
+        let w = World::default();
+        let (mut d, _, _) = archived(&w);
+        let p = w.library_ports();
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        for (action, text) in [
+            (Action::RenameEntry, rename_text(ID, "Mine")),
+            (Action::ExportEntry, export_text(ID, "/Users/me/x.md")),
+            (Action::RevealEntry, ID.to_string()),
+        ] {
+            let s = d.apply(action, &text, &p).unwrap();
+            assert_eq!(s.phase, Phase::Recording, "{action:?}: still recording");
+        }
     }
 }

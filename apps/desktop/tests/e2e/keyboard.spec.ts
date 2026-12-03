@@ -146,7 +146,10 @@ test('each button shows its shortcut and names it for assistive tech', async ({ 
     await expect(button(page, name).locator('kbd'), name).toHaveText(hint);
   };
   await open(page);
-  await check('New', '⌘N', 'Meta+N');
+  // New is an icon: its shortcut is in its tooltip, not a key cap.
+  await expect(button(page, 'New')).toHaveAttribute('aria-keyshortcuts', 'Meta+N');
+  await expect(button(page, 'New')).toHaveAttribute('title', 'New (⌘N)');
+  await expect(button(page, 'New').locator('kbd')).toHaveCount(0);
   await press(page, 'New');
   await check('Record', 'Space', 'Space');
   await expect(button(page, 'Discard')).toBeVisible();
@@ -223,7 +226,7 @@ test('Space and Return while a library entry is shown send no action', async ({ 
   await open(page, { library: '1' });
   await key(page, 'Meta+n');
   await expect(status(page)).toHaveText('Click Record and start talking.');
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 1.');
   await page.locator('body').click({ position: { x: 300, y: 200 } });
   await key(page, 'Space');
@@ -269,7 +272,7 @@ test('⌘N does nothing behind the open Settings (idle)', async ({ page }) => {
 
 test('⌘N does nothing behind the open Settings (entry shown)', async ({ page }) => {
   await open(page, { library: '1' });
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   const transcript = page.getByRole('textbox', { name: 'Transcript' });
   await expect(transcript).toHaveValue('This is preloaded recording number 1.');
   await button(page, 'Settings').click();
@@ -352,7 +355,7 @@ test('the gear gets the focus back even when its click did not focus it', async 
 
 test('with an entry shown, Space after Settings closes goes to the gear', async ({ page }) => {
   await open(page, { library: '1' });
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await button(page, 'Settings').click();
   await key(page, 'Escape');
   await nextFrame(page);
@@ -630,7 +633,7 @@ test('⌘, opens Settings while a library entry is shown', async ({ page }) => {
   await open(page, { library: '1' });
   await key(page, 'Meta+n');
   await expect(status(page)).toHaveText('Click Record and start talking.');
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toHaveValue('This is preloaded recording number 1.');
   await key(page, 'Meta+Comma');
   await expect(settings(page)).toBeVisible();

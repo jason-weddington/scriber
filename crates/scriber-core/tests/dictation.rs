@@ -210,6 +210,9 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
             },
             "idle"
         );
@@ -2156,6 +2159,68 @@ mod tests {
             (Phase::Finished, false),
             "accepted"
         );
+    }
+
+    #[test]
+    fn the_cleanup_outcome_names_how_the_last_session_finished() {
+        let off = World::default();
+        assert_eq!(idle(&off).cleanup_outcome(), "", "none before a finish");
+        let (plain, s) = heard_with(&off, &off.cleaner_ports(), CLAWED);
+        assert_eq!(
+            (s.phase, plain.phase(), plain.cleanup_outcome()),
+            (Phase::Finished, Phase::Finished, "off"),
+            "cleanup off"
+        );
+        for (reply, want) in [
+            (Ok(CLAWED), "unchanged"),
+            (
+                Ok("I cannot help with that, sorry. Here is a long reply."),
+                "rejected-new-words",
+            ),
+            (Err("down"), "failed"),
+        ] {
+            let w = World::default();
+            let (mut d, job) = to_cleanup(&w, CLAWED);
+            assert_eq!(d.phase(), Phase::Transcribing, "waiting");
+            let _s = cleaned(&w, &mut d, &job, reply);
+            assert_eq!(d.cleanup_outcome(), want, "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn open_accessibility_opens_the_pane_in_every_phase() {
+        let w = World::default();
+        let p = w.ports();
+        let mut d = idle(&w);
+        let before = d.snapshot(&p);
+        let s = d.apply(Action::OpenAccessibility, "ignored", &p).unwrap();
+        assert_eq!(
+            *w.files.opened_urls.borrow(),
+            [scriber_core::menubar::ACCESSIBILITY_PANE],
+            "the pane"
+        );
+        assert_eq!(s.revision, before.revision.wrapping_add(1), "one bump");
+        assert_eq!(
+            Snapshot {
+                revision: before.revision,
+                ..s
+            },
+            before,
+            "nothing else changed"
+        );
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let recording = d.apply(Action::OpenAccessibility, "", &p).unwrap();
+        assert_eq!(recording.phase, Phase::Recording, "legal while recording");
+        w.files.fail_open_url.set(true);
+        assert_eq!(
+            d.apply(Action::OpenAccessibility, "", &p)
+                .unwrap_err()
+                .to_string(),
+            "Could not open System Settings: System Settings is unavailable",
+            "the reason"
+        );
+        assert_eq!(w.files.opened_urls.borrow().len(), 2, "twice");
     }
 
     #[test]
@@ -5130,6 +5195,40 @@ mod tests {
         );
     }
 
+    /// The phase an action admitted by a loaded model reaches from a managed launch.
+    fn admitted_phase(action: Action) -> Phase {
+        match action {
+            Action::Record | Action::Resume => Phase::Recording,
+            Action::Retry => Phase::Transcribing,
+            Action::New
+            | Action::Pause
+            | Action::Done
+            | Action::Discard
+            | Action::Copy
+            | Action::Accept
+            | Action::DownloadModel
+            | Action::UndoLearn
+            | Action::DeleteEntry
+            | Action::DeleteEntries
+            | Action::UndoDelete
+            | Action::FinishDelete
+            | Action::ShowEntry
+            | Action::RenameEntry
+            | Action::ExportEntry
+            | Action::RevealEntry
+            | Action::EditEntry
+            | Action::CleanEntry
+            | Action::TranscribeEntry
+            | Action::ShowChanges
+            | Action::OpenVocabulary
+            | Action::CloseVocabulary
+            | Action::AddTerm
+            | Action::RemoveTerm
+            | Action::PromoteTerm
+            | Action::OpenAccessibility => Phase::Idle,
+        }
+    }
+
     fn assert_managed_readiness_for_action(
         action: Action,
         legal_phase: Phase,
@@ -5223,18 +5322,7 @@ mod tests {
         // Installed file + loaded residency -> admitted!
         w2.transcriber.loaded.set(true);
         let admitted = d2.apply(action, "", &p2).unwrap();
-        let want_phase = match action {
-            Action::Record | Action::Resume => Phase::Recording,
-            Action::Retry => Phase::Transcribing,
-            Action::New
-            | Action::Pause
-            | Action::Done
-            | Action::Discard
-            | Action::Copy
-            | Action::Accept
-            | Action::DownloadModel
-            | Action::UndoLearn => Phase::Idle,
-        };
+        let want_phase = admitted_phase(action);
         assert_eq!(
             admitted.phase, want_phase,
             "{action:?}: admitted once installed and loaded"

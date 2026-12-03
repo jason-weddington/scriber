@@ -60,12 +60,13 @@ mod commands {
         engine.act(action, &text).map_err(|e| e.to_string())
     }
 
-    /// `library_list`: the recording library, newest first.
+    /// `library_list`: the library entries matching `query` (all when it is blank), newest first.
     #[tauri::command]
     pub(crate) async fn library_list(
         engine: State<'_, Engine>,
+        query: String,
     ) -> Result<Vec<LibraryEntry>, String> {
-        Ok(engine.library())
+        Ok(engine.library_search(&query))
     }
 
     /// `library_get`: one library entry's transcript.
@@ -412,7 +413,7 @@ fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
         let result = match id.as_str() {
             "record" => Some(engine.record()),
             "pause" => Some(engine.act(Action::Pause, "")),
-            "done" => Some(engine.act(Action::Done, "")),
+            "done" => Some(engine.menu_done()),
             "discard" => Some(engine.act(Action::Discard, "")),
             _ => None,
         };

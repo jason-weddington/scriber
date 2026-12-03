@@ -543,6 +543,44 @@ mod tests {
             "name"
         );
         assert_eq!(Action::UndoLearn.to_string(), "undo learning", "undo name");
+        assert_eq!(
+            Action::DeleteEntry.to_string(),
+            "delete the recording",
+            "delete name"
+        );
+        for (action, name) in [
+            (Action::DeleteEntries, "delete the recordings"),
+            (Action::UndoDelete, "undo the move to the Trash"),
+            (Action::FinishDelete, "finish the move to the Trash"),
+            (Action::ShowEntry, "show the recording"),
+            (Action::EditEntry, "edit the recording"),
+            (Action::CleanEntry, "clean up the recording again"),
+            (Action::TranscribeEntry, "transcribe the recording again"),
+            (Action::ShowChanges, "show the changes"),
+            (Action::OpenVocabulary, "open the vocabulary"),
+            (Action::CloseVocabulary, "close the vocabulary"),
+            (Action::AddTerm, "add the term"),
+            (Action::RemoveTerm, "remove the term"),
+            (Action::PromoteTerm, "move the term to the vocabulary"),
+            (Action::OpenAccessibility, "open System Settings"),
+        ] {
+            assert_eq!(action.to_string(), name, "{action:?} name");
+        }
+        assert_eq!(
+            Action::RenameEntry.to_string(),
+            "rename the recording",
+            "rename name"
+        );
+        assert_eq!(
+            Action::ExportEntry.to_string(),
+            "export the recording",
+            "export name"
+        );
+        assert_eq!(
+            Action::RevealEntry.to_string(),
+            "show the recording in the Finder",
+            "reveal name"
+        );
         assert_eq!(Action::Accept.to_string(), "accept", "accept name");
     }
 

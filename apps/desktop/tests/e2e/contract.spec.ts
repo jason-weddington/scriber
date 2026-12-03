@@ -81,15 +81,41 @@ const CALLS: Call[] = [
   { fn: 'act', args: ['accept', 'Edited.'], command: 'dictation_act', sent: { action: 'accept', text: 'Edited.' } },
   { fn: 'act', args: ['downloadModel'], command: 'dictation_act', sent: { action: 'downloadModel', text: '' } },
   { fn: 'act', args: ['undoLearn'], command: 'dictation_act', sent: { action: 'undoLearn', text: '' } },
-  { fn: 'libraryList', args: [], command: 'library_list', sent: {} },
+  { fn: 'libraryList', args: [], command: 'library_list', sent: { query: '' } },
+  { fn: 'libraryList', args: ['budget'], command: 'library_list', sent: { query: 'budget' } },
   { fn: 'libraryGet', args: ['20261026-140309'], command: 'library_get', sent: { id: '20261026-140309' } },
   { fn: 'libraryCopy', args: ['20261026-140309'], command: 'library_copy', sent: { id: '20261026-140309' } },
+  { fn: 'libraryDelete', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'deleteEntry', text: '20261026-140309' } },
+  {
+    fn: 'libraryDeleteMany',
+    args: [['20261026-140309', '20261026-150000']],
+    command: 'dictation_act',
+    sent: { action: 'deleteEntries', text: '["20261026-140309","20261026-150000"]' },
+  },
+  { fn: 'libraryUndoDelete', args: [], command: 'dictation_act', sent: { action: 'undoDelete', text: '' } },
+  { fn: 'libraryFinishDelete', args: [], command: 'dictation_act', sent: { action: 'finishDelete', text: '' } },
+  { fn: 'libraryShow', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'showEntry', text: '20261026-140309' } },
+  { fn: 'libraryRename', args: ['20261026-140309', 'Board notes'], command: 'dictation_act', sent: { action: 'renameEntry', text: '{"id":"20261026-140309","name":"Board notes"}' } },
+  // The stubbed save panel answers SAVED; the core then writes there.
+  { fn: 'libraryExport', args: ['20261026-140309', 'Board: notes.'], command: 'dictation_act', sent: { action: 'exportEntry', text: '{"id":"20261026-140309","path":"/saved/Board notes.md"}' } },
+  { fn: 'libraryReveal', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'revealEntry', text: '20261026-140309' } },
+  { fn: 'accessibilityOpen', args: [], command: 'dictation_act', sent: { action: 'openAccessibility', text: '' } },
+  { fn: 'libraryEdit', args: ['20261026-140309', 'Edited.\n\nText.'], command: 'dictation_act', sent: { action: 'editEntry', text: '{"id":"20261026-140309","text":"Edited.\\n\\nText."}' } },
+  { fn: 'libraryCleanAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'cleanEntry', text: '20261026-140309' } },
+  { fn: 'libraryTranscribeAgain', args: ['20261026-140309'], command: 'dictation_act', sent: { action: 'transcribeEntry', text: '20261026-140309' } },
+  { fn: 'showChanges', args: ['session'], command: 'dictation_act', sent: { action: 'showChanges', text: 'session' } },
+  { fn: 'showChanges', args: [''], command: 'dictation_act', sent: { action: 'showChanges', text: '' } },
+  { fn: 'vocabularyShow', args: [], command: 'dictation_act', sent: { action: 'openVocabulary', text: '' } },
+  { fn: 'vocabularyHide', args: [], command: 'dictation_act', sent: { action: 'closeVocabulary', text: '' } },
+  { fn: 'termAdd', args: ['vocabulary', 'SQL', 'sequel'], command: 'dictation_act', sent: { action: 'addTerm', text: '{"list":"vocabulary","term":"SQL","spoken":"sequel"}' } },
+  { fn: 'termRemove', args: ['learned', 'tightbeam'], command: 'dictation_act', sent: { action: 'removeTerm', text: '{"list":"learned","term":"tightbeam"}' } },
+  { fn: 'termPromote', args: ['tightbeam'], command: 'dictation_act', sent: { action: 'promoteTerm', text: 'tightbeam' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
-    args: [{ summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true }],
+    args: [{ summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'claude' }],
     command: 'settings_set',
-    sent: { settings: { summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true } },
+    sent: { settings: { summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'claude' } },
   },
   { fn: 'vocabularyOpen', args: [], command: 'vocabulary_open', sent: {} },
   { fn: 'learnedVocabularyOpen', args: [], command: 'learned_vocabulary_open', sent: {} },
@@ -114,6 +140,9 @@ const SNAPSHOT = {
   partial: '',
   rawText: null,
   postProcessing: false,
+  entryStatus: null,
+  changes: null,
+  vocabularyView: null,
 };
 
 test.describe('bridge.ts against the Rust command signatures', () => {
@@ -132,8 +161,11 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       const bridge = (await import(/* @vite-ignore */ url)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       const log: { command: string; args: Record<string, unknown> | undefined }[] = [];
       const callbacks: ((e: unknown) => void)[] = [];
+      const APP_DATA = '/Users/me/Library/Application Support/com.jasonweddington.scriber';
       // What the stubbed open panel answers: a file, then a cancel.
       let picked: string | null = '/picked/terms.txt';
+      // What the stubbed save panel answers: a path, then (after CALLS) a cancel.
+      let saved: string | null = '/saved/Board notes.md';
       let fullscreen: boolean | 'reject' | Promise<boolean> = true;
       const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
       w.__TAURI_INTERNALS__ = {
@@ -142,8 +174,13 @@ test.describe('bridge.ts against the Rust command signatures', () => {
           log.push({ command, args });
           if (command === 'plugin:window|is_fullscreen') return fullscreen === 'reject' ? Promise.reject(new Error('gone')) : Promise.resolve(fullscreen);
           if (command === 'plugin:dialog|open') return Promise.resolve(picked);
+          if (command === 'plugin:dialog|save') return Promise.resolve(saved);
+          if (command === 'plugin:path|resolve_directory') return Promise.resolve(APP_DATA);
+          if (command === 'plugin:path|join') return Promise.resolve((args?.paths as string[]).join('/'));
           return Promise.resolve(command === 'plugin:app|version' ? '9.9.9' : null);
         },
+        // Tauri's own on macOS: the asset protocol's URL for a file.
+        convertFileSrc: (path: string, protocol: string) => `${protocol}://localhost/${encodeURIComponent(path)}`,
         transformCallback: (cb: (e: unknown) => void) => {
           callbacks.push(cb);
           return callbacks.length;
@@ -151,6 +188,9 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       };
       try {
         for (const c of calls) await bridge[c.fn]?.(...c.args);
+        saved = null;
+        const exportCancelled = await bridge.libraryExport?.('20261026-140309', 'Board notes');
+        log.push({ command: 'exported', args: { cancelled: exportCancelled } });
         const chosen = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
         picked = null;
         const cancelled = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
@@ -191,6 +231,10 @@ test.describe('bridge.ts against the Rust command signatures', () => {
         answerFirst(false);
         await tick();
         log.push({ command: 'fullscreen', args: { read, resized } });
+        const entry = { id: '20261026-140309', title: '2026-10-26 14:03:09', summary: 'Board notes' };
+        const audio = await bridge.libraryAudio?.({ ...entry, audio: 'audio.m4a' });
+        const none = await bridge.libraryAudio?.({ ...entry, audio: null });
+        log.push({ command: 'audio', args: { audio, none } });
         const version = await bridge.appVersion?.();
         log.push({ command: 'version', args: { version } });
       } finally {
@@ -199,7 +243,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       return log;
     }, [CALLS, SNAPSHOT] as const);
 
-    const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen'].includes(c.command));
+    const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen', 'exported', 'audio'].includes(c.command));
     expect(commandCalls.map((c) => c.command)).toEqual(CALLS.map((c) => c.command));
 
     for (const [i, call] of CALLS.entries()) {
@@ -236,6 +280,24 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     expect(sent.find((c) => c.command === 'picked')?.args).toEqual({ chosen: '/picked/terms.txt', cancelled: null });
     expect(sent.find((c) => c.command === 'foldered')?.args).toEqual({ chosen: '/picked/Models', cancelled: null });
     expect(panels[2]?.args).toEqual({ options: { multiple: false, directory: true, defaultPath: '/data/models' } });
+
+    // Export…'s save panel goes through the dialog plugin, suggesting the entry's name as a .md file; a cancel sends nothing to the core.
+    const savePanels = sent.filter((c) => c.command === 'plugin:dialog|save');
+    expect(savePanels).toHaveLength(2);
+    expect(savePanels[0]?.args).toEqual({ options: { defaultPath: 'Board- notes.md', filters: [{ name: 'Markdown', extensions: ['md'] }] } });
+    expect(savePanels[1]?.args).toEqual({ options: { defaultPath: 'Board notes.md', filters: [{ name: 'Markdown', extensions: ['md'] }] } });
+    expect(sent.find((c) => c.command === 'exported')?.args).toEqual({ cancelled: null });
+
+    // An entry's audio is its file in library/<id>/ of the app data folder, as an asset URL
+    // (the CSP's media-src and the asset scope in tauri.conf.json allow exactly that); no audio, no call.
+    expect(sent.filter((c) => c.command.startsWith('plugin:path|'))).toEqual([
+      { command: 'plugin:path|resolve_directory', args: { directory: expect.any(Number) as unknown } },
+      { command: 'plugin:path|join', args: { paths: ['/Users/me/Library/Application Support/com.jasonweddington.scriber', 'library', '20261026-140309', 'audio.m4a'] } },
+    ]);
+    expect(sent.find((c) => c.command === 'audio')?.args).toEqual({
+      audio: 'asset://localhost/%2FUsers%2Fme%2FLibrary%2FApplication%20Support%2Fcom.jasonweddington.scriber%2Flibrary%2F20261026-140309%2Faudio.m4a',
+      none: null,
+    });
 
     // The version comes from Tauri's own app plugin, passed through.
     expect(sent.some((c) => c.command === 'plugin:app|version')).toBe(true);

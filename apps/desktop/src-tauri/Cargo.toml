@@ -29,7 +29,9 @@ scriber-engine = { path = "../../../crates/scriber-engine" }
 
 # Exact pins: `tauri build` refuses a crate whose major.minor differs from
 # @tauri-apps/api in package.json, and the plugins move with Tauri's minor.
-tauri = { version = "=2.12.4", features = ["tray-icon", "image-png"] }
+# `protocol-asset` serves the library's audio files to the player, within the
+# scope tauri.conf.json gives the asset protocol (docs/design.md "UI").
+tauri = { version = "=2.12.4", features = ["image-png", "protocol-asset", "tray-icon"] }
 tauri-plugin-clipboard-manager = "=2.5.0"
 # The native open panel that picks the glossary file.
 tauri-plugin-dialog = "=2.8.3"

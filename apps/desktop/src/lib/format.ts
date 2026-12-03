@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
+import type { Action, CleanupBackend, Download, EntryEdit, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -60,13 +60,24 @@ export function formatElapsed(ms: number): string {
   return h > 0 ? `${String(h)}:${String(m).padStart(2, '0')}:${s}` : `${String(m)}:${s}`;
 }
 
+/** The player's tooltip when an entry keeps no audio file (its controls are disabled). */
+export const NO_AUDIO_TITLE = 'No audio was kept for this recording';
+
+/** Shown in the entry's status row when its audio cannot be played. */
+export const AUDIO_FAILED = "Could not play this recording's audio.";
+
+/** The player's time: elapsed / total, each as formatElapsed shows it. */
+export function playbackTime(elapsedMs: number, totalMs: number): string {
+  return `${formatElapsed(elapsedMs)} / ${formatElapsed(totalMs)}`;
+}
+
 /** "1 part", "2 parts". */
 export function parts(n: number): string {
   return `${String(n)} ${n === 1 ? 'part' : 'parts'}`;
 }
 
-/** The status line for a snapshot. */
-export function statusText(s: Snapshot): string {
+/** The status line for a snapshot, with post-processing named by the cleanup `backend` (Claude sends the text off the Mac, so it says so). */
+export function statusText(s: Snapshot, backend: CleanupBackend = 'ollama'): string {
   switch (s.phase) {
     case 'idle':
       return 'Click New to start a dictation.';
@@ -79,7 +90,7 @@ export function statusText(s: Snapshot): string {
         ? `Paused. Transcribing ${parts(s.pending)} while you think.`
         : `Paused after ${parts(s.segments)}. Resume when you are ready.`;
     case 'transcribing':
-      if (s.postProcessing) return 'Post-processing with local AI…';
+      if (s.postProcessing) return backend === 'claude' ? 'Post-processing with Claude…' : 'Post-processing with local AI…';
       return s.pending > 0 ? `Transcribing the last ${parts(s.pending)}…` : 'Transcribing…';
     case 'finished':
       return s.notice ?? 'The transcript is ready.';
@@ -88,11 +99,76 @@ export function statusText(s: Snapshot): string {
   }
 }
 
-/** The status row's text: the status, plus what a Copy learned. No layout shift: see AGENTS.md. */
-export function statusLine(s: Snapshot): string {
-  return s.phase === 'finished' && s.learned.length > 0
-    ? `${statusText(s)} Learned: ${s.learned.join(', ')}.`
-    : statusText(s);
+/** The New button's tooltip: it is an icon, so its name and shortcut live here. */
+export const NEW_TITLE = 'New (⌘N)';
+
+/** The shown entry's trash button's tooltip, with its shortcut. */
+export const DELETE_TITLE = 'Move to Trash (⌘⌫)';
+
+/** The core's notice after a successful copy (`dictation::COPIED`). */
+export const COPIED_NOTICE = 'Copied to the clipboard.';
+
+/** How long "Copied to the clipboard." stays in a status row, in ms. */
+export const COPIED_MS = 2500;
+
+/** The status row's message after a delete, beside its Undo button. */
+export const TRASHED_NOTICE = 'Moved to the Trash.';
+
+/** How long a delete's Undo is offered, in ms; then the entries go on to the Trash. */
+export const UNDO_MS = 8000;
+
+/** Whether `message` is the core's "Moved N of M to the Trash: …" (`DictationError::PartlyTrashed`): some moved, so Undo is offered. */
+export function partlyTrashed(message: string): boolean {
+  return /^Moved \d+ of \d+ to the Trash: /.test(message);
+}
+
+/** The confirmation's question for `count` recordings. */
+export function deleteQuestion(count: number): string {
+  return count === 1 ? 'Move this recording to the Trash?' : `Move ${String(count)} recordings to the Trash?`;
+}
+
+/** Settings' line under the paste switch while macOS lets Scriber paste (Accessibility). */
+export const PASTE_ALLOWED = 'Scriber has Accessibility permission to paste.';
+
+/** Settings' line under the paste switch while it does not; Open System Settings… follows it. */
+export const PASTE_NEEDS_PERMISSION = 'Scriber needs Accessibility permission to paste.';
+
+/** The cleanup backends Settings offers, as [value, text]; the local one first, the default. */
+export const CLEANUP_BACKENDS: readonly (readonly [CleanupBackend, string])[] = [
+  ['ollama', 'Local AI (Ollama)'],
+  ['claude', 'Claude (Sonnet, via the claude CLI)'],
+];
+
+/** Settings' line under the backend choice with the local backend. */
+export const CLEANUP_LOCAL = 'Transcripts stay on this Mac.';
+
+/** Settings' line under the backend choice with Claude: the one feature that sends text off the Mac. */
+export const CLEANUP_CLAUDE = 'Transcripts are sent to Anthropic through your claude CLI. About $0.0025 per cleanup.';
+
+/** The post-processing switch's label for `backend`. */
+export function cleanupSwitch(backend: CleanupBackend): string {
+  return backend === 'claude' ? 'Enable post-processing with Claude' : 'Enable post-processing with local AI (Ollama)';
+}
+
+/** The ages Settings offers for moving recordings to the Trash automatically, as [days, text]; 0 is off. */
+export const TRASH_AFTER: readonly (readonly [number, string])[] = [
+  [0, 'Off'],
+  [30, '30 days'],
+  [90, '90 days'],
+  [365, '1 year'],
+];
+
+/**
+ * The status row's text: the status, plus what a Copy learned. With
+ * `copiedShown` false the bare copied notice has had its moment, so the row
+ * says what it would without it (a notice with more to say, such as a keep
+ * failure, stays). No layout shift: see AGENTS.md.
+ */
+export function statusLine(s: Snapshot, copiedShown = true, backend: CleanupBackend = 'ollama'): string {
+  const shown = !copiedShown && s.notice === COPIED_NOTICE ? { ...s, notice: null } : s;
+  return shown.phase === 'finished' && shown.learned.length > 0
+    ? `${statusText(shown)} Learned: ${shown.learned.join(', ')}.`
+    : statusText(shown, backend);
 }
 
 /** The alert the status row shows instead of the status text, if any. */
@@ -165,6 +241,32 @@ export const SHORTCUTS: Readonly<Partial<Record<Action, { aria: string; hint: st
 
 /** The Settings shortcut, as `aria-keyshortcuts` names it and as the gear's tooltip shows it. */
 export const SETTINGS_SHORTCUT = { aria: 'Meta+Comma', hint: '⌘,' };
+
+/** The shown entry's Move to Trash shortcut, as `aria-keyshortcuts` names it and as its tooltip shows it. */
+export const DELETE_SHORTCUT = { aria: 'Meta+Backspace', hint: '⌘⌫' };
+
+/** Whether a key press is ⌘⌫ (and nothing else held): it asks to move the shown entry to the Trash. */
+export function deletesEntry(press: KeyPress): boolean {
+  return press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey && press.key === 'Backspace';
+}
+
+/** Save's shortcut while a saved transcript is edited (⌘↩ saves too). */
+export const SAVE_SHORTCUT = { aria: 'Meta+S', hint: '⌘S' } as const;
+
+/** Cancel's shortcut while a saved transcript is edited. */
+export const CANCEL_SHORTCUT = { aria: 'Escape', hint: 'esc' } as const;
+
+/**
+ * What a key press does while a saved transcript is edited: ⌘S or ⌘↩ (and
+ * nothing else held) save, Escape (with nothing held) cancels, anything else
+ * types or does what it does elsewhere.
+ */
+export function editKey(press: KeyPress): 'save' | 'cancel' | null {
+  const onlyMeta = press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  if (onlyMeta && (press.key === 's' || press.key === 'S' || press.key === 'Enter')) return 'save';
+  const nothing = !press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  return nothing && press.key === 'Escape' ? 'cancel' : null;
+}
 
 /** Whether a key press is ⌘, (and nothing else held): it opens Settings in every phase. */
 export function opensSettings(press: KeyPress): boolean {
@@ -400,6 +502,53 @@ export function timeLabel(title: string): string {
 /** A row's text: its summary, or `Untitled recording` when that is blank. */
 export function rowSummary(summary: string): string {
   return summary.trim() === '' ? 'Untitled recording' : summary;
+}
+
+/** Rust's `char::is_whitespace` (Unicode White_Space), for trimming like the core. */
+const TRAILING_SPACE = /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/u;
+
+/** The core's Markdown for an entry (`library::markdown`): its name as a `#` heading, a blank line, the transcript without trailing whitespace, one final newline. */
+export function entryMarkdown(name: string, transcript: string): string {
+  return `# ${name}\n\n${transcript.replace(TRAILING_SPACE, '')}\n`;
+}
+
+/** The file name Export… suggests for an entry named `name`: the name without `/` or `:` (each a `-`), at most 100 characters, without trailing dots or spaces, then `.md`; `Recording.md` when nothing is left. */
+export function exportFileName(name: string): string {
+  const base = Array.from(name.replace(/[/:]/g, '-').trim()).slice(0, 100).join('').replace(/[.\s]+$/u, '');
+  return `${base === '' ? 'Recording' : base}.md`;
+}
+
+/** The shown entry's status after Export…: the file's name, from the path written (or the web build's file name). */
+export function exportedNotice(path: string): string {
+  return `Exported to ${path.slice(path.lastIndexOf('/') + 1)}.`;
+}
+
+/** `renameEntry`'s text: an EntryRename as JSON. */
+export function renameRequest(id: string, name: string): string {
+  return JSON.stringify({ id, name } satisfies EntryRename);
+}
+
+/** `editEntry`'s text: an EntryEdit as JSON. */
+export function editRequest(id: string, text: string): string {
+  return JSON.stringify({ id, text } satisfies EntryEdit);
+}
+
+/** `addTerm`'s text: a TermAdd as JSON. */
+export function termAddRequest(list: TermList, term: string, spoken: string): string {
+  return JSON.stringify({ list, term, spoken } satisfies TermAdd);
+}
+
+/** `removeTerm`'s text: a TermRemove as JSON. */
+export function termRemoveRequest(list: TermList, term: string): string {
+  return JSON.stringify({ list, term } satisfies TermRemove);
+}
+
+/** `showChanges`'s text for the finished session's changes (an entry's are asked for by its id). */
+export const SESSION_CHANGES = 'session';
+
+/** `exportEntry`'s text: an EntryExport as JSON. */
+export function exportRequest(id: string, path: string): string {
+  return JSON.stringify({ id, path } satisfies EntryExport);
 }
 
 /** `entries` grouped by day label, in list order, the groups in order of first appearance. */

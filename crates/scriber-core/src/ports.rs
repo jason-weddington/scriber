@@ -229,6 +229,43 @@ pub trait Files {
     ///
     /// The file cannot be renamed.
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Moves the folder at `folder`, with everything in it, to the user's
+    /// Trash, where it can still be recovered.
+    ///
+    /// # Errors
+    ///
+    /// The folder is missing or cannot be moved.
+    fn trash(&self, folder: &str) -> Result<(), PortError>;
+
+    /// Moves the folder at `from`, with everything in it, to `to` in one
+    /// step (a rename within the data folder), creating `to`'s parent
+    /// folder if needed. Never replaces anything: it refuses when anything
+    /// is at `to` already.
+    ///
+    /// # Errors
+    ///
+    /// There is no folder at `from`, something is at `to`, or the folder
+    /// cannot be moved.
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Shows the file or folder at `path` selected in the user's file
+    /// manager (the Finder on macOS), changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is at `path`, or the file manager cannot show it.
+    fn reveal(&self, path: &str) -> Result<(), PortError>;
+
+    /// Opens `url` with the system's opener (macOS's `open`), as
+    /// [`crate::model::Action::OpenAccessibility`] does with
+    /// [`crate::menubar::ACCESSIBILITY_PANE`], changing nothing in the data
+    /// folder.
+    ///
+    /// # Errors
+    ///
+    /// The opener cannot be started or fails.
+    fn open_url(&self, url: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.
@@ -298,6 +335,15 @@ pub trait Encoder {
     ///
     /// The encoder is missing or fails.
     fn to_m4a(&self, wav: &str, m4a: &str) -> Result<(), PortError>;
+
+    /// Decodes the M4A file at `m4a` as a 16 kHz mono 16-bit PCM WAV file at
+    /// `wav`, so a library entry's audio can be transcribed again; both paths
+    /// are relative to the data folder.
+    ///
+    /// # Errors
+    ///
+    /// The decoder is missing or fails.
+    fn to_wav(&self, m4a: &str, wav: &str) -> Result<(), PortError>;
 }
 
 /// A local language model, for a library entry's one-sentence summary.

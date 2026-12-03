@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm' | 'openAccessibility';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -44,6 +44,62 @@ export interface Snapshot {
   rawText: string | null;
   /** True exactly while phase is 'transcribing' and the local-AI cleanup pass is outstanding; false in every other state. */
   postProcessing: boolean;
+  /** What the last edit or redo of a library entry did or is doing; null until there is one (memory only). */
+  entryStatus: EntryStatus | null;
+  /** The changes `showChanges` asked for, kept up to date as the texts change; null when none are asked for. */
+  changes: Changes | null;
+  /** The vocabulary editor's two lists while `openVocabulary` has it open, read again after every action; null when closed (memory only). */
+  vocabularyView: VocabularyView | null;
+}
+
+/** The glossary's terms in file order and the learned list's, newest first, as the vocabulary editor shows them. */
+export interface VocabularyView {
+  vocabulary: VocabularyTerm[];
+  learned: string[];
+}
+
+/** One glossary term: a line `TERM`, or `TERM (spoken: WORDS)`. */
+export interface VocabularyTerm {
+  term: string;
+  /** How the speaker says it, when the line gives a spoken form. */
+  spoken: string | null;
+}
+
+/** Which word list a term edit is for: the glossary file or the learned list. */
+export type TermList = 'vocabulary' | 'learned';
+
+/** `addTerm`'s text, as JSON: the list, the term as typed and its spoken form ('' for none, always '' for the learned list). */
+export interface TermAdd {
+  list: TermList;
+  term: string;
+  spoken: string;
+}
+
+/** `removeTerm`'s text, as JSON: the list and the term as the editor lists it. */
+export interface TermRemove {
+  list: TermList;
+  term: string;
+}
+
+/** What an edit or a redo (`cleanEntry`, `transcribeEntry`) did, or is doing, to one library entry. */
+export interface EntryStatus {
+  id: string;
+  /** `working` while its job runs (another redo is refused), then `done` or `failed` (nothing changed). */
+  state: 'working' | 'done' | 'failed';
+  /** One sentence for the entry's status row. */
+  text: string;
+}
+
+/** The word-level changes from Whisper's text to the transcript of an entry (its id) or the finished session (`session`). */
+export interface Changes {
+  id: string;
+  parts: Change[];
+}
+
+/** One run of words, with the whitespace after each: kept, inserted (only in the transcript) or deleted (only in Whisper's text). */
+export interface Change {
+  kind: 'same' | 'inserted' | 'deleted';
+  text: string;
 }
 
 /** One recording in the library, as the drawer lists it. */
@@ -54,7 +110,32 @@ export interface LibraryEntry {
   title: string;
   /** One sentence: the local model's summary, or an excerpt of the transcript. */
   summary: string;
+  /** The file in its folder that holds its audio: `audio.wav` until encoded (or when encoding failed), then `audio.m4a`; null when it keeps neither. */
+  audio: string | null;
+  /** Whether its folder keeps transcript.raw.txt, Whisper's text from before cleanup, an edit or the learned spellings changed it. */
+  raw: boolean;
 }
+
+/** `editEntry`'s text, as JSON: which entry, and its whole transcript as the user edited it. */
+export interface EntryEdit {
+  id: string;
+  text: string;
+}
+
+/** `renameEntry`'s text, as JSON: which entry, and the name the user gave it (it replaces the summary). */
+export interface EntryRename {
+  id: string;
+  name: string;
+}
+
+/** `exportEntry`'s text, as JSON: which entry, and the absolute path of the `.md` file to write. */
+export interface EntryExport {
+  id: string;
+  path: string;
+}
+
+/** Which model cleans up each transcript: the local Ollama server (the default) or Claude through the claude CLI. */
+export type CleanupBackend = 'ollama' | 'claude';
 
 /** The user's settings. */
 export interface Settings {
@@ -88,6 +169,14 @@ export interface Settings {
   pauseShortcut: string;
   /** Whether the menu bar plays the system's soft Pop once the finished transcript lands on the clipboard. */
   copySound: boolean;
+  /** Move recordings older than this many days to the Trash automatically (at launch and after each new one); 0 is off. The core keeps only 0, 30, 90 and 365. */
+  trashAfterDays: number;
+  /** Whether a dictation finished from the global shortcut or the menu bar is pasted into the app the user was using (⌘V after the copy); off by default. */
+  pasteIntoApp: boolean;
+  /** Read-only: whether macOS lets Scriber post the paste keystroke (Accessibility), as the engine found it when it answered; never saved. */
+  pastePermission: boolean;
+  /** Which model post-processing asks: 'ollama' (the default; the core reads anything but "claude" as it) or 'claude', the only setting that sends transcripts off the Mac. */
+  cleanupBackend: CleanupBackend;
 }
 
 /** The input devices the microphone menu offers. */
@@ -96,4 +185,10 @@ export interface InputDevices {
   defaultDevice: string | null;
   /** Every other input device's name, sorted case-insensitively. */
   others: string[];
+}
+
+/** The recordings the window asks about before they go to the Trash: their ids, and the words that name the one when there is one. */
+export interface DeleteTarget {
+  ids: string[];
+  label: string;
 }

@@ -14,6 +14,7 @@
 //! microphone-log.jsonl           which microphone each Record or Resume opened, and each segment's format (newest 200 lines)
 //! learned.txt                    terms learned from the user's corrections, newest first (crate::learn); the default, overridable in settings.json as learned_vocabulary
 //! <learned path>.partial         the learned list while it is being written, before the rename
+//! <glossary path>.partial        the glossary while the vocabulary editor writes it, before the rename
 //! learning-log.jsonl             each learning Copy and each Undo: what was found and added, and why (newest 200 lines)
 //! model-log.jsonl            how the model's location was decided: each launch, each download outcome, each settings write (newest 200 lines)
 //! menubar-log.jsonl              the menu bar's decisions: each toggle, menu item, shortcut registration and notification (newest 200 lines)
@@ -274,6 +275,30 @@ pub fn model_path(files: &dyn Files) -> String {
 #[must_use]
 pub fn vocabulary(files: &dyn Files) -> Option<String> {
     String::from_utf8(files.read(&vocabulary_path(files)).ok()?).ok()
+}
+
+/// The glossary's bytes for the vocabulary editor: `None` when they are not
+/// UTF-8, and `""` when the file cannot be read, because the [`Files`] port
+/// cannot tell missing from unreadable (as for [`learned`]).
+#[must_use]
+pub fn vocabulary_text(files: &dyn Files) -> Option<String> {
+    files.read(&vocabulary_path(files)).map_or_else(
+        |_| Some(String::new()),
+        |bytes| String::from_utf8(bytes).ok(),
+    )
+}
+
+/// Writes the glossary ([`vocabulary_path`]) as `text`, atomically like
+/// [`save_transcript`]: `<path>.partial`, then renamed over it.
+///
+/// # Errors
+///
+/// The file cannot be written or renamed into place.
+pub fn save_vocabulary(files: &dyn Files, text: &str) -> Result<(), PortError> {
+    let path = vocabulary_path(files);
+    let partial = format!("{path}.partial");
+    files.write(&partial, text.as_bytes())?;
+    files.rename(&partial, &path)
 }
 
 /// Adds `line` (one JSON object, no newline) to [`MICROPHONE_LOG`], keeping

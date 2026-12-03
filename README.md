@@ -65,6 +65,8 @@ Each finished dictation with a transcript is kept in `library/<id>/` in the same
 
 Library titles come from a local [Ollama](https://ollama.com) server, if one is running at `http://127.0.0.1:11434` with the `qwen3.8:27b-mlx` model (`ollama pull qwen3.8:27b-mlx`). Until a title arrives, or when Ollama is not running, an entry shows the first words of its transcript instead. The switch "Generate library titles with local AI (Ollama)" in Settings (the gear) turns titles off for new recordings. Nothing is sent anywhere but that local server.
 
+Post-processing (the cleanup pass, off by default) can instead ask Claude: Settings' "Cleanup backend" offers "Claude (Sonnet, via the claude CLI)", which keeps one `claude -p` session of your own [Claude Code](https://docs.anthropic.com/en/docs/claude-code) running (installed and logged in; Scriber looks for `claude` on `PATH`, in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin` and `/usr/local/bin`). This is the one setting that sends text off the Mac: each transcript goes to Anthropic on your account, about $0.0025 per cleanup. It is never chosen for you, and the web server never offers it. To check it by hand (the tests never run the real CLI): choose Claude, turn post-processing on, dictate a sentence with a vocabulary term misheard, and confirm the transcript comes back corrected, that `ps -ax | grep "claude -p"` lists one session, and that it is gone after quitting or switching back to Local AI.
+
 ## Develop
 
 ```sh

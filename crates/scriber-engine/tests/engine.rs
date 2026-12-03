@@ -776,13 +776,17 @@ mod tests {
             "2026-10-26 14:03:09",
             "titled by the clock"
         );
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump the revision.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             engine.library(),
             [LibraryEntry {
                 id: "20261026-140309".to_string(),
                 title: "2026-10-26 14:03:09".to_string(),
                 summary: "A dictated note.".to_string(),
+                // The fake encoder writes no m4a, and the encode removed the wav.
+                audio: None,
+                raw: false,
             }],
             "the summary"
         );
@@ -799,7 +803,7 @@ mod tests {
         let settings_bytes = br#"{"summaries":true}"#;
         write(&dir, "settings.json", settings_bytes);
         let fakes = Fakes::default();
-        let (engine, _rx) = fakes.open(EngineConfig {
+        let (engine, rx) = fakes.open(EngineConfig {
             library_summaries: false,
             ..library_config(&dir)
         });
@@ -810,13 +814,18 @@ mod tests {
             "text"
         );
         let id = "20261026-140309";
+        let listed: Vec<_> = engine
+            .library()
+            .into_iter()
+            .map(|e| (e.id, e.title, e.summary))
+            .collect();
         assert_eq!(
-            engine.library(),
-            [LibraryEntry {
-                id: id.to_string(),
-                title: "2026-10-26 14:03:09".to_string(),
-                summary: "hello world".to_string(),
-            }],
+            listed,
+            [(
+                id.to_string(),
+                "2026-10-26 14:03:09".to_string(),
+                "hello world".to_string()
+            )],
             "the excerpt stays"
         );
         assert_eq!(
@@ -843,10 +852,16 @@ mod tests {
             fakes.summarizer.models.lock().unwrap().is_empty(),
             "summarizer is never called"
         );
+        let _encoded = until(&rx, |s| s.library_revision == 2).unwrap();
         assert_eq!(
             engine.state().library_revision,
-            1,
-            "only the archive bumped the library revision"
+            2,
+            "only the archive and the encode bumped the library revision"
+        );
+        assert_eq!(
+            engine.library().first().map(|e| e.audio.clone()),
+            Some(None),
+            "the fake encoder writes no m4a, and the wav is gone"
         );
     }
 
@@ -1588,6 +1603,9 @@ mod tests {
                 summarizer: Box::new(sum),
                 cleaner: Box::new(cln),
                 warmer: Arc::new(warm),
+                trash: crate::common::test_trash,
+                paster: Arc::new(scriber_engine::NoPaster),
+                claude: Arc::new(scriber_engine::NoLauncher),
             },
             Arc::new(move |ev| {
                 if let Event::State(s) = ev
@@ -1735,6 +1753,429 @@ mod tests {
                 "pasteboard unavailable".to_string()
             )))),
             "refused"
+        );
+    }
+
+    #[test]
+    fn library_delete_moves_an_entry_to_the_trash_and_relists() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let _recording = engine.record().unwrap();
+        let _text = engine.stop_and_wait(PATIENCE).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 3).unwrap();
+        engine.library_delete("20261026-140309").unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 4).unwrap();
+        assert_eq!(
+            scriber_engine::Snapshot {
+                revision: summarized.revision,
+                library_revision: summarized.library_revision,
+                ..relisted.clone()
+            },
+            summarized,
+            "only the revisions move"
+        );
+        assert_eq!(engine.library(), [], "no longer listed");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-140309/transcript.txt")
+                .exists(),
+            "held for Undo, whole"
+        );
+        assert!(!dir.path().join("Trash").exists(), "not in the Trash yet");
+        let _finished = engine.act(Action::FinishDelete, "").unwrap();
+        assert!(
+            dir.path()
+                .join("Trash/20261026-140309/transcript.txt")
+                .exists(),
+            "in the Trash, whole"
+        );
+        assert!(
+            !dir.path().join("library/20261026-140309").exists(),
+            "gone from the library"
+        );
+        assert!(
+            !dir.path().join("library-trash/20261026-140309").exists(),
+            "no longer held"
+        );
+        assert_eq!(
+            engine.library_delete("20261026-140309"),
+            Err(EngineError::NotInLibrary),
+            "a second delete"
+        );
+    }
+
+    #[test]
+    fn several_entries_are_deleted_together_and_undone() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        for id in ["20261026-090000", "20261026-100000", "20261026-110000"] {
+            put_entry(&dir, id, id, "words");
+        }
+        let ids = r#"["20261026-090000","20261026-110000"]"#;
+        let deleted = engine.act(Action::DeleteEntries, ids).unwrap();
+        assert_eq!(deleted.library_revision, 1, "relisted");
+        let listed: Vec<String> = engine.library().into_iter().map(|e| e.id).collect();
+        assert_eq!(listed, ["20261026-100000"], "the other one is left");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists()
+                && dir
+                    .path()
+                    .join("library-trash/20261026-110000/entry.json")
+                    .exists(),
+            "both held"
+        );
+        let undone = engine.act(Action::UndoDelete, "").unwrap();
+        assert_eq!(undone.library_revision, 2, "relisted again");
+        let _state = until(&rx, |s| s.library_revision == 2).unwrap();
+        assert_eq!(engine.library().len(), 3, "all three are back");
+        assert!(
+            !dir.path().join("library-trash/20261026-090000").exists(),
+            "no longer held"
+        );
+        assert_eq!(
+            engine.act(Action::UndoDelete, ""),
+            Err(EngineError::Refused(DictationError::NothingToUndo)),
+            "once"
+        );
+        assert!(!dir.path().join("Trash").exists(), "nothing in the Trash");
+    }
+
+    #[test]
+    fn an_undo_never_replaces_an_entry_that_took_the_id_again() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        put_entry(&dir, "20261026-090000", "the first", "words");
+        engine.library_delete("20261026-090000").unwrap();
+        put_entry(&dir, "20261026-090000", "the second", "other words");
+        assert_eq!(
+            engine.act(Action::UndoDelete, ""),
+            Err(EngineError::Refused(DictationError::UndoTaken(
+                "20261026-090000".to_string()
+            ))),
+            "refused"
+        );
+        assert_eq!(engine.library()[0].summary, "the second", "kept");
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists(),
+            "the first is still held"
+        );
+    }
+
+    #[test]
+    fn a_delete_held_at_launch_goes_to_the_trash() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "library-trash/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"held"}"#,
+        );
+        write(&dir, "library-trash/notes/keep.txt", b"not an id");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        assert!(
+            dir.path().join("Trash/20261026-090000/entry.json").exists(),
+            "on to the Trash"
+        );
+        assert!(
+            dir.path().join("library-trash/notes/keep.txt").exists(),
+            "what is not an id is left alone"
+        );
+        assert_eq!(engine.library(), [], "never listed");
+    }
+
+    #[test]
+    fn old_entries_go_to_the_trash_at_launch_when_the_setting_says_so() {
+        let dir = TempDir::new().unwrap();
+        // The fake clock reads 2026-10-26 14:03:09; 30 days before it is
+        // 2026-09-26 14:03:09.
+        write(&dir, "settings.json", br#"{"trash_after_days":30}"#);
+        for (id, title) in [
+            ("20260926-140308", "2026-09-26 14:03:08"),
+            ("20260926-140309", "2026-09-26 14:03:09"),
+        ] {
+            write(
+                &dir,
+                &format!("library/{id}/entry.json"),
+                json!({"title": title, "summary": "old"})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let listed: Vec<String> = engine.library().into_iter().map(|e| e.id).collect();
+        assert_eq!(listed, ["20260926-140309"], "exactly 30 days old stays");
+        assert!(
+            dir.path().join("Trash/20260926-140308/entry.json").exists(),
+            "a second older goes to the Trash"
+        );
+        assert_eq!(engine.settings().trash_after_days, 30, "answered");
+    }
+
+    #[test]
+    fn library_delete_refuses_what_the_library_does_not_list() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        write(&dir, "segments/entry.json", b"{}");
+        write(
+            &dir,
+            "library/20261026-090000/transcript.txt",
+            b"no entry.json",
+        );
+        for id in ["../segments", "20261026-090000", "20261026-140309"] {
+            assert_eq!(
+                engine.library_delete(id),
+                Err(EngineError::NotInLibrary),
+                "{id}"
+            );
+        }
+        assert!(
+            dir.path()
+                .join("library/20261026-090000/transcript.txt")
+                .exists(),
+            "kept"
+        );
+        assert!(!dir.path().join("Trash").exists(), "nothing trashed");
+    }
+
+    #[test]
+    fn library_delete_with_the_library_off_or_shut_down_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        write(
+            &dir,
+            "library/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"kept"}"#,
+        );
+        let (engine, _rx) = fakes.open(config(&dir));
+        assert_eq!(
+            engine.library_delete("20261026-090000"),
+            Err(EngineError::NotInLibrary),
+            "library off"
+        );
+        let _off = engine.shutdown();
+        let (on, _on_rx) = fakes.open(library_config(&dir));
+        let _report = on.shutdown();
+        assert_eq!(
+            on.library_delete("20261026-090000"),
+            Err(EngineError::ShutDown),
+            "shut down"
+        );
+        assert!(
+            dir.path()
+                .join("library/20261026-090000/entry.json")
+                .exists(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_library_delete_the_trash_refuses_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes {
+            trash_broken: true,
+            ..Fakes::default()
+        };
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        write(
+            &dir,
+            "library/20261026-090000/entry.json",
+            br#"{"title":"2026-10-26 09:00:00","summary":"kept"}"#,
+        );
+        assert_eq!(engine.library_delete("20261026-090000"), Ok(()), "held");
+        assert_eq!(
+            engine.act(Action::FinishDelete, ""),
+            Err(EngineError::Refused(DictationError::Trash(PortError(
+                "the Trash is unavailable".to_string()
+            )))),
+            "refused"
+        );
+        assert!(
+            dir.path()
+                .join("library-trash/20261026-090000/entry.json")
+                .exists(),
+            "still held, never lost"
+        );
+        let _undone = engine.act(Action::UndoDelete, "").unwrap();
+        assert_eq!(engine.library().len(), 1, "and can still be undone");
+    }
+
+    fn put_entry(dir: &TempDir, id: &str, summary: &str, transcript: &str) {
+        write(
+            dir,
+            &format!("library/{id}/entry.json"),
+            json!({"title": "2026-10-26 09:00:00", "summary": summary})
+                .to_string()
+                .as_bytes(),
+        );
+        write(
+            dir,
+            &format!("library/{id}/transcript.txt"),
+            transcript.as_bytes(),
+        );
+    }
+
+    #[test]
+    fn library_search_finds_summaries_and_transcripts() {
+        let dir = TempDir::new().unwrap();
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.");
+        put_entry(&dir, "20261026-100000", "Standup", "The budget\nis fine.");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let ids = |q: &str| -> Vec<String> {
+            engine.library_search(q).into_iter().map(|e| e.id).collect()
+        };
+        assert_eq!(
+            ids("BUDGET"),
+            ["20261026-100000", "20261026-090000"],
+            "both"
+        );
+        assert_eq!(ids("budget is"), ["20261026-100000"], "transcript");
+        assert_eq!(ids("nothing"), Vec::<String>::new(), "none");
+        assert_eq!(ids(""), ids(" "), "blank is all");
+        assert_eq!(engine.library().len(), 2, "library lists all");
+        let _off = engine.shutdown();
+        let (off, _off_rx) = fakes.open(config(&dir));
+        assert_eq!(off.library_search(""), [], "library off");
+    }
+
+    #[test]
+    fn library_rename_names_an_entry_and_relists() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let _recording = engine.record().unwrap();
+        let _text = engine.stop_and_wait(PATIENCE).unwrap();
+        let summarized = until(&rx, |s| s.library_revision == 3).unwrap();
+        engine
+            .library_rename("20261026-140309", "  Board\n notes ")
+            .unwrap();
+        let relisted = until(&rx, |s| s.library_revision == 4).unwrap();
+        assert_eq!(
+            scriber_engine::Snapshot {
+                revision: summarized.revision,
+                library_revision: summarized.library_revision,
+                ..relisted
+            },
+            summarized,
+            "only the revisions move"
+        );
+        assert_eq!(
+            engine
+                .library()
+                .into_iter()
+                .map(|e| e.summary)
+                .collect::<Vec<_>>(),
+            ["Board notes"],
+            "listed by its name"
+        );
+        let entry: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("library/20261026-140309/entry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry["summary_source"], "user", "named by the user");
+        assert_eq!(
+            engine.library_rename("20261026-140309", " "),
+            Err(EngineError::Refused(DictationError::EmptyName)),
+            "blank"
+        );
+        assert_eq!(
+            engine.library_rename("20261026-150000", "x"),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        let _report = engine.shutdown();
+        assert_eq!(
+            engine.library_rename("20261026-140309", "x"),
+            Err(EngineError::ShutDown),
+            "shut down"
+        );
+    }
+
+    #[test]
+    fn library_export_writes_markdown_where_asked() {
+        let dir = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.\n");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let path = out.path().join("Budget review.md");
+        let path = path.to_str().unwrap();
+        engine.library_export("20261026-090000", path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "# Budget review\n\nNumbers.\n",
+            "the markdown"
+        );
+        assert_eq!(
+            engine.library_export("20261026-090000", "notes.md"),
+            Err(EngineError::Refused(DictationError::ExportPath)),
+            "relative"
+        );
+        assert_eq!(
+            engine.library_export("20261026-100000", path),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        let blocked = out.path().join("file.md");
+        std::fs::write(&blocked, b"x").unwrap();
+        let inside = blocked.join("x.md");
+        assert!(
+            matches!(
+                engine.library_export("20261026-090000", inside.to_str().unwrap()),
+                Err(EngineError::Refused(DictationError::Export(_)))
+            ),
+            "unwritable"
+        );
+    }
+
+    #[test]
+    fn library_reveal_shows_the_entry_folder_with_open_dash_r() {
+        let dir = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        let (stub, log) = editor(&bin, 0);
+        put_entry(&dir, "20261026-090000", "Budget review", "Numbers.");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(EngineConfig {
+            editor: stub,
+            ..library_config(&dir)
+        });
+        engine.library_reveal("20261026-090000").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "-R\n{}\n",
+                dir.path().join("library/20261026-090000").display()
+            ),
+            "open -R <folder>"
+        );
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(
+            engine.library_reveal("20261026-100000"),
+            Err(EngineError::NotInLibrary),
+            "missing"
+        );
+        assert!(!log.exists(), "open never ran");
+        let failing = TempDir::new().unwrap();
+        let (bad, _bad_log) = editor(&failing, 1);
+        let (refused, _refused_rx) = fakes.open(EngineConfig {
+            editor: bad,
+            ..library_config(&dir)
+        });
+        assert_eq!(
+            refused.library_reveal("20261026-090000"),
+            Err(EngineError::Refused(DictationError::Reveal(PortError(
+                "open failed (exit status: 1): nope".to_string()
+            )))),
+            "the opener's failure"
         );
     }
 
@@ -2133,6 +2574,10 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2143,7 +2588,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2171,7 +2616,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2188,7 +2633,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"paste_into_app":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2199,12 +2644,16 @@ mod tests {
         let (engine, _rx) = Fakes::default().open(config(&dir));
         let off = Settings {
             copy_sound: false,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
-            saved(&dir).ends_with(",\"copy_sound\":false}"),
+            saved(&dir).ends_with(",\"copy_sound\":false,\"paste_into_app\":false}"),
             "stored false: {}",
             saved(&dir)
         );
@@ -2269,6 +2718,10 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2306,6 +2759,10 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2333,6 +2790,10 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         };
         let kept = Settings {
             summaries: false,
@@ -2364,6 +2825,10 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         let back = engine
@@ -2383,6 +2848,10 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2422,6 +2891,10 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -2824,6 +3297,10 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 0,
+                paste_into_app: false,
+                paste_permission: false,
+                cleanup_backend: scriber_engine::CleanupBackend::Ollama,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -2957,6 +3434,10 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_engine::CleanupBackend::Ollama,
         }
     }
 
@@ -3034,7 +3515,8 @@ mod tests {
             .unwrap();
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump it.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             *fakes.summarizer.models.lock().unwrap(),
             ["gemma3:4b"],
@@ -3049,7 +3531,8 @@ mod tests {
         let (engine, rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
-        let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        // The archive, the encode and the summary each bump it.
+        let _summarized = until(&rx, |s| s.library_revision == 3).unwrap();
         assert_eq!(
             *fakes.summarizer.models.lock().unwrap(),
             [""],
@@ -4600,6 +5083,9 @@ mod tests {
                 summarizer: Box::new(summarizer),
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
+                trash: crate::common::test_trash,
+                paster: Arc::new(scriber_engine::NoPaster),
+                claude: Arc::new(scriber_engine::NoLauncher),
             },
             events_cb,
         );
@@ -5565,6 +6051,787 @@ mod tests {
                 "recovered {lifecycle:?} prompt: {prompt}"
             );
             let _report = engine.shutdown();
+        }
+    }
+
+    /// A shell script at `dir/afconvert` that copies `wav` to its last
+    /// argument, like a decode to WAV.
+    #[cfg(unix)]
+    fn decoding_afconvert(dir: &TempDir, wav: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.path().join("afconvert");
+        let body = format!(
+            "#!/bin/sh\nfor last in \"$@\"; do :; done\ncp '{}' \"$last\"\n",
+            wav.display()
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_recording_is_transcribed_again_edited_and_cleaned_up_again() {
+        use scriber_core::audio::encode_wav;
+        use scriber_core::model::EntryState;
+        let dir = TempDir::new().unwrap();
+        let tools = TempDir::new().unwrap();
+        let id = "20261026-090000";
+        let entry = json!({"id": id, "title": "2026-10-26 09:00:00", "summary": "the old...", "summary_source": "excerpt", "cleanup": "off", "duration_ms": 1000});
+        write(
+            &dir,
+            &format!("library/{id}/entry.json"),
+            entry.to_string().as_bytes(),
+        );
+        write(
+            &dir,
+            &format!("library/{id}/transcript.txt"),
+            b"the old text",
+        );
+        write(&dir, &format!("library/{id}/audio.m4a"), b"aac");
+        let loud: Vec<f32> = (0..16_000)
+            .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+            .collect();
+        let wav = tools.path().join("decoded.wav");
+        std::fs::write(&wav, encode_wav(&loud)).unwrap();
+        let fakes = Fakes {
+            afconvert: Some(decoding_afconvert(&tools, &wav)),
+            ..Fakes::with(FakeTranscriber::answering(&[Ok("the new words")]))
+        };
+        *fakes.cleaner.reply.lock().unwrap() = Ok("the new words, cleaned".to_string());
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let working = engine.act(Action::TranscribeEntry, id).unwrap();
+        assert_eq!(
+            working.entry_status.map(|s| s.state),
+            Some(EntryState::Working),
+            "working"
+        );
+        let done = until(&rx, |s| {
+            s.entry_status
+                .as_ref()
+                .is_some_and(|e| e.state == EntryState::Done)
+        })
+        .unwrap();
+        assert_eq!(
+            done.entry_status.unwrap().text,
+            "Transcribed again.",
+            "done: {:?}",
+            engine.state().entry_status
+        );
+        assert_eq!(
+            engine.library_transcript(id).unwrap(),
+            "the new words",
+            "replaced"
+        );
+        let folder = dir.path().join("library").join(id);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("transcript.raw.txt")).unwrap(),
+            "the new words",
+            "Whisper's latest text"
+        );
+        assert!(
+            !folder.join("audio.decoded.wav").exists(),
+            "the decoded audio is removed"
+        );
+        assert!(folder.join("audio.m4a").exists(), "the kept audio stays");
+        assert!(engine.library()[0].raw, "listed with raw text");
+
+        let edit = json!({"id": id, "text": "the new words here"}).to_string();
+        let saved = engine.act(Action::EditEntry, &edit).unwrap();
+        assert_eq!(saved.entry_status.unwrap().text, "Saved.", "saved");
+        let shown = engine.act(Action::ShowChanges, id).unwrap();
+        assert_eq!(
+            shown.changes.map(|c| c.parts.len()),
+            Some(2),
+            "kept, then inserted"
+        );
+
+        let _cleaning = engine.act(Action::CleanEntry, id).unwrap();
+        let cleaned = until(&rx, |s| {
+            s.entry_status
+                .as_ref()
+                .is_some_and(|e| e.state != EntryState::Working && e.text != "Saved.")
+        })
+        .unwrap();
+        assert_eq!(
+            cleaned.entry_status.unwrap().text,
+            "Cleaned up again.",
+            "cleaned from Whisper's text"
+        );
+        assert_eq!(
+            engine.library_transcript(id).unwrap(),
+            "the new words, cleaned",
+            "the cleaned text"
+        );
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn the_vocabulary_editor_edits_the_files_on_disk_in_place() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "vocabulary.txt", b"# Mine\r\n\nTauri\n# Zed\n");
+        write(&dir, "learned.txt", b"tightbeam\nScriber\n");
+        let fakes = Fakes::default();
+        let (engine, _rx) = fakes.open(config(&dir));
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        let opened = engine.act(Action::OpenVocabulary, "").unwrap();
+        let view = opened.vocabulary_view.unwrap();
+        assert_eq!(view.vocabulary.len(), 1, "Tauri");
+        assert_eq!(view.learned, ["tightbeam", "Scriber"], "learned");
+        let add = json!({"list": "vocabulary", "term": "SQL", "spoken": "sequel"}).to_string();
+        let added = engine.act(Action::AddTerm, &add).unwrap();
+        assert_eq!(
+            read("vocabulary.txt"),
+            "# Mine\r\n\nTauri\n# Zed\nSQL (spoken: sequel)\n",
+            "only the new line"
+        );
+        assert!(
+            !dir.path().join("vocabulary.txt.partial").exists(),
+            "renamed into place"
+        );
+        assert_eq!(
+            added.vocabulary_view.unwrap().vocabulary[1]
+                .spoken
+                .as_deref(),
+            Some("sequel"),
+            "listed"
+        );
+        let _promoted = engine.act(Action::PromoteTerm, "Scriber").unwrap();
+        let remove = json!({"list": "learned", "term": "tightbeam"}).to_string();
+        let _removed = engine.act(Action::RemoveTerm, &remove).unwrap();
+        assert_eq!(read("learned.txt"), "", "both left the learned list");
+        assert!(
+            read("vocabulary.txt").ends_with("sequel)\nScriber\n"),
+            "promoted"
+        );
+        let taken = engine.act(Action::AddTerm, &add).unwrap_err();
+        assert_eq!(
+            taken.to_string(),
+            "That term is already in the vocabulary.",
+            "the core's sentence"
+        );
+        let closed = engine.act(Action::CloseVocabulary, "").unwrap();
+        assert_eq!(closed.vocabulary_view, None, "closed");
+        let _report = engine.shutdown();
+    }
+
+    /// Pasting into the app the user was using, over a stand-in paster.
+    mod paste {
+        use super::{
+            Action, Arc, Clipboard, Duration, EngineConfig, EngineError, Fakes, Instant, Ordering,
+            PATIENCE, Phase, PortError, Settings, TempDir, Value, config, editor, json,
+            menubar_log, saved, thread, until, write,
+        };
+        use crate::common::{FakeCleaner, FakePaster, FakeTranscriber};
+        use scriber_engine::{DictationError, NoPaster, Paster as _};
+
+        /// The setting on in `dir`'s settings.json, with `more` keys.
+        fn paste_on(dir: &TempDir, more: &str) {
+            write(
+                dir,
+                "settings.json",
+                format!(r#"{{"paste_into_app":true{more}}}"#).as_bytes(),
+            );
+        }
+
+        /// No wait after the copy.
+        fn quick(dir: &TempDir) -> EngineConfig {
+            EngineConfig {
+                paste_delay: Duration::ZERO,
+                ..config(dir)
+            }
+        }
+
+        /// The `paste` lines of the menu bar log.
+        fn lines(dir: &TempDir) -> Vec<Value> {
+            menubar_log(dir)
+                .into_iter()
+                .filter(|line| line["event"] == "paste")
+                .collect()
+        }
+
+        /// The first `paste` line, once there is one.
+        fn line(dir: &TempDir) -> Value {
+            let started = Instant::now();
+            while started.elapsed() < PATIENCE {
+                if let Some(line) = lines(dir).into_iter().next() {
+                    return line;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no paste line");
+        }
+
+        /// The line a decision writes.
+        fn want(from: &str, previous: &str, on: bool, reason: &str, outcome: &str) -> Value {
+            json!({
+                "event": "paste",
+                "from": from,
+                "phase": "finished",
+                "previous": previous,
+                "paste_into_app": on,
+                "reason": reason,
+                "outcome": outcome,
+                "error": null,
+            })
+        }
+
+        /// Records and finishes with two presses of the global shortcut.
+        fn shortcut_session(
+            fakes: &Fakes,
+            config: EngineConfig,
+        ) -> (scriber_engine::Engine, Value) {
+            let (engine, rx) = fakes.open(config);
+            let _recording = engine.toggle().unwrap();
+            let _done = engine.toggle().unwrap();
+            let finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                finished.notice.as_deref(),
+                Some("Copied to the clipboard."),
+                "copied"
+            );
+            (engine, json!(finished.text))
+        }
+
+        #[test]
+        fn a_shortcut_done_pastes_once_and_logs_no_text() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let (engine, text) = shortcut_session(&fakes, quick(&dir));
+            assert_eq!(
+                line(&dir),
+                want("shortcut", "transcribing", true, "paste", "pasted"),
+                "pasted"
+            );
+            assert_eq!(fakes.paster.pasted().len(), 1, "one ⌘V");
+            let log = std::fs::read_to_string(dir.path().join("menubar-log.jsonl")).unwrap();
+            assert!(
+                !log.contains(text.as_str().unwrap()),
+                "no transcript: {log}"
+            );
+            // A Copy in finished is no new finish: nothing more is judged.
+            let _copied = engine.act(Action::Copy, "edited").unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(lines(&dir).len(), 1, "one line");
+            assert_eq!(fakes.paster.pasted().len(), 1, "still one ⌘V");
+        }
+
+        #[test]
+        fn the_menu_bar_done_pastes_and_is_refused_like_done() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            assert!(
+                matches!(engine.menu_done(), Err(EngineError::Refused(_))),
+                "nothing to finish"
+            );
+            let _recording = engine.record().unwrap();
+            let done = engine.menu_done().unwrap();
+            assert_eq!(done.phase, Phase::Transcribing, "done");
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("menu", "transcribing", true, "paste", "pasted"),
+                "pasted"
+            );
+            assert_eq!(fakes.paster.pasted().len(), 1, "one ⌘V");
+        }
+
+        #[test]
+        fn the_window_done_and_the_setting_off_never_paste() {
+            for (on, from, reason) in [(true, "window", "window"), (false, "shortcut", "off")] {
+                let dir = TempDir::new().unwrap();
+                if on {
+                    paste_on(&dir, "");
+                }
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    ..Fakes::default()
+                };
+                let (engine, rx) = fakes.open(quick(&dir));
+                let _recording = engine.record().unwrap();
+                let _done = if on {
+                    engine.act(Action::Done, "").unwrap()
+                } else {
+                    engine.toggle().unwrap()
+                };
+                let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+                assert_eq!(
+                    line(&dir),
+                    want(from, "transcribing", on, reason, "skipped"),
+                    "{reason}"
+                );
+                thread::sleep(Duration::from_millis(50));
+                assert!(fakes.paster.pasted().is_empty(), "{reason}: no ⌘V");
+            }
+        }
+
+        #[test]
+        fn no_permission_scriber_in_front_and_a_failed_keystroke_post_nothing() {
+            for (allowed, frontmost, fail, reason, outcome) in [
+                (false, false, false, "permission", "skipped"),
+                (true, true, false, "frontmost", "skipped"),
+                (true, false, true, "paste", "failed"),
+            ] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, "");
+                let paster = FakePaster::default();
+                paster.allowed.store(allowed, Ordering::SeqCst);
+                paster.frontmost.store(frontmost, Ordering::SeqCst);
+                paster.fail.store(fail, Ordering::SeqCst);
+                let fakes = Fakes {
+                    paster,
+                    ..Fakes::default()
+                };
+                let _session = shortcut_session(&fakes, quick(&dir));
+                let mut expected = want("shortcut", "transcribing", true, reason, outcome);
+                if fail {
+                    expected["error"] = json!("the keystroke was refused");
+                }
+                assert_eq!(line(&dir), expected, "{reason}");
+                assert!(fakes.paster.pasted().is_empty(), "{reason}: no ⌘V");
+            }
+        }
+
+        #[test]
+        fn the_keystroke_waits_for_the_delay_after_the_copy() {
+            assert_eq!(
+                EngineConfig::new("/data").paste_delay,
+                Duration::from_millis(150),
+                "the default"
+            );
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::default()
+            };
+            let delay = Duration::from_millis(300);
+            let (engine, rx) = fakes.open(EngineConfig {
+                paste_delay: delay,
+                ..config(&dir)
+            });
+            let _recording = engine.toggle().unwrap();
+            let asked = Instant::now();
+            let _done = engine.toggle().unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            let _line = line(&dir);
+            let pasted = fakes.paster.pasted();
+            assert_eq!(pasted.len(), 1, "one ⌘V");
+            assert!(
+                pasted.first().unwrap().duration_since(asked) >= delay,
+                "not before the delay"
+            );
+        }
+
+        /// A clipboard that refuses every write.
+        struct BrokenClipboard;
+
+        impl Clipboard for BrokenClipboard {
+            fn write(&self, _text: &str) -> Result<(), PortError> {
+                Err(PortError("the pasteboard is locked".to_string()))
+            }
+        }
+
+        #[test]
+        fn nothing_heard_or_a_failed_copy_is_not_pasted() {
+            for heard in [true, false] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, "");
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    ..Fakes::with(FakeTranscriber::answering(&[Ok(if heard {
+                        "Hello there."
+                    } else {
+                        ""
+                    })]))
+                };
+                let (engine, rx) = fakes.open(EngineConfig {
+                    clipboard: Some(Arc::new(BrokenClipboard)),
+                    ..quick(&dir)
+                });
+                let _recording = engine.toggle().unwrap();
+                let _done = engine.toggle().unwrap();
+                let finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+                assert_ne!(
+                    finished.notice.as_deref(),
+                    Some("Copied to the clipboard."),
+                    "not copied"
+                );
+                assert_eq!(
+                    line(&dir),
+                    want("shortcut", "transcribing", true, "notice", "skipped"),
+                    "heard {heard}"
+                );
+                assert!(fakes.paster.pasted().is_empty(), "no ⌘V");
+            }
+        }
+
+        #[test]
+        fn a_cleanup_that_fails_or_is_refused_is_not_pasted_and_an_accepted_one_is() {
+            for (reply, reason, outcome) in [
+                (Err("down".to_string()), "cleanup", "skipped"),
+                (Ok(String::new()), "cleanup", "skipped"),
+                (Ok("hello world".to_string()), "paste", "pasted"),
+            ] {
+                let dir = TempDir::new().unwrap();
+                paste_on(&dir, r#","cleanup":true"#);
+                let cleaner = FakeCleaner::default();
+                *cleaner.reply.lock().unwrap() = reply.clone();
+                let fakes = Fakes {
+                    paster: FakePaster::allowed(),
+                    cleaner,
+                    ..Fakes::default()
+                };
+                let _session = shortcut_session(&fakes, quick(&dir));
+                assert_eq!(
+                    line(&dir),
+                    want("shortcut", "transcribing", true, reason, outcome),
+                    "{reply:?}"
+                );
+                assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 1, "cleaned");
+            }
+        }
+
+        #[test]
+        fn a_window_retry_after_a_shortcut_done_does_not_paste() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::with(FakeTranscriber::answering(&[
+                    Err("boom"),
+                    Ok("Hello again."),
+                ]))
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            let _recording = engine.toggle().unwrap();
+            let _done = engine.toggle().unwrap();
+            let _failed = until(&rx, |s| s.phase == Phase::Failed).unwrap();
+            assert!(lines(&dir).is_empty(), "a failure is no finish");
+            let _retried = engine.act(Action::Retry, "").unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("window", "transcribing", true, "window", "skipped"),
+                "the window's Retry"
+            );
+            assert!(fakes.paster.pasted().is_empty(), "no ⌘V");
+        }
+
+        #[test]
+        fn another_window_action_keeps_the_shortcut_finish() {
+            let dir = TempDir::new().unwrap();
+            paste_on(&dir, "");
+            let (transcriber, gate) = FakeTranscriber::default().gated();
+            let fakes = Fakes {
+                paster: FakePaster::allowed(),
+                ..Fakes::with(transcriber)
+            };
+            let (engine, rx) = fakes.open(quick(&dir));
+            let _recording = engine.toggle().unwrap();
+            let done = engine.toggle().unwrap();
+            assert_eq!(done.phase, Phase::Transcribing, "waiting");
+            let _shown = engine.act(Action::ShowEntry, "").unwrap();
+            gate.send(()).unwrap();
+            let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+            assert_eq!(
+                line(&dir),
+                want("shortcut", "transcribing", true, "paste", "pasted"),
+                "still the shortcut's"
+            );
+        }
+
+        #[test]
+        fn the_settings_answer_the_permission_and_turning_on_asks_once() {
+            let dir = TempDir::new().unwrap();
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(quick(&dir));
+            let paster = &fakes.paster;
+            let off = engine.settings();
+            assert!(
+                !off.paste_into_app && !off.paste_permission,
+                "off, not allowed"
+            );
+            let on = engine
+                .set_settings(Settings {
+                    paste_into_app: true,
+                    paste_permission: true,
+                    cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                    ..off.clone()
+                })
+                .unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 1, "asked");
+            assert!(
+                on.paste_into_app && !on.paste_permission,
+                "on, still not allowed"
+            );
+            assert!(
+                saved(&dir).ends_with(r#""paste_into_app":true}"#),
+                "{}",
+                saved(&dir)
+            );
+            assert!(!saved(&dir).contains("paste_permission"), "never saved");
+            let _again = engine.set_settings(on.clone()).unwrap();
+            let _off = engine.set_settings(off.clone()).unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 1, "only off -> on");
+            paster.grant.store(true, Ordering::SeqCst);
+            let granted = engine.set_settings(on.clone()).unwrap();
+            assert_eq!(paster.requests.load(Ordering::SeqCst), 2, "asked again");
+            assert!(granted.paste_permission, "allowed now");
+            assert!(engine.settings().paste_permission, "and read so");
+            let _off_again = engine.set_settings(off).unwrap();
+            let _on = engine.set_settings(on).unwrap();
+            assert_eq!(
+                paster.requests.load(Ordering::SeqCst),
+                2,
+                "allowed: not asked"
+            );
+        }
+
+        #[test]
+        fn open_accessibility_runs_the_opener_with_the_pane() {
+            let dir = TempDir::new().unwrap();
+            let bin = TempDir::new().unwrap();
+            let (stub, log) = editor(&bin, 0);
+            let (engine, _rx) = Fakes::default().open(EngineConfig {
+                editor: stub,
+                ..quick(&dir)
+            });
+            let _opened = engine.act(Action::OpenAccessibility, "").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\n",
+                "open <pane>"
+            );
+            let (bad, _log) = editor(&bin, 1);
+            let (failing, _events) = Fakes::default().open(EngineConfig {
+                editor: bad,
+                ..quick(&TempDir::new().unwrap())
+            });
+            let err = failing.act(Action::OpenAccessibility, "").unwrap_err();
+            assert!(
+                matches!(err, EngineError::Refused(DictationError::OpenSettings(_))),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .starts_with("Could not open System Settings: open failed"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn no_paster_never_pastes() {
+            assert!(!NoPaster.allowed(), "never allowed");
+            assert!(!NoPaster.request(), "never granted");
+            assert!(!NoPaster.scriber_frontmost(), "never in front");
+            assert_eq!(
+                NoPaster.paste(),
+                Err(PortError("this app does not paste".to_string())),
+                "refused"
+            );
+        }
+    }
+
+    /// The Claude cleanup backend over the stand-in CLI.
+    mod claude {
+        use std::path::PathBuf;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use scriber_engine::{
+            CLAUDE_MISSING, ClaudeSource, CleanupBackend, EngineConfig, Settings, claude_args,
+        };
+        use serde_json::{Value, json};
+        use tempfile::TempDir;
+
+        use super::{entry_json, library_config, write};
+        use crate::common::{FakeClaude, Fakes, PATIENCE};
+
+        /// A file standing in for the `claude` CLI.
+        fn installed(dir: &TempDir) -> PathBuf {
+            let program = dir.path().join("bin/claude");
+            write(dir, "bin/claude", b"#!/bin/sh\n");
+            program
+        }
+
+        /// Polls until `want` holds of the stand-in, within [`PATIENCE`].
+        fn eventually(claude: &FakeClaude, want: impl Fn(&FakeClaude) -> bool) {
+            let started = Instant::now();
+            while !want(claude) {
+                assert!(started.elapsed() < PATIENCE, "never happened");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn a_claude_cleanup_is_the_transcript_and_ollama_is_never_asked() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            write(&dir, "vocabulary.txt", b"Zed\n");
+            let fakes = Fakes::default();
+            let program = installed(&dir);
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(program.clone()),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "Zed world",
+                "cleaned by Claude"
+            );
+            assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 0, "not Ollama");
+            assert!(fakes.warmer.seen().is_empty(), "Ollama is not warmed");
+            assert_eq!(entry_json(&dir).get("cleanup"), Some(&json!("cleaned")));
+            let spawns = fakes.claude.spawns();
+            let last = spawns.last().unwrap();
+            assert_eq!(last.program, program, "the configured CLI");
+            assert_eq!(
+                last.args,
+                claude_args(&format!(
+                    "{}\n\n{}\n\nGlossary:\nZed",
+                    scriber_core::cleanup::PROMPT,
+                    scriber_engine::CLAUDE_REPLY_FORMAT
+                )),
+                "the glossary is in the system prompt"
+            );
+            let turns = fakes.claude.turns.lock().unwrap().clone();
+            let sent: Value = serde_json::from_str(turns.last().unwrap()).unwrap();
+            assert_eq!(
+                sent.pointer("/message/content"),
+                Some(&json!("Transcript:\nhello world")),
+                "only the transcript is sent"
+            );
+            let kills = fakes.claude.kills();
+            let _report = engine.shutdown();
+            assert_eq!(
+                fakes.claude.kills(),
+                kills + 1,
+                "shutdown kills the session"
+            );
+        }
+
+        #[test]
+        fn a_missing_claude_cli_keeps_the_raw_transcript_and_says_why() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(dir.path().join("nowhere/claude")),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            assert_eq!(
+                engine.stop_and_wait(PATIENCE).unwrap(),
+                "hello world",
+                "raw"
+            );
+            let entry = entry_json(&dir);
+            assert_eq!(entry.get("cleanup"), Some(&json!("failed")));
+            assert_eq!(entry.get("cleanup_error"), Some(&json!(CLAUDE_MISSING)));
+            assert!(fakes.claude.spawns().is_empty(), "nothing started");
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn the_session_is_warmed_and_switching_back_to_ollama_kills_it() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            eventually(&fakes.claude, |c| c.spawns().len() == 1);
+            assert_eq!(fakes.claude.kills(), 0, "kept running");
+            assert!(fakes.warmer.seen().is_empty(), "Ollama is not warmed");
+            let local = Settings {
+                cleanup_backend: CleanupBackend::Ollama,
+                ..engine.settings()
+            };
+            let answered = engine.set_settings(local).unwrap();
+            assert_eq!(answered.cleanup_backend, CleanupBackend::Ollama, "saved");
+            assert_eq!(fakes.claude.kills(), 1, "killed at once");
+            let _report = engine.shutdown();
+            assert_eq!(fakes.claude.spawns().len(), 1, "never started again");
+        }
+
+        #[test]
+        fn turning_cleanup_off_releases_the_session_and_on_again_starts_one() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_backend":"claude"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            eventually(&fakes.claude, |c| c.spawns().len() == 1);
+            let off = Settings {
+                cleanup: false,
+                ..engine.settings()
+            };
+            let _off = engine.set_settings(off).unwrap();
+            eventually(&fakes.claude, |c| c.kills() == 1);
+            let on = Settings {
+                cleanup: true,
+                ..engine.settings()
+            };
+            let _on = engine.set_settings(on).unwrap();
+            eventually(&fakes.claude, |c| c.spawns().len() == 2);
+            let _report = engine.shutdown();
+            assert_eq!(fakes.claude.kills(), 2, "killed at shutdown");
+        }
+
+        #[test]
+        fn with_the_local_backend_claude_is_never_started() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup":true,"cleanup_model":"a:1"}"#,
+            );
+            let fakes = Fakes::default();
+            let (engine, _rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(installed(&dir)),
+                ..library_config(&dir)
+            });
+            let _recording = engine.record().unwrap();
+            let _text = engine.stop_and_wait(PATIENCE).unwrap();
+            assert_eq!(
+                fakes.cleaner.calls.load(Ordering::SeqCst),
+                1,
+                "Ollama asked"
+            );
+            let _report = engine.shutdown();
+            assert!(fakes.claude.spawns().is_empty(), "never started");
+            assert_eq!(engine.settings().cleanup_backend, CleanupBackend::Ollama);
         }
     }
 }

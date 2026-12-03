@@ -50,16 +50,21 @@
 //! # Ok::<(), scriber_engine::EngineError>(())
 //! ```
 
+mod claude;
+mod claude_proc;
 mod clock;
 mod device;
 mod editor;
 mod encode;
 pub mod extract;
 mod files;
+mod keystroke;
 mod lexicon;
 mod net;
 mod ollama;
+mod paste;
 mod stream;
+mod trash;
 mod warm;
 mod whisper;
 
@@ -78,11 +83,17 @@ use scriber_core::store::{LEARNED, MODEL_FOLDER, VOCABULARY};
 use scriber_core::sync::lock;
 use serde::Serialize;
 
+pub use claude::{
+    CLAUDE_MISSING, CLAUDE_MODEL, CLAUDE_REPLY_FORMAT, CLAUDE_RESTART_EVERY, CLAUDE_UNAVAILABLE,
+    ClaudeChild, ClaudeLauncher, ClaudeSource, ClaudeSpawn, NoLauncher, claude_args,
+};
+pub use claude_proc::SystemLauncher;
 pub use clock::LocalClock;
 pub use device::CpalRecorder;
 pub use editor::{OPEN, TextEditor};
 pub use encode::{AFCONVERT, Afconvert};
-pub use files::DataDir;
+pub use files::{DataDir, TrashFolder};
+pub use keystroke::SystemPaster;
 pub use lexicon::WordList;
 pub use net::HttpDownloader;
 pub use ollama::{
@@ -90,12 +101,14 @@ pub use ollama::{
     RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
     installed_models_with_auth,
 };
+pub use paste::{NoPaster, Paster};
 pub use scriber_core::app_terms::AppTerm;
 pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
 pub use scriber_core::model::{
-    Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
+    Action, CleanupBackend, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase,
+    Settings, Snapshot,
 };
 pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
@@ -103,10 +116,12 @@ pub use scriber_core::ports::{
 };
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
+pub use trash::to_trash;
 pub use warm::Warmer;
 pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
 
-use crate::warm::KeepWarm;
+use crate::claude::Claude;
+use crate::warm::{KeepWarm, Route};
 
 /// Where the speech model comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +230,8 @@ pub struct EngineConfig {
     /// settings.json names none.
     pub summary_model: String,
     /// The program that opens the glossary in a text editor
-    /// ([`Engine::open_vocabulary`]); macOS's `open` ([`OPEN`]).
+    /// ([`Engine::open_vocabulary`]) and shows a library entry's folder in
+    /// the Finder ([`Engine::library_reveal`]); macOS's `open` ([`OPEN`]).
     pub editor: PathBuf,
     /// How often the cleanup model's keep-alive is renewed while the cleanup
     /// setting is on ([`KEEP_WARM_INTERVAL`]).
@@ -230,6 +246,14 @@ pub struct EngineConfig {
     /// How `vocabulary.txt` and `learned.txt` are ordered in Whisper's prompt
     /// and AI cleanup's glossary (default [`VocabularyOrder::LearnedFirst`]).
     pub vocabulary_order: VocabularyOrder,
+    /// How long after the clipboard write the paste into the app the user
+    /// was using waits before posting ⌘V ([`menubar::PASTE_DELAY_MS`]).
+    pub paste_delay: Duration,
+    /// Where the `claude` CLI comes from when `settings.json` chooses the
+    /// Claude cleanup backend (default [`ClaudeSource::Lookup`]);
+    /// [`ClaudeSource::Off`] never starts it. Only the embedding app sets
+    /// it: no setting names the program.
+    pub claude: ClaudeSource,
 }
 
 impl EngineConfig {
@@ -238,8 +262,10 @@ impl EngineConfig {
     /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
     /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
     /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals,
-    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary, and
-    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering.
+    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary,
+    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering,
+    /// [`menubar::PASTE_DELAY_MS`] before a paste, and the `claude` CLI looked
+    /// up ([`ClaudeSource::Lookup`]).
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -256,6 +282,8 @@ impl EngineConfig {
             recorder: None,
             lexicon: LexiconSource::Bundled,
             vocabulary_order: VocabularyOrder::LearnedFirst,
+            paste_delay: Duration::from_millis(menubar::PASTE_DELAY_MS),
+            claude: ClaudeSource::Lookup,
         }
     }
 }
@@ -381,6 +409,15 @@ pub struct Adapters {
     pub cleaner: Box<dyn Cleaner + Send + Sync>,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
     pub warmer: Arc<dyn Warmer + Send + Sync>,
+    /// Moves a library entry's folder to the Trash ([`to_trash`] for the
+    /// user's).
+    pub trash: TrashFolder,
+    /// Pastes a finished transcript into the app the user was using
+    /// ([`SystemPaster`] for the real keystroke, [`NoPaster`] for none).
+    pub paster: Arc<dyn Paster + Send + Sync>,
+    /// Starts the `claude` CLI for the Claude cleanup backend
+    /// ([`SystemLauncher`] for the real one, [`NoLauncher`] for none).
+    pub claude: Arc<dyn ClaudeLauncher + Send + Sync>,
 }
 
 /// A level sink that reports each level to `events` as [`Event::Level`].
@@ -490,7 +527,10 @@ impl Jobs {
                     guard.finish();
                 }
                 let mut session = lock(&inner.session);
+                let previous = session.dictation.phase();
                 let snapshot = session.dictation.complete(outcome, &ports);
+                let cleanup = session.dictation.cleanup_outcome();
+                paste::judge(&inner, session.finish_from, previous, &snapshot, cleanup);
                 (inner.events)(Event::State(snapshot));
                 inner.condvar.notify_all();
             }),
@@ -517,6 +557,8 @@ struct Session {
     /// True while an [`Engine::unload_model`] call holds the release
     /// reservation.
     releasing: bool,
+    /// Where the last Done or Retry came from, for the paste rule.
+    finish_from: menubar::Finish,
 }
 
 struct Inner {
@@ -555,10 +597,14 @@ struct Inner {
     default_model: String,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
     keep_warm: KeepWarm,
+    /// The Claude cleanup backend and its session.
+    claude: Arc<Claude>,
     /// The ordinary-word dictionary consulted by context jargon extraction and
     /// vocabulary learning, resolved once at open; `None` leaves those checks
     /// off.
     lexicon: Option<lexicon::WordList>,
+    /// How long a paste waits after the copy ([`EngineConfig::paste_delay`]).
+    paste_delay: Duration,
 }
 
 /// Normalizes an optional Ollama Cloud API key: `None` and blank or
@@ -611,6 +657,9 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Cleaner for Inner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
+        if settings::load(&self.files).cleanup_backend == CleanupBackend::Claude {
+            return self.claude.clean(system, request);
+        }
         let effective = if model.is_empty() {
             self.default_model.as_str()
         } else {
@@ -763,6 +812,9 @@ impl Engine {
                     &summary_model,
                     WARM_TIMEOUT,
                 )),
+                trash: to_trash,
+                paster: Arc::new(SystemPaster),
+                claude: Arc::new(SystemLauncher),
             },
             events,
         )
@@ -780,7 +832,7 @@ impl Engine {
     ///
     /// use scriber_engine::{
     ///     AFCONVERT, Adapters, Afconvert, CpalRecorder, Engine, EngineConfig, HttpDownloader,
-    ///     LocalClock, Ollama, Whisper,
+    ///     LocalClock, Ollama, SystemLauncher, SystemPaster, Whisper, to_trash,
     /// };
     ///
     /// let engine = Engine::with_adapters(
@@ -794,6 +846,9 @@ impl Engine {
     ///         summarizer: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         cleaner: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
     ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
+    ///         trash: to_trash,
+    ///         paster: Arc::new(SystemPaster),
+    ///         claude: Arc::new(SystemLauncher),
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -820,6 +875,8 @@ impl Engine {
             recorder: _,
             lexicon,
             vocabulary_order,
+            paste_delay,
+            claude,
         } = config;
         let can_download = matches!(model, ModelSource::Download(_));
         let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
@@ -828,13 +885,20 @@ impl Engine {
             LexiconSource::File(path) => lexicon::WordList::load(&path),
             LexiconSource::None => None,
         };
-        let keep_warm = KeepWarm::start(Arc::clone(&adapters.warmer), keep_warm_every);
+        let claude = Arc::new(Claude::new(claude, Arc::clone(&adapters.claude)));
+        let claude_warmer: Arc<dyn Warmer + Send + Sync> = Arc::<Claude>::clone(&claude);
+        let route = Route {
+            ollama: Arc::clone(&adapters.warmer),
+            claude: claude_warmer,
+        };
+        let keep_warm = KeepWarm::start(Arc::new(route), keep_warm_every);
         let clipboard = clipboard.unwrap_or_else(|| Arc::new(NoClipboard));
+        let trash = adapters.trash;
         let inner = Arc::new_cyclic(|weak| Inner {
             session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
-            files: DataDir::new(data_dir),
+            files: DataDir::with_trash(data_dir, trash).with_opener(editor.clone()),
             clipboard,
             events,
             queue: Jobs(Weak::clone(weak)),
@@ -849,7 +913,9 @@ impl Engine {
             ollama_cloud_key: Mutex::new(ollama_cloud_key),
             default_model: summary_model,
             keep_warm,
+            claude,
             lexicon,
+            paste_delay,
         });
         inner
             .adapters
@@ -984,7 +1050,7 @@ impl Engine {
         ports: &Ports<'_>,
     ) -> Result<(), EngineError> {
         match action {
-            Action::Record | Action::Resume | Action::Retry => {
+            Action::Record | Action::Resume | Action::Retry | Action::TranscribeEntry => {
                 if session.releasing {
                     return Err(EngineError::ModelBusy);
                 }
@@ -1001,7 +1067,24 @@ impl Engine {
             | Action::Discard
             | Action::Copy
             | Action::Accept
-            | Action::UndoLearn => {}
+            | Action::UndoLearn
+            | Action::DeleteEntry
+            | Action::DeleteEntries
+            | Action::UndoDelete
+            | Action::FinishDelete
+            | Action::ShowEntry
+            | Action::RenameEntry
+            | Action::ExportEntry
+            | Action::RevealEntry
+            | Action::EditEntry
+            | Action::CleanEntry
+            | Action::ShowChanges
+            | Action::OpenVocabulary
+            | Action::CloseVocabulary
+            | Action::AddTerm
+            | Action::RemoveTerm
+            | Action::PromoteTerm
+            | Action::OpenAccessibility => {}
         }
         Ok(())
     }
@@ -1030,11 +1113,39 @@ impl Engine {
     /// [`EngineError::ModelBusy`]: a speech-model load or release reservation
     /// blocks this action; [`EngineError::ShutDown`]: the engine has shut down.
     pub fn act(&self, action: Action, text: &str) -> Result<Snapshot, EngineError> {
+        self.act_from(action, text, menubar::Finish::Window)
+    }
+
+    /// The menu bar's Done: [`Self::stop`], remembered as finished from the
+    /// menu bar, so the paste rule ([`menubar::should_paste`]) may paste
+    /// the transcript into the app the user was using.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::act`]'s, for [`Action::Done`].
+    pub fn menu_done(&self) -> Result<Snapshot, EngineError> {
+        self.act_from(Action::Done, "", menubar::Finish::Menu)
+    }
+
+    /// [`Self::act`], remembering `from` as where a Done or a Retry came
+    /// from; a finish it causes is judged for the paste.
+    fn act_from(
+        &self,
+        action: Action,
+        text: &str,
+        from: menubar::Finish,
+    ) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         self.refuse_if_shut()?;
+        let previous = session.dictation.phase();
+        if matches!(action, Action::Done | Action::Retry) {
+            session.finish_from = from;
+        }
         let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
+        let cleanup = session.dictation.cleanup_outcome();
+        paste::judge(&self.0, session.finish_from, previous, &snapshot, cleanup);
         Ok(snapshot)
     }
 
@@ -1122,6 +1233,9 @@ impl Engine {
             Ok(()) => match toggle {
                 menubar::Toggle::Record => self.record_locked(&mut session, &ports),
                 menubar::Toggle::Act(action) => {
+                    if action == Action::Done {
+                        session.finish_from = menubar::Finish::Shortcut;
+                    }
                     Self::apply_locked(&mut session, action, "", &ports)
                 }
                 menubar::Toggle::Nothing => Ok(session.dictation.snapshot(&ports)),
@@ -1162,6 +1276,8 @@ impl Engine {
         });
         if let Ok(snapshot) = &result {
             (self.0.events)(Event::State(snapshot.clone()));
+            let cleanup = session.dictation.cleanup_outcome();
+            paste::judge(&self.0, session.finish_from, phase, snapshot, cleanup);
         }
         result
     }
@@ -1419,7 +1535,7 @@ impl Engine {
     /// transcription that finished during shutdown may still record its
     /// outcome on its job thread. It releases the cleanup model kept warm in
     /// Ollama (best effort, on the calling thread; the Ollama adapter waits at
-    /// most [`RELEASE_TIMEOUT`], 2 s).
+    /// most [`RELEASE_TIMEOUT`], 2 s) and kills the Claude cleanup session.
     #[must_use]
     pub fn shutdown(&self) -> ShutdownReport {
         let ports = self.0.ports();
@@ -1431,6 +1547,7 @@ impl Engine {
         let freed_model = self.0.adapters.transcriber.unload();
         if first {
             self.0.keep_warm.shutdown();
+            self.0.claude.stop();
         }
         ShutdownReport {
             first,
@@ -1443,8 +1560,17 @@ impl Engine {
     /// It does not wait for the session.
     #[must_use]
     pub fn library(&self) -> Vec<LibraryEntry> {
+        self.library_search("")
+    }
+
+    /// The library entries whose summary or transcript contains `query`
+    /// ([`library::search`]: any case, whitespace runs as one space), newest
+    /// first; all of them when `query` is blank, none when the library is
+    /// off. It does not wait for the session.
+    #[must_use]
+    pub fn library_search(&self, query: &str) -> Vec<LibraryEntry> {
         if self.0.library {
-            library::list(&self.0.files)
+            library::search(&self.0.files, query)
         } else {
             Vec::new()
         }
@@ -1475,6 +1601,84 @@ impl Engine {
             .clipboard
             .write(&text)
             .map_err(|e| EngineError::Refused(DictationError::Clipboard(e)))
+    }
+
+    /// Moves library entry `id`'s folder to the user's Trash and delivers an
+    /// [`Event::State`] whose `library_revision` has grown, so a window lists
+    /// the library again. Legal in every phase; the session is untouched. A
+    /// summary or encoding still queued for the entry then finds nothing.
+    /// It is [`Self::act`] with [`Action::DeleteEntry`] and the id as text.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: the id names no entry the library
+    /// lists, or the library is off. [`EngineError::Refused`] with
+    /// [`DictationError::Trash`]: the folder could not be moved.
+    /// [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_delete(&self, id: &str) -> Result<(), EngineError> {
+        self.library_act(Action::DeleteEntry, id)
+    }
+
+    /// Names library entry `id` `name` (on one line): it replaces the entry's
+    /// summary for good, so a model summary that lands later is dropped, and
+    /// an [`Event::State`] whose `library_revision` has grown is delivered.
+    /// Legal in every phase. It is [`Self::act`] with [`Action::RenameEntry`]
+    /// and a [`EntryRename`] as JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: the id names no entry the library
+    /// lists, or the library is off. [`EngineError::Refused`] with
+    /// [`DictationError::EmptyName`] (a blank name) or
+    /// [`DictationError::Rename`] (entry.json could not be rewritten).
+    /// [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_rename(&self, id: &str, name: &str) -> Result<(), EngineError> {
+        let text = serde_json::json!({ "id": id, "name": name }).to_string();
+        self.library_act(Action::RenameEntry, &text)
+    }
+
+    /// Writes library entry `id` as Markdown (its name as a `#` heading, then
+    /// its transcript) to `path`, an absolute path ending in `.md`, replacing
+    /// any file there. Legal in every phase; the library is untouched. It is
+    /// [`Self::act`] with [`Action::ExportEntry`] and a
+    /// [`EntryExport`] as JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: as for [`Self::library_rename`].
+    /// [`EngineError::Refused`] with [`DictationError::ExportPath`] (not an
+    /// absolute `.md` path) or [`DictationError::Export`] (the file could
+    /// not be written). [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn library_export(&self, id: &str, path: &str) -> Result<(), EngineError> {
+        let text = serde_json::json!({ "id": id, "path": path }).to_string();
+        self.library_act(Action::ExportEntry, &text)
+    }
+
+    /// Shows library entry `id`'s folder selected in the Finder, through
+    /// [`EngineConfig::editor`] (`open -R`). Legal in every phase. It is
+    /// [`Self::act`] with [`Action::RevealEntry`] and the id as text.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotInLibrary`]: as for [`Self::library_rename`].
+    /// [`EngineError::Refused`] with [`DictationError::Reveal`]: the Finder
+    /// could not show it. [`EngineError::ShutDown`]: the engine has shut
+    /// down.
+    pub fn library_reveal(&self, id: &str) -> Result<(), EngineError> {
+        self.library_act(Action::RevealEntry, id)
+    }
+
+    /// [`Self::act`] for a library action, answering nothing on success and
+    /// [`EngineError::NotInLibrary`] for the core's refusal of an entry it
+    /// does not list.
+    fn library_act(&self, action: Action, text: &str) -> Result<(), EngineError> {
+        match self.act(action, text) {
+            Ok(_snapshot) => Ok(()),
+            Err(EngineError::Refused(DictationError::NotInLibrary)) => {
+                Err(EngineError::NotInLibrary)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The default glossary's absolute path: `vocabulary.txt` in the data
@@ -1510,9 +1714,10 @@ impl Engine {
     }
 
     /// The user's settings (the defaults where none are saved), with the
-    /// glossary, the learned list and the model folder always absolute paths
-    /// and both models always named ([`EngineConfig::summary_model`] where
-    /// none is saved).
+    /// glossary, the learned list and the model folder always absolute paths,
+    /// both models always named ([`EngineConfig::summary_model`] where
+    /// none is saved), and `paste_permission` as [`Paster::allowed`] finds it
+    /// now.
     #[must_use]
     pub fn settings(&self) -> Settings {
         let mut s = settings::load(&self.0.files);
@@ -1530,6 +1735,7 @@ impl Engine {
                 model.clone_from(&self.0.default_model);
             }
         }
+        s.paste_permission = self.0.adapters.paster.allowed();
         s
     }
 
@@ -1546,7 +1752,9 @@ impl Engine {
     /// `summary_model` and `cleanup_model`: empty keeps
     /// the saved one, and [`EngineConfig::summary_model`] is saved as `""`.
     /// `input_device` is saved verbatim: `""` means the Mac's default input
-    /// device.
+    /// device. Turning `paste_into_app` on while macOS does not let Scriber
+    /// paste asks for the permission ([`Paster::request`]); `paste_permission`
+    /// is never saved, and answered as [`Paster::allowed`] finds it.
     ///
     /// # Errors
     ///
@@ -1585,6 +1793,10 @@ impl Engine {
             }
         }
         settings::save(&self.0.files, &s).map_err(|e| EngineError::Settings(e.to_string()))?;
+        // Turning the paste on asks macOS once, which also lists Scriber in the Accessibility pane.
+        if s.paste_into_app && !saved.paste_into_app && !self.0.adapters.paster.allowed() {
+            let _granted = self.0.adapters.paster.request();
+        }
         let answered = self.settings();
         let line = SettingsLine {
             event: "settings",
@@ -1597,6 +1809,9 @@ impl Engine {
             scriber_core::store::log_model(&self.0.files, &text);
         }
         self.0.keep_warm.refresh(|| self.settings());
+        if s.cleanup_backend != CleanupBackend::Claude {
+            self.0.claude.stop();
+        }
         Ok(answered)
     }
 
@@ -1768,6 +1983,10 @@ mod tests {
         fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
             Ok(())
         }
+
+        fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+            Ok(())
+        }
     }
 
     impl Summarizer for StubAdapters {
@@ -1797,6 +2016,11 @@ mod tests {
         }
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "a TrashFolder answers a Result")]
+    fn stub_trash(_folder: &std::path::Path) -> Result<(), PortError> {
+        Ok(())
+    }
+
     fn stub_adapters(_level: LevelSink) -> Adapters {
         Adapters {
             recorder: Box::new(StubAdapters),
@@ -1807,6 +2031,9 @@ mod tests {
             summarizer: Box::new(StubAdapters),
             cleaner: Box::new(StubAdapters),
             warmer: Arc::new(StubAdapters),
+            trash: stub_trash,
+            paster: Arc::new(super::NoPaster),
+            claude: Arc::new(super::NoLauncher),
         }
     }
 
@@ -1827,8 +2054,10 @@ mod tests {
         );
         assert!(!Transcriber::release(stub), "stub transcriber release");
         assert!(stub.open("").is_err(), "stub downloader open");
+        assert!(stub.to_wav("", "").is_ok(), "stub encoder to_wav");
         assert!(Warmer::warm(stub, "").is_ok(), "stub warmer warm");
         assert!(Warmer::release(stub, "").is_ok(), "stub warmer release");
+        assert!(stub_trash(std::path::Path::new("/x")).is_ok(), "stub trash");
     }
 
     #[test]
