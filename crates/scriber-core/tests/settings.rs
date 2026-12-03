@@ -39,6 +39,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
         }
     }
 
@@ -93,6 +94,7 @@ mod tests {
                     paste_into_app: false,
                     paste_permission: false,
                     cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+                    meeting_consent: false,
                 },
             ),
             (
@@ -117,6 +119,7 @@ mod tests {
                     paste_into_app: false,
                     paste_permission: false,
                     cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+                    meeting_consent: false,
                 },
             ),
             (
@@ -141,6 +144,7 @@ mod tests {
                     paste_into_app: false,
                     paste_permission: false,
                     cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+                    meeting_consent: false,
                 },
             ),
             (
@@ -185,6 +189,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         save(&files, &off).unwrap();
         assert_eq!(load(&files), off, "read back");
@@ -742,6 +747,7 @@ mod tests {
             paste_into_app: true,
             paste_permission: true,
             cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
             ..defaults()
         };
         save(&files, &on).unwrap();
@@ -756,6 +762,7 @@ mod tests {
             Settings {
                 paste_permission: false,
                 cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+                meeting_consent: false,
                 ..on
             },
             "read back, the permission left to the engine"
@@ -782,6 +789,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
             ..defaults()
         };
         save(&files, &off).unwrap();
@@ -841,5 +849,41 @@ mod tests {
             "written last: {written}"
         );
         assert_eq!(load(&files), claude, "read back");
+    }
+
+    #[test]
+    fn the_meeting_consent_is_true_only_when_it_says_so_and_written_only_then() {
+        assert!(
+            load(&with(br#"{"meeting_consent":true}"#)).meeting_consent,
+            "acknowledged"
+        );
+        for bytes in [
+            br#"{"meeting_consent":false}"#.as_slice(),
+            br#"{"meeting_consent":"true"}"#,
+            br#"{"meeting_consent":1}"#,
+            b"{}",
+        ] {
+            assert!(
+                !load(&with(bytes)).meeting_consent,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        let files = FakeFiles::default();
+        save(&files, &defaults()).unwrap();
+        let unasked = String::from_utf8(files.read(SETTINGS).unwrap()).unwrap();
+        assert!(!unasked.contains("meeting_consent"), "left out: {unasked}");
+        let agreed = Settings {
+            meeting_consent: true,
+            cleanup_backend: scriber_core::model::CleanupBackend::Claude,
+            ..defaults()
+        };
+        save(&files, &agreed).unwrap();
+        let written = String::from_utf8(files.read(SETTINGS).unwrap()).unwrap();
+        assert!(
+            written.ends_with(r#","cleanup_backend":"claude","meeting_consent":true}"#),
+            "written last: {written}"
+        );
+        assert_eq!(load(&files), agreed, "read back");
     }
 }

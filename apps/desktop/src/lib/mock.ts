@@ -46,6 +46,17 @@
 //                         settings_get answers it as pastePermission; turning the paste on while it is not
 //                         granted asks macOS once (counted in pasteRequests), like Engine::set_settings
 //   openAccessibility     legal in every phase, one revision bump; opens ACCESSIBILITY_PANE (kept in `panes`)
+//   openAudioCapture      the same, opening AUDIO_CAPTURE_PANE
+//   recordMeeting         Record from ready with a fake second track (crates/scriber-core/src/meeting.rs): each
+//                         closed part is two parts, yours (heard) and the others' (othersHeard), merged into
+//                         "You: …" / "Others: …" turns; never cleaned up or copied; archived with kind "meeting",
+//                         then its notes (MOCK_NOTES) are written as a redo once 'notes' is not held.
+//                         writeNotes and copyNotes answer like the core; cleanEntry and transcribeEntry refuse a
+//                         meeting with MEETING_ENTRY.
+//   ?others=fail          the system audio will not start: othersError says so and only you are heard
+//   ?others=silent        the system audio delivers only zeros: once finished, othersError is OTHERS_SILENT
+//   ?notes=fail           every notes job fails with notesFailed(NOTES_REASON)
+//   ?meetingConsent=1     the meeting consent starts acknowledged in the settings
 //   ?learnedVocabulary=<path>  the learned list starts at that absolute path (else DEFAULT_LEARNED_VOCABULARY)
 //   ?modelFolder=<path>   the model folder starts at that absolute path (else DEFAULT_MODEL_FOLDER)
 //   ?toggleShortcut=<value>   the toggle shortcut starts as that Scriber form (else DEFAULT_TOGGLE_SHORTCUT)
@@ -92,7 +103,7 @@
 // (queued for transcription like a Pause) while recording goes on; otherwise it does nothing.
 // `pick_vocabulary_file` and `pick_model_folder` are gated the same way, so `?hold=pick_vocabulary_file` / `?hold=pick_model_folder` work though the list above does not name either picker.
 // A test can hold a call so the UI is seen mid-call, and release it:
-//   window.__mockBridge.hold('dictation_act' | 'transcribe' | 'download' | 'summarize' | 'cleanup' | 'ollama_models' | 'input_devices' | 'window_fullscreen') ... release(...)
+//   window.__mockBridge.hold('dictation_act' | 'transcribe' | 'download' | 'summarize' | 'cleanup' | 'notes' | 'ollama_models' | 'input_devices' | 'window_fullscreen') ... release(...)
 // window.__mockBridge.setFullscreen(on) changes the full-screen state and tells the listeners.
 // window.__mockBridge.menuRecord() is the menu bar's Record (or the global toggle), from outside the window.
 // window.__mockBridge.setInputs(others) replaces the other input devices for later listings and Records.
@@ -198,7 +209,72 @@ export const ACTION_NAMES: Readonly<Record<Action, string>> = {
   removeTerm: 'remove the term',
   promoteTerm: 'move the term to the vocabulary',
   openAccessibility: 'open System Settings',
+  recordMeeting: 'record a meeting',
+  writeNotes: 'write the notes',
+  copyNotes: 'copy the notes',
+  openAudioCapture: 'open System Settings',
 };
+
+/** The core's meeting sentences (crates/scriber-core/src/meeting.rs and dictation.rs). */
+export const AUDIO_CAPTURE_PANE = 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+export const MEETING_SAVED = 'Meeting saved.';
+export const SAVED_WRITING = 'Meeting saved. Writing the notes…';
+export const WRITING_NOTES = 'Writing the meeting notes…';
+export const NOTES_WRITTEN = 'Notes written.';
+export const NOTES_LATER = 'Write its notes once the other recording is done.';
+export const NOTES_NEED = 'Notes need the local AI (Ollama) or Claude; the transcript is saved.';
+export const OTHERS_SILENT =
+  "Others' voices were not captured: the system audio was silent the whole meeting. If you were on a call, let Scriber record system audio in System Settings.";
+export const NOT_A_MEETING = 'Only a meeting has notes.';
+export const NO_NOTES = 'This meeting has no notes yet.';
+export const MEETING_ENTRY = 'A meeting keeps its transcript as it was heard: only a dictation is cleaned up or transcribed again.';
+export const NO_MEETINGS = 'Meetings need the Scriber app on the Mac, which can hear other apps.';
+/** The core's MEETING_SPLIT_MS: a meeting's silence split when the setting is off. */
+export const MEETING_SPLIT_MS = 1000;
+/** Why the system audio will not start under ?others=fail, and why notes fail under ?notes=fail. */
+export const OTHERS_REASON = 'there is no output device';
+export const NOTES_REASON = 'connection refused';
+/** The notes the mock cleaner writes. */
+export const MOCK_NOTES = '## Summary\nA mock meeting.\n\n## Decisions\n- None.\n\n## Action items\n- None.\n\n## Open questions\n- None.\n';
+
+/** The core's others_not_captured and notes_failed. */
+export function othersNotCaptured(why: string): string {
+  return `Others' voices are not being captured: ${why}. Only your microphone is recording.`;
+}
+export function notesFailed(why: string): string {
+  return `Could not write the notes: ${why}. ${NOTES_NEED}`;
+}
+
+/** What the mock's system audio hears in part `index`. */
+export function othersHeard(index: number): string {
+  return `This is what the others said in part ${String(index + 1)}.`;
+}
+
+/** One transcribed part of a meeting: its track, where it starts and its text (null when silent). */
+export interface MeetingPart {
+  track: 'You' | 'Others';
+  startMs: number;
+  text: string | null;
+}
+
+/** The core's meeting::transcript: parts by start (a tie goes to You), empty ones dropped, a track's consecutive parts one turn. */
+export function meetingTranscript(parts: readonly MeetingPart[]): string {
+  const sorted = [...parts].sort((a, b) => a.startMs - b.startMs || (a.track === b.track ? 0 : a.track === 'You' ? -1 : 1));
+  const turns: { track: string; said: string }[] = [];
+  for (const part of sorted) {
+    const text = (part.text ?? '').trim();
+    if (text === '') continue;
+    const last = turns.at(-1);
+    if (last?.track === part.track) last.said += ` ${text}`;
+    else turns.push({ track: part.track, said: text });
+  }
+  return turns.map((t) => `${t.track}: ${t.said}`).join('\n\n');
+}
+
+/** The core's library::markdown: a meeting's notes go between the heading and a Transcript heading. */
+export function meetingMarkdown(name: string, notes: string, transcript: string): string {
+  return entryMarkdown(name, `${notes.trimEnd()}\n\n## Transcript\n\n${transcript}`);
+}
 
 /** The Accessibility pane of System Settings (menubar::ACCESSIBILITY_PANE). */
 export const ACCESSIBILITY_PANE = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
@@ -555,6 +631,8 @@ export function preloaded(k: number): LibraryEntry & { transcript: string } {
     summary: `Preloaded recording number ${String(k + 1)}.`,
     audio: 'audio.wav',
     raw: false,
+    kind: 'dictation',
+    notes: null,
     transcript: `This is preloaded recording number ${String(k + 1)}.`,
   };
 }
@@ -865,7 +943,7 @@ type Slot = { state: 'pending' } | { state: 'heard'; text: string | null } | { s
 
 /** What a test reaches through `window.__mockBridge`. */
 export interface MockHandle {
-  /** Makes `name` ('dictation_act', 'dictation_state', 'transcribe', 'download', 'summarize', 'cleanup', 'ollama_models', 'input_devices' or 'window_fullscreen') wait until `release(name)`. */
+  /** Makes `name` ('dictation_act', 'dictation_state', 'transcribe', 'download', 'summarize', 'cleanup', 'notes', 'ollama_models', 'input_devices' or 'window_fullscreen') wait until `release(name)`. */
   hold(name: string): void;
   release(name: string): void;
   /** Every text the mock clipboard was given, in order. */
@@ -961,6 +1039,16 @@ export class Mock {
   private changes: Changes | null = null;
   /** ?redo=fail: every redo's job fails. */
   private readonly redoFails: boolean;
+  /** ?others=fail or ?others=silent: the fake system audio will not start, or hears only zeros. */
+  private readonly others: string | null;
+  /** ?notes=fail: every notes job fails. */
+  private readonly notesFail: boolean;
+  /** Whether the session is a meeting, why the others are not captured, the entry the session was kept as. */
+  private meeting = false;
+  private othersError: string | null = null;
+  private archived: string | null = null;
+  /** A meeting's parts: each slot's track and start. */
+  private tracks: { track: 'You' | 'Others'; startMs: number }[] = [];
   private libraryRevision = 0;
   /** mockAudio's data URL, made once. */
   private audioUrl: string | undefined;
@@ -1049,10 +1137,13 @@ export class Mock {
       pasteIntoApp: params.get('pasteIntoApp') === 'on',
       pastePermission: false,
       cleanupBackend: params.get('cleanupBackend') === 'claude' ? 'claude' : 'ollama',
+      meetingConsent: params.get('meetingConsent') === '1',
     };
     this.pasteGranted = params.get('pastePermission') === 'granted';
     this.refuseMove = params.get('refuseMove');
     this.redoFails = params.get('redo') === 'fail';
+    this.others = params.get('others');
+    this.notesFail = params.get('notes') === 'fail';
     const terms = params.get('terms');
     if (terms === 'some') {
       this.vocabularyText = SOME_VOCABULARY;
@@ -1183,6 +1274,9 @@ export class Mock {
       entryStatus: this.entryStatus === null ? null : { ...this.entryStatus },
       changes: this.changes === null ? null : { id: this.changes.id, parts: this.changes.parts.map((p) => ({ ...p })) },
       vocabularyView: this.viewOpen ? this.vocabularyView() : null,
+      meeting: this.meeting,
+      othersError: this.othersError,
+      archived: this.archived,
     };
   }
 
@@ -1221,7 +1315,7 @@ export class Mock {
     return [...this.entries]
       .sort(newestFirst)
       .filter((e) => found(e.summary) || found(e.transcript))
-      .map(({ id, title: t, summary, audio, whisper }) => ({ id, title: t, summary, audio, raw: whisper !== null }));
+      .map(({ id, title: t, summary, audio, whisper, kind, notes }) => ({ id, title: t, summary, audio, raw: whisper !== null, kind, notes }));
   }
 
   /** Where the webview reads entry `id`'s audio (in Tauri, the asset URL of its file): here a data URL of mockAudio, or with ?audio=broken one that cannot play; the entry must be listed. */
@@ -1440,8 +1534,22 @@ export class Mock {
       this.revealEntry(text);
       return;
     }
-    if (action === 'openAccessibility') {
-      this.panes.push(ACCESSIBILITY_PANE);
+    if (action === 'openAccessibility' || action === 'openAudioCapture') {
+      this.panes.push(action === 'openAccessibility' ? ACCESSIBILITY_PANE : AUDIO_CAPTURE_PANE);
+      this.revision += 1;
+      return;
+    }
+    if (action === 'writeNotes') {
+      this.writeNotes(text);
+      return;
+    }
+    if (action === 'copyNotes') {
+      this.copyNotes(text);
+      return;
+    }
+    if (action === 'recordMeeting') {
+      if (this.phase !== 'ready') throw new Error(refusal(action, this.phase));
+      this.start(action);
       this.revision += 1;
       return;
     }
@@ -1482,28 +1590,18 @@ export class Mock {
         break;
       case 'record':
       case 'resume':
-        if (!this.modelPresent) throw new Error(this.modelError() ?? DOWNLOADING);
-        {
-          const opened = this.openInput();
-          this.microphone = opened.name;
-          this.notice = opened.notice;
-        }
-        if (action === 'record') this.started ??= Date.now();
-        this.splitMs = this.resolved().silenceSplitMs;
-        this.since = Date.now();
-        this.phase = 'recording';
-        this.startLevels();
+        this.start(action);
         break;
       case 'pause':
         this.notice = null;
         this.stopLevels();
-        closed.push(this.close());
+        closed.push(...this.close());
         this.phase = 'paused';
         break;
       case 'done':
         this.notice = null;
         this.stopLevels();
-        if (this.phase === 'recording') closed.push(this.close());
+        if (this.phase === 'recording') closed.push(...this.close());
         this.phase = 'transcribing';
         this.settle();
         break;
@@ -1539,6 +1637,59 @@ export class Mock {
     }
     this.revision += 1;
     for (const index of closed) void this.transcribe(index);
+  }
+
+  /** Record, Record meeting and Resume: opens the input (and, in a meeting, the fake system audio) and records. */
+  private start(action: 'record' | 'recordMeeting' | 'resume'): void {
+    if (!this.modelPresent) throw new Error(this.modelError() ?? DOWNLOADING);
+    const opened = this.openInput();
+    this.microphone = opened.name;
+    this.notice = opened.notice;
+    if (action !== 'resume') this.started ??= Date.now();
+    if (action === 'recordMeeting') this.meeting = true;
+    const split = this.resolved().silenceSplitMs;
+    this.splitMs = this.meeting && split === 0 ? MEETING_SPLIT_MS : split;
+    if (this.meeting) this.othersError = this.others === 'fail' ? othersNotCaptured(OTHERS_REASON) : null;
+    this.since = Date.now();
+    this.phase = 'recording';
+    this.startLevels();
+  }
+
+  /** The core's write_notes: a listed meeting, outside dictation, one redo at a time. */
+  private writeNotes(id: string): void {
+    const entry = this.mayRedo('writeNotes', id);
+    if (entry.kind !== 'meeting') throw new Error(NOT_A_MEETING);
+    this.notesJob(this.startRedo(id, entry.transcript, null, WRITING_NOTES));
+    this.revision += 1;
+  }
+
+  /** The core's copy_notes: a listed entry's notes to the clipboard. */
+  private copyNotes(id: string): void {
+    const entry = this.listed(id);
+    if (entry.notes === null) throw new Error(NO_NOTES);
+    if (this.clipboardFails) throw new Error('Could not copy to the clipboard: pasteboard unavailable');
+    this.copied.push(entry.notes);
+    this.revision += 1;
+  }
+
+  /** A notes job: MOCK_NOTES once 'notes' is not held (a failure under ?notes=fail). */
+  private notesJob(token: number): void {
+    void (async () => {
+      await Promise.resolve();
+      await this.gate('notes');
+      const redo = this.takeRedo(token);
+      if (redo !== null) {
+        const entry = this.listed(redo.id);
+        if (this.notesFail) this.say(redo.id, 'failed', notesFailed(NOTES_REASON));
+        else {
+          entry.notes = MOCK_NOTES;
+          this.libraryRevision += 1;
+          this.revision += 1;
+          this.say(redo.id, 'done', NOTES_WRITTEN);
+        }
+      }
+      this.announce();
+    })();
   }
 
   /** The core's add_term, remove_term and promote_term. */
@@ -1668,6 +1819,7 @@ export class Mock {
   /** The core's clean_entry: a cleanup job from Whisper's text (raw, else the transcript). */
   private cleanEntry(id: string): void {
     const entry = this.mayRedo('cleanEntry', id);
+    if (entry.kind === 'meeting') throw new Error(MEETING_ENTRY);
     const token = this.startRedo(id, entry.whisper ?? entry.transcript, null, CLEANING_AGAIN);
     this.revision += 1;
     void this.redoCleanup(token);
@@ -1676,6 +1828,7 @@ export class Mock {
   /** The core's transcribe_entry: refused without the model or audio, else a transcription job. */
   private transcribeEntry(id: string): void {
     const entry = this.mayRedo('transcribeEntry', id);
+    if (entry.kind === 'meeting') throw new Error(MEETING_ENTRY);
     if (!this.modelPresent) throw new Error(this.modelError() ?? DOWNLOADING);
     if (entry.audio === null) throw new Error(NO_AUDIO);
     const token = this.startRedo(id, '', null, TRANSCRIBING_AGAIN);
@@ -1775,6 +1928,10 @@ export class Mock {
     this.microphone = null;
     this.learned = [];
     this.undo = null;
+    this.meeting = false;
+    this.othersError = null;
+    this.archived = null;
+    this.tracks = [];
     this.phase = 'ready';
   }
 
@@ -1794,19 +1951,24 @@ export class Mock {
   /** The core's split: the fake microphone closed the running part at a silence, and recording goes on. */
   private split(): void {
     if (this.phase !== 'recording' || this.splitMs === 0) return;
-    const index = this.close();
+    const indexes = this.close();
     this.since = Date.now();
     this.revision += 1;
-    void this.transcribe(index);
+    for (const index of indexes) void this.transcribe(index);
     this.announce();
   }
 
-  /** Closes the running segment; returns its index. */
-  private close(): number {
+  /** Closes the running segment (and in a meeting the system audio's, when it captures); returns their indexes. */
+  private close(): number[] {
+    const startMs = this.recordedMs;
     this.recordedMs += Date.now() - (this.since ?? Date.now());
     this.since = null;
     this.slots.push({ state: 'pending' });
-    return this.slots.length - 1;
+    this.tracks.push({ track: 'You', startMs });
+    if (!this.meeting || this.others === 'fail') return [this.slots.length - 1];
+    this.slots.push({ state: 'pending' });
+    this.tracks.push({ track: 'Others', startMs });
+    return [this.slots.length - 2, this.slots.length - 1];
   }
 
   /** The worker: transcribes segment `index` once 'transcribe' is not held. */
@@ -1819,10 +1981,16 @@ export class Mock {
     this.slots[index] =
       this.flaky && attempt === 1
         ? { state: 'failed', reason: 'model exploded' }
-        : { state: 'heard', text: this.silent ? null : heard(index, this.long) };
+        : { state: 'heard', text: this.heardIn(index) };
     this.revision += 1;
     if (this.phase === 'transcribing') this.settle();
     this.announce();
+  }
+
+  /** What part `index` heard: the others' words on the system audio's track (nothing under ?others=silent), else yours. */
+  private heardIn(index: number): string | null {
+    if (this.meeting && this.tracks[index]?.track === 'Others') return this.others === 'silent' ? null : othersHeard(index);
+    return this.silent ? null : heard(index, this.long);
   }
 
   /** The fake microphone: a level every LEVEL_MS while recording. */
@@ -1875,8 +2043,10 @@ export class Mock {
       this.phase = 'failed';
       return;
     }
-    const text = join(this.slots.map((s) => (s.state === 'heard' ? s.text : null)));
-    if (text !== '' && this.settings.cleanup) {
+    const texts = this.slots.map((s) => (s.state === 'heard' ? s.text : null));
+    const parts = this.tracks.map((t, i) => ({ ...t, text: texts[i] ?? null }));
+    const text = this.meeting ? meetingTranscript(parts) : join(texts);
+    if (text !== '' && this.settings.cleanup && !this.meeting) {
       this.cleaning = true;
       void this.cleanup(this.session, text);
       return;
@@ -1901,11 +2071,13 @@ export class Mock {
     this.text = enforceTerms(text, this.learnedList);
     this.phase = 'finished';
     if (this.text === '') this.notice = NOTHING_HEARD;
+    else if (this.meeting) this.notice = MEETING_SAVED;
     else if (this.clipboardFails) this.notice = 'Could not copy to the clipboard: pasteboard unavailable. Use Copy to try again.';
     else {
       this.copied.push(this.text);
       this.notice = COPIED;
     }
+    if (this.meeting && this.others === 'silent' && this.othersError === null) this.othersError = OTHERS_SILENT;
     if (this.text !== '') this.archive();
   }
 
@@ -2020,7 +2192,8 @@ export class Mock {
     const [id, path] = this.request('exportEntry', text, ['id', 'path']);
     if (!path.startsWith('/') || !path.toLowerCase().endsWith('.md')) throw new Error(EXPORT_PATH);
     const entry = this.listed(id);
-    this.exported.push({ path, markdown: entryMarkdown(entry.summary, entry.transcript) });
+    const markdown = entry.notes === null ? entryMarkdown(entry.summary, entry.transcript) : meetingMarkdown(entry.summary, entry.notes, entry.transcript);
+    this.exported.push({ path, markdown });
     this.revision += 1;
   }
 
@@ -2041,10 +2214,17 @@ export class Mock {
     for (let n = 2; taken(id); n++) id = `${base}-${String(n)}`;
     // Like the core, raw text is kept only when the learned spellings changed what Whisper heard.
     const whisper = this.raw !== null && this.raw !== this.text ? this.raw : null;
-    this.entries.push({ id, title: t, summary: excerpt(this.text), audio: 'audio.wav', raw: false, transcript: this.text, whisper, excerpt: true });
+    const kind = this.meeting ? 'meeting' : 'dictation';
+    this.entries.push({ id, title: t, summary: excerpt(this.text), audio: 'audio.wav', raw: false, kind, notes: null, transcript: this.text, whisper, excerpt: true });
+    this.archived = id;
     this.libraryRevision += 1;
     this.revision += 1;
     if (this.settings.summaries) void this.summarize(id);
+    if (this.meeting && this.redo !== null) this.notice = `${MEETING_SAVED} ${NOTES_LATER}`;
+    else if (this.meeting) {
+      this.notice = SAVED_WRITING;
+      this.notesJob(this.startRedo(id, this.text, null, WRITING_NOTES));
+    }
     if (this.clearOld()) {
       this.libraryRevision += 1;
       this.revision += 1;

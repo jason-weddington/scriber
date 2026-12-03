@@ -196,6 +196,10 @@ impl Cleaner for FakeCleaner {
     ) -> Result<cleanup::Reply, PortError> {
         Ok(cleanup::Reply::new(String::new()))
     }
+
+    fn notes(&self, _model: &str, _system: &str, _transcript: &str) -> Result<String, PortError> {
+        Ok("## Summary\nServer notes.\n".to_string())
+    }
 }
 
 /// No-op warmer.
@@ -248,6 +252,7 @@ impl FakeEngineBundle {
             move |level| {
                 recorder.with_level(level);
                 Adapters {
+                    system_audio: None,
                     recorder: Box::new(recorder),
                     transcriber: Box::new(transcriber),
                     downloader: Box::new(downloader),

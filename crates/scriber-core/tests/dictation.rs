@@ -213,6 +213,9 @@ mod tests {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
             "idle"
         );
@@ -5225,7 +5228,11 @@ mod tests {
             | Action::AddTerm
             | Action::RemoveTerm
             | Action::PromoteTerm
-            | Action::OpenAccessibility => Phase::Idle,
+            | Action::OpenAccessibility
+            | Action::RecordMeeting
+            | Action::WriteNotes
+            | Action::CopyNotes
+            | Action::OpenAudioCapture => Phase::Idle,
         }
     }
 
@@ -5540,6 +5547,30 @@ mod tests {
                 !job.uses_speech_model(),
                 "Encode and Summary jobs do not use speech model"
             );
+        }
+    }
+
+    #[test]
+    fn record_meeting_is_legal_only_when_ready() {
+        for phase in PHASES {
+            let w = World::default();
+            let (mut d, _) = at(&w, phase);
+            let p = w.meeting_ports();
+            let answered = d.apply(Action::RecordMeeting, "", &p);
+            if phase == Phase::Ready {
+                assert!(answered.unwrap().meeting, "a meeting from ready");
+                assert_eq!(*w.system.calls.borrow(), ["start"], "the system audio");
+            } else {
+                assert_eq!(
+                    answered,
+                    Err(DictationError::Illegal {
+                        action: Action::RecordMeeting,
+                        phase
+                    }),
+                    "{phase:?}"
+                );
+                assert!(w.system.calls.borrow().is_empty(), "{phase:?}: untouched");
+            }
         }
     }
 }

@@ -1310,6 +1310,10 @@ fn bridge_action_names_are_pinned() {
         (Action::RemoveTerm, "removeTerm"),
         (Action::PromoteTerm, "promoteTerm"),
         (Action::OpenAccessibility, "openAccessibility"),
+        (Action::RecordMeeting, "recordMeeting"),
+        (Action::WriteNotes, "writeNotes"),
+        (Action::CopyNotes, "copyNotes"),
+        (Action::OpenAudioCapture, "openAudioCapture"),
     ] {
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -1846,6 +1850,9 @@ impl ServerHooks for BootstrapHook {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             };
             hub.publish(Event::Level(0.42));
             hub.publish(Event::Level(0.43));
@@ -2000,6 +2007,18 @@ async fn controlled_concurrent_bootstrap_publish_filtering() {
         )
         .is_none(),
         "level at boundary seq discarded"
+    );
+    assert!(
+        format_filtered_event(
+            &crate::server::HubEvent {
+                seq: 9,
+                event: Event::OthersLevel(0.1),
+            },
+            5,
+            2,
+        )
+        .is_none(),
+        "a system-audio level is never sent"
     );
 
     drop(boot_client);
@@ -2986,6 +3005,10 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::RemoveTerm, "removeTerm"),
         (Action::PromoteTerm, "promoteTerm"),
         (Action::OpenAccessibility, "openAccessibility"),
+        (Action::RecordMeeting, "recordMeeting"),
+        (Action::WriteNotes, "writeNotes"),
+        (Action::CopyNotes, "copyNotes"),
+        (Action::OpenAudioCapture, "openAudioCapture"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
         assert_eq!(
@@ -3000,6 +3023,9 @@ async fn framing_and_name_and_blocking_edge_cases() {
                     | Action::RemoveTerm
                     | Action::PromoteTerm
                     | Action::OpenAccessibility
+                    | Action::RecordMeeting
+                    | Action::CopyNotes
+                    | Action::OpenAudioCapture
             ),
             "host_only {want}"
         );

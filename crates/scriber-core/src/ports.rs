@@ -378,6 +378,17 @@ pub trait Cleaner {
         system: &str,
         request: &str,
     ) -> Result<crate::cleanup::Reply, PortError>;
+
+    /// The model's answer, as text, to a meeting's `transcript` under the
+    /// notes prompt `system` ([`crate::meeting::PROMPT`]); judging it is the
+    /// core's job ([`crate::meeting::accept`]). `model` is as for
+    /// [`Self::clean`].
+    ///
+    /// # Errors
+    ///
+    /// The model cannot be reached, answers with an error, or the reply was
+    /// cut off.
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError>;
 }
 
 /// A word list of ordinary English words, consulted both to distinguish
@@ -427,6 +438,9 @@ pub struct Ports<'a> {
     /// ([`crate::context`]) and vocabulary learning ([`crate::learn`],
     /// [`crate::cleanup`]); `None` disables those dictionary checks.
     pub lexicon: Option<&'a dyn Lexicon>,
+    /// The Mac's system audio, a meeting's second track
+    /// ([`crate::meeting`]); `None` refuses meetings.
+    pub system_audio: Option<&'a dyn Recorder>,
 }
 
 impl<'a> Ports<'a> {
@@ -451,6 +465,7 @@ impl<'a> Ports<'a> {
             library: None,
             cleaner: None,
             lexicon: None,
+            system_audio: None,
         }
     }
 
@@ -469,6 +484,15 @@ impl<'a> Ports<'a> {
     pub fn with_cleaner(self, cleaner: &'a dyn Cleaner) -> Self {
         Self {
             cleaner: Some(cleaner),
+            ..self
+        }
+    }
+
+    /// These ports, recording a meeting's second track from `system_audio`.
+    #[must_use]
+    pub fn with_system_audio(self, system_audio: &'a dyn Recorder) -> Self {
+        Self {
+            system_audio: Some(system_audio),
             ..self
         }
     }

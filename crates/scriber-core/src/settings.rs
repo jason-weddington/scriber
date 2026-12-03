@@ -4,7 +4,7 @@
 //! `library_open`, `vocabulary`, `cleanup`, `summary_model`,
 //! `cleanup_model`, `library_width`, `input_device`, `silence_split_ms`,
 //! `keep_segments`, `learned_vocabulary`, `model_folder`, `toggle_shortcut`,
-//! `pause_shortcut`, `copy_sound`, `paste_into_app`, `trash_after_days` and `cleanup_backend`. Reading is lenient: a missing, unreadable or invalid file
+//! `pause_shortcut`, `copy_sound`, `paste_into_app`, `trash_after_days`, `cleanup_backend` and `meeting_consent`. Reading is lenient: a missing, unreadable or invalid file
 //! means the defaults (`summaries` and `library_open` true, `vocabulary`
 //! empty, `cleanup` false, both models `""`, meaning the engine's default
 //! model, `library_width` 220, `input_device` `""`, meaning the Mac's default
@@ -21,7 +21,7 @@
 //! kept exactly as stored when it is a string, else `""`.
 //! `silence_split_ms` is kept when it is a non-negative integer that is 0 or
 //! in [`SILENCE_SPLIT_MIN_MS`]..=[`SILENCE_SPLIT_MAX_MS`]; anything else (out
-//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. `paste_into_app` is true only for the JSON boolean true; anything else (missing, another type) means false, off. `paste_permission` is never read or written: it is always false here, and the engine fills it in. `trash_after_days` is kept only when it is one of [`TRASH_AFTER_DAYS`]; anything else means 0, off, and it is written only when it is not 0. `cleanup_backend` is `"claude"` only for exactly that string; anything else (missing, another string, another type) means `"ollama"`, the default, and it is written (last) only when it is `"claude"`, so a file left at the defaults is byte-for-byte what it was before the key existed. Saving writes the file beside itself and renames it
+//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. `paste_into_app` is true only for the JSON boolean true; anything else (missing, another type) means false, off. `paste_permission` is never read or written: it is always false here, and the engine fills it in. `trash_after_days` is kept only when it is one of [`TRASH_AFTER_DAYS`]; anything else means 0, off, and it is written only when it is not 0. `cleanup_backend` is `"claude"` only for exactly that string; anything else (missing, another string, another type) means `"ollama"`, the default, and it is written (last) only when it is `"claude"`, so a file left at the defaults is byte-for-byte what it was before the key existed. `meeting_consent` is true only for the JSON boolean true; anything else means false, and it is written (last) only when it is true, for the same reason. Saving writes the file beside itself and renames it
 //! into place.
 
 use serde::Serialize;
@@ -82,6 +82,16 @@ struct Disk {
     trash_after_days: u64,
     #[serde(skip_serializing_if = "is_ollama")]
     cleanup_backend: CleanupBackend,
+    #[serde(skip_serializing_if = "is_false")]
+    meeting_consent: bool,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// Whether cleanup asks the local model (the default), so the file leaves
@@ -197,6 +207,7 @@ pub fn load(files: &dyn Files) -> Settings {
         } else {
             CleanupBackend::Ollama
         },
+        meeting_consent: flag("meeting_consent", false),
     }
 }
 
@@ -225,6 +236,7 @@ pub fn save(files: &dyn Files, s: &Settings) -> Result<(), PortError> {
         paste_into_app: s.paste_into_app,
         trash_after_days: s.trash_after_days,
         cleanup_backend: s.cleanup_backend,
+        meeting_consent: s.meeting_consent,
     };
     let bytes = serde_json::to_vec(&disk).map_err(fail)?;
     files.write(SETTINGS_PARTIAL, &bytes)?;

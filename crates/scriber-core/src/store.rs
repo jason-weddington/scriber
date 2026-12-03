@@ -6,6 +6,8 @@
 //! segments/segment-0000.wav      the current session's audio, one file per segment
 //! segments/transcript.txt        the session's transcript, once it has one
 //! segments/started.txt           the session's start, `2026-10-26 14:03:09`, with the library on
+//! segments/others-0000.wav       a meeting's system audio, one file per segment of that track
+//! segments/meeting.txt           present while the session is a meeting (crate::meeting)
 //! library/<id>/entry.json        a recording in the library (crate::library): its title and summary
 //! library/<id>/transcript.txt    its transcript
 //! library/<id>/context.json      the embedder's turns, context terms and app terms, when it supplied turns or app terms
@@ -140,6 +142,52 @@ pub fn segment_index(name: &str) -> Option<u32> {
     }
 }
 
+/// The path of a meeting's system-audio segment `index`:
+/// `segments/others-0007.wav`.
+#[must_use]
+pub fn others_path(index: u32) -> String {
+    format!("{SEGMENTS}/{OTHERS_PREFIX}{index:04}.wav")
+}
+
+/// The file name prefix of a meeting's system-audio segments.
+const OTHERS_PREFIX: &str = "others-";
+
+/// The index a system-audio segment's file name in [`SEGMENTS`] stands for,
+/// or `None` for any other file: as [`segment_index`], with `others-`.
+#[must_use]
+pub fn others_index(name: &str) -> Option<u32> {
+    name.strip_prefix(OTHERS_PREFIX)
+        .and_then(|rest| segment_index(&format!("segment-{rest}")))
+}
+
+/// Present while the session is a meeting, so a relaunch knows its tracks.
+pub const MEETING: &str = "segments/meeting.txt";
+
+/// The path of segment `index` of `track`: [`segment_path`] for the
+/// microphone, [`others_path`] for the system audio.
+#[must_use]
+pub fn track_path(track: crate::meeting::Track, index: u32) -> String {
+    match track {
+        crate::meeting::Track::You => segment_path(index),
+        crate::meeting::Track::Others => others_path(index),
+    }
+}
+
+/// Every stored system-audio segment's index, ascending, as [`stored`].
+///
+/// # Errors
+///
+/// The folder exists but cannot be read.
+pub fn stored_others(files: &dyn Files) -> Result<Vec<u32>, PortError> {
+    let mut indices: Vec<u32> = files
+        .list(SEGMENTS)?
+        .iter()
+        .filter_map(|name| others_index(name))
+        .collect();
+    indices.sort_unstable();
+    Ok(indices)
+}
+
 /// Writes segment `index`.
 ///
 /// # Errors
@@ -179,27 +227,33 @@ fn name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Deletes every stored segment, the transcript and the session's start,
-/// and nothing else.
+/// Deletes every stored segment (both of a meeting's tracks), the
+/// transcript, the session's start and the meeting mark, and nothing else.
 ///
 /// # Errors
 ///
 /// The folder cannot be read or a file cannot be deleted.
 pub fn clear(files: &dyn Files) -> Result<(), PortError> {
-    let session = [name(TRANSCRIPT), name(STARTED)];
+    let session = [name(TRANSCRIPT), name(STARTED), name(MEETING)];
     files
         .list(SEGMENTS)?
         .iter()
-        .filter(|n| segment_index(n).is_some() || session.contains(&n.as_str()))
+        .filter(|n| {
+            segment_index(n).is_some() || others_index(n).is_some() || session.contains(&n.as_str())
+        })
         .try_for_each(|n| files.remove(&format!("{SEGMENTS}/{n}")))
 }
 
-/// Deletes every stored segment's audio, keeping the transcript and the
-/// session's start: what is left once a session is in the library. A file
-/// that cannot be deleted, or a folder that cannot be read, is left.
+/// Deletes every stored segment's audio (both of a meeting's tracks),
+/// keeping the transcript, the session's start and the meeting mark: what is
+/// left once a session is in the library. A file that cannot be deleted, or a
+/// folder that cannot be read, is left.
 pub fn remove_segments(files: &dyn Files) {
     for index in stored(files).unwrap_or_default() {
         let _removed = files.remove(&segment_path(index));
+    }
+    for index in stored_others(files).unwrap_or_default() {
+        let _removed = files.remove(&others_path(index));
     }
 }
 

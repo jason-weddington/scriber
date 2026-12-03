@@ -132,6 +132,21 @@ pub enum Action {
     /// ([`crate::menubar::ACCESSIBILITY_PANE`]), where the user lets Scriber
     /// paste into the app they were using. Legal in every phase.
     OpenAccessibility,
+    /// Record a meeting: like [`Action::Record`] from ready, capturing the
+    /// microphone and the Mac's system audio as two tracks
+    /// ([`crate::meeting`]). Legal only when ready.
+    RecordMeeting,
+    /// Write library entry `text`'s meeting notes again with the cleanup
+    /// backend, as a job ([`crate::meeting::PROMPT`]). Legal outside
+    /// dictation, on a meeting the library lists, while no other redo runs.
+    WriteNotes,
+    /// Copy library entry `text`'s meeting notes to the clipboard. Legal in
+    /// every phase.
+    CopyNotes,
+    /// Open the Screen & System Audio Recording pane of System Settings
+    /// ([`crate::meeting::AUDIO_CAPTURE_PANE`]), where the user lets Scriber
+    /// hear other apps. Legal in every phase.
+    OpenAudioCapture,
 }
 
 impl fmt::Display for Action {
@@ -165,7 +180,10 @@ impl fmt::Display for Action {
             Self::AddTerm => "add the term",
             Self::RemoveTerm => "remove the term",
             Self::PromoteTerm => "move the term to the vocabulary",
-            Self::OpenAccessibility => "open System Settings",
+            Self::OpenAccessibility | Self::OpenAudioCapture => "open System Settings",
+            Self::RecordMeeting => "record a meeting",
+            Self::WriteNotes => "write the notes",
+            Self::CopyNotes => "copy the notes",
         })
     }
 }
@@ -227,6 +245,16 @@ pub struct Snapshot {
     /// The vocabulary editor's lists while [`Action::OpenVocabulary`] has it
     /// open; `None` when it is closed. It lives in memory only.
     pub vocabulary_view: Option<VocabularyView>,
+    /// Whether the session is a meeting ([`Action::RecordMeeting`]): the
+    /// microphone and the system audio, transcribed as labelled turns.
+    pub meeting: bool,
+    /// While a meeting records or pauses: why the others' voices (the system
+    /// audio) are not being captured; `None` when they are, and outside a
+    /// meeting.
+    pub others_error: Option<String>,
+    /// The library entry the finished session was kept as; `None` before it
+    /// finishes, when it heard nothing, and with the library off.
+    pub archived: Option<String>,
 }
 
 /// The two word lists, as the vocabulary editor shows them.
@@ -382,6 +410,23 @@ pub struct LibraryEntry {
     /// Whether its folder keeps `transcript.raw.txt`, Whisper's text from
     /// before cleanup, an edit or the learned spellings changed it.
     pub raw: bool,
+    /// A dictation or a meeting (entry.json's `kind`; an entry from before
+    /// meetings existed is a dictation).
+    pub kind: EntryKind,
+    /// A meeting's notes (`notes.md`, Markdown); `None` for a dictation and
+    /// until the notes are written.
+    pub notes: Option<String>,
+}
+
+/// What a library entry recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    /// One person dictating: the microphone alone.
+    #[default]
+    Dictation,
+    /// A meeting: the microphone and the system audio, as labelled turns.
+    Meeting,
 }
 
 /// [`Action::EditEntry`]'s text: which entry, and its transcript as the user
@@ -508,6 +553,11 @@ pub struct Settings {
     /// only `"claude"` chooses Claude, so nobody is ever moved to it.
     #[serde(default)]
     pub cleanup_backend: CleanupBackend,
+    /// Whether the user acknowledged the consent notice shown the first time
+    /// they record a meeting. Read leniently from disk: only the JSON boolean
+    /// true counts; written only when true.
+    #[serde(default)]
+    pub meeting_consent: bool,
 }
 
 /// The input devices the microphone menu offers.

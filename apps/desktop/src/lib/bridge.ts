@@ -285,6 +285,26 @@ export async function accessibilityOpen(): Promise<Snapshot> {
   return act('openAccessibility');
 }
 
+/** Record meeting: `dictation_act` with `recordMeeting`, Record from ready with the Mac's system audio (the others on a call) as a second track. Not offered in the web build (the server refuses it). */
+export async function meetingRecord(): Promise<Snapshot> {
+  return act('recordMeeting');
+}
+
+/** Write notes again: `dictation_act` with `writeNotes` and a meeting entry's id; the notes are written as a job, and the snapshot's entryStatus says how it went. */
+export async function notesWrite(id: string): Promise<Snapshot> {
+  return act('writeNotes', id);
+}
+
+/** Copy notes: `dictation_act` with `copyNotes` and a meeting entry's id, so its notes land on the clipboard. Not offered in the web build (the server refuses it). */
+export async function notesCopy(id: string): Promise<Snapshot> {
+  return act('copyNotes', id);
+}
+
+/** `dictation_act` with `openAudioCapture`, so System Settings shows Privacy & Security, Screen & System Audio Recording, where the user lets Scriber hear other apps. Not offered in the web build (the server refuses it). */
+export async function audioCaptureOpen(): Promise<Snapshot> {
+  return act('openAudioCapture');
+}
+
 /** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */
 export async function libraryReveal(id: string): Promise<Snapshot> {
   return act('revealEntry', id);

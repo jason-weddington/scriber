@@ -115,6 +115,21 @@ fn window_samples(channels: u16, sample_rate: u32) -> u32 {
     frames.saturating_mul(u32::from(channels))
 }
 
+/// The longest a segment that has heard nothing grows before the automatic
+/// split closes it anyway, at a window boundary: a long silence (a meeting
+/// while the others listen) goes to disk instead of filling memory.
+pub const IDLE_SPLIT_MS: u64 = 30_000;
+
+/// The longest any segment grows before the automatic split closes it, at a
+/// window boundary, silent or not: sound that never pauses (music, a talk
+/// without a breath) still goes to disk in pieces.
+pub const MAX_SPLIT_SEGMENT_MS: u64 = 300_000;
+
+/// `ms` milliseconds of interleaved sound, in samples.
+fn samples_in(channels: u16, sample_rate: u32, ms: u64) -> u64 {
+    (u64::from(sample_rate).saturating_mul(ms) / 1_000).saturating_mul(u64::from(channels))
+}
+
 /// Whether a window of `samples` samples whose squares sum to
 /// `sum_of_squares` is silent: its RMS is at or below
 /// [`crate::transcript::TRAILING_SILENCE_RMS`].
@@ -127,7 +142,9 @@ pub fn is_silent_window(sum_of_squares: f64, samples: u32) -> bool {
 /// Finds where to close a segment at a sustained silence: after `split_ms`
 /// of consecutive silent windows (see [`is_silent_window`]), once the
 /// segment has had a window above the threshold and is at least
-/// [`MIN_SPLIT_SEGMENT_MS`] long. Windows are counted from the segment's
+/// [`MIN_SPLIT_SEGMENT_MS`] long; also once a segment that has heard nothing
+/// is [`IDLE_SPLIT_MS`] long, and once any segment is
+/// [`MAX_SPLIT_SEGMENT_MS`] long. Windows are counted from the segment's
 /// first sample, so a cut always falls on a window boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Splitter {
@@ -137,6 +154,10 @@ pub struct Splitter {
     needed: u64,
     /// The fewest samples a segment may have when it is cut.
     min_len: u64,
+    /// The samples after which a segment that has heard nothing is cut.
+    idle_len: u64,
+    /// The samples after which any segment is cut.
+    max_len: u64,
     /// The sum of the squares of the current window's samples so far.
     squares: f64,
     /// How many samples the current window has so far.
@@ -158,8 +179,9 @@ impl Splitter {
         Self {
             window: window_samples(channels, sample_rate),
             needed: split_ms.div_ceil(u64::from(WINDOW_MS)),
-            min_len: (u64::from(sample_rate).saturating_mul(MIN_SPLIT_SEGMENT_MS) / 1_000)
-                .saturating_mul(u64::from(channels)),
+            min_len: samples_in(channels, sample_rate, MIN_SPLIT_SEGMENT_MS),
+            idle_len: samples_in(channels, sample_rate, IDLE_SPLIT_MS),
+            max_len: samples_in(channels, sample_rate, MAX_SPLIT_SEGMENT_MS),
             squares: 0.0,
             count: 0,
             run: 0,
@@ -192,17 +214,19 @@ impl Splitter {
         let silent = is_silent_window(self.squares, self.count);
         self.squares = 0.0;
         self.count = 0;
-        if !silent {
+        if silent {
+            self.run = self.run.saturating_add(1);
+        } else {
             self.run = 0;
             self.heard = true;
-            return false;
         }
-        self.run = self.run.saturating_add(1);
-        if self.run >= self.needed && self.heard && self.len >= self.min_len {
+        let paused = self.run >= self.needed && self.heard && self.len >= self.min_len;
+        let idle = !self.heard && self.len >= self.idle_len;
+        let cut = paused || idle || self.len >= self.max_len;
+        if cut {
             self.reset();
-            return true;
         }
-        false
+        cut
     }
 }
 

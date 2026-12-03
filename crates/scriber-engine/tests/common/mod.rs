@@ -594,6 +594,25 @@ impl Cleaner for FakeCleaner {
             })
             .map_err(PortError)
     }
+
+    /// Answers the same reply as `clean`, as text, recording the transcript
+    /// among the requests.
+    fn notes(&self, model: &str, _system: &str, transcript: &str) -> Result<String, PortError> {
+        self.models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(model.to_string());
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(transcript.to_string());
+        let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map_err(PortError)
+    }
 }
 
 /// A warmer that records each call on entry, as `("warm", model)` or
@@ -886,6 +905,8 @@ pub(crate) struct Fakes {
     /// The real `afconvert` adapter over this binary (a stub script) in
     /// place of the fake encoder.
     pub(crate) afconvert: Option<PathBuf>,
+    /// The system audio, a meeting's second track; `None` refuses meetings.
+    pub(crate) system: Option<FakeRecorder>,
 }
 
 impl Fakes {
@@ -939,6 +960,7 @@ impl Fakes {
         let warmer = self.warmer.clone();
         let paster = self.paster.clone();
         let claude = self.claude.clone();
+        let system = self.system.clone();
         let encoder: Box<dyn Encoder + Send + Sync> = match &self.afconvert {
             Some(binary) => Box::new(Afconvert::new(binary.clone(), config.data_dir.clone())),
             None => Box::new(encoder),
@@ -962,6 +984,7 @@ impl Fakes {
                 trash,
                 paster: Arc::new(paster),
                 claude: Arc::new(claude),
+                system_audio: system.map(|r| -> Box<dyn Recorder + Send + Sync> { Box::new(r) }),
             },
             events(tx),
         );
@@ -1002,7 +1025,7 @@ pub(crate) fn until(
     loop {
         match rx.recv_timeout(PATIENCE.saturating_sub(started.elapsed()))? {
             Event::State(s) if want(&s) => return Ok(s),
-            Event::State(_) | Event::Level(_) => {}
+            Event::State(_) | Event::Level(_) | Event::OthersLevel(_) => {}
         }
     }
 }

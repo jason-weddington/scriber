@@ -94,6 +94,9 @@ mod tests {
             entry_status: None,
             changes: None,
             vocabulary_view: None,
+            meeting: false,
+            others_error: None,
+            archived: None,
         }
     }
 

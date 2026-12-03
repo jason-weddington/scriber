@@ -13,7 +13,7 @@ mod tests {
         base_id, clean_name, clean_summary, entry_path, excerpt, list, markdown, search, title,
         transcript, valid_id,
     };
-    use scriber_core::model::{Action, LibraryEntry, Phase, Snapshot};
+    use scriber_core::model::{Action, EntryKind, LibraryEntry, Phase, Snapshot};
     use scriber_core::ports::{Files as _, Library, LocalTime, Ports};
     use serde_json::{Value, json};
 
@@ -160,6 +160,8 @@ mod tests {
             summary: summary.to_string(),
             audio: None,
             raw: false,
+            kind: EntryKind::Dictation,
+            notes: None,
         }
     }
 

@@ -4,7 +4,7 @@
 
 export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' | 'finished' | 'failed';
 
-export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm' | 'openAccessibility';
+export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn' | 'deleteEntry' | 'deleteEntries' | 'undoDelete' | 'finishDelete' | 'showEntry' | 'renameEntry' | 'exportEntry' | 'revealEntry' | 'editEntry' | 'cleanEntry' | 'transcribeEntry' | 'showChanges' | 'openVocabulary' | 'closeVocabulary' | 'addTerm' | 'removeTerm' | 'promoteTerm' | 'openAccessibility' | 'recordMeeting' | 'writeNotes' | 'copyNotes' | 'openAudioCapture';
 
 /** How far the speech model's download has got. */
 export interface Download {
@@ -50,6 +50,12 @@ export interface Snapshot {
   changes: Changes | null;
   /** The vocabulary editor's two lists while `openVocabulary` has it open, read again after every action; null when closed (memory only). */
   vocabularyView: VocabularyView | null;
+  /** Whether the session is a meeting (`recordMeeting`): the microphone and the Mac's system audio, transcribed as "You:" / "Others:" turns. */
+  meeting: boolean;
+  /** In a meeting: why the others' voices (the system audio) are not, or were not, being captured; null when they are, and outside a meeting. */
+  othersError: string | null;
+  /** The library entry the finished session was kept as; null before it finishes, when it heard nothing, and with the library off. */
+  archived: string | null;
 }
 
 /** The glossary's terms in file order and the learned list's, newest first, as the vocabulary editor shows them. */
@@ -114,7 +120,14 @@ export interface LibraryEntry {
   audio: string | null;
   /** Whether its folder keeps transcript.raw.txt, Whisper's text from before cleanup, an edit or the learned spellings changed it. */
   raw: boolean;
+  /** A dictation or a meeting (entry.json's `kind`; an entry from before meetings is a dictation). */
+  kind: EntryKind;
+  /** A meeting's notes (notes.md, Markdown with Summary, Decisions, Action items and Open questions); null for a dictation and until they are written. */
+  notes: string | null;
 }
+
+/** What a library entry recorded: one person dictating, or a meeting. */
+export type EntryKind = 'dictation' | 'meeting';
 
 /** `editEntry`'s text, as JSON: which entry, and its whole transcript as the user edited it. */
 export interface EntryEdit {
@@ -177,6 +190,8 @@ export interface Settings {
   pastePermission: boolean;
   /** Which model post-processing asks: 'ollama' (the default; the core reads anything but "claude" as it) or 'claude', the only setting that sends transcripts off the Mac. */
   cleanupBackend: CleanupBackend;
+  /** Whether the user acknowledged the consent notice shown before the first meeting; false by default, saved only when true. */
+  meetingConsent: boolean;
 }
 
 /** The input devices the microphone menu offers. */

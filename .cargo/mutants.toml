@@ -13,11 +13,14 @@ examine_globs = [
 # into whatever app is in front, so tests use a stand-in (Adapters::paster).
 # The claude CLI process would send text to Anthropic on the user's account,
 # so tests use a scripted stand-in (Adapters::claude); claude.rs holds the rules.
+# The system audio (a Core Audio process tap through cpal) needs the Mac's audio
+# server and its permission, so tests inject a fake (Adapters::system_audio).
 # Server test modules live under src/tests* and are excluded from production mutation scope.
 exclude_globs = [
     "crates/scriber-engine/src/claude_proc.rs",
     "crates/scriber-engine/src/device.rs",
     "crates/scriber-engine/src/keystroke.rs",
+    "crates/scriber-engine/src/system_audio.rs",
     "crates/scriber-engine/src/trash.rs",
     "crates/scriber-engine/src/whisper.rs",
     "crates/scriber-server/src/tests.rs",

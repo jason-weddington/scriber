@@ -52,6 +52,14 @@ pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(60);
 /// byte.
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a meeting's notes may take at least: a long transcript is read
+/// and answered by a local model.
+pub const NOTES_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The context window, in tokens, a meeting's notes ask Ollama for: an
+/// hour's transcript (about 12,000 tokens) and its notes fit.
+pub const NOTES_CONTEXT: u32 = 32_768;
+
 /// How long listing the installed models may take, from connecting to the
 /// last byte.
 pub const TAGS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -187,14 +195,16 @@ impl Ollama {
     /// `model`'s reply to `user` under the `system` prompt: one
     /// non-streaming chat request, thinking off, within the timeout; a reply
     /// containing `</think>` is cut to the trimmed text after its last
-    /// occurrence (see `after_think`). With a `format` the request sends it as
-    /// Ollama's structured output.
+    /// occurrence (see `after_think`). An `extra` field goes into the request
+    /// as it is: `format` for Ollama's structured output, `options` for the
+    /// notes' context window. It waits up to `timeout`.
     fn chat(
         &self,
         model: &str,
         system: &str,
         user: &str,
-        format: Option<&Value>,
+        extra: Option<(&str, &Value)>,
+        timeout: Duration,
     ) -> Result<String, PortError> {
         let url = format!("{}/api/chat", self.url.trim_end_matches('/'));
         let authenticated = self.api_key.is_some();
@@ -214,11 +224,11 @@ impl Ollama {
         if self.send_keep_alive {
             let _previous = body.insert("keep_alive".to_string(), Value::from(KEEP_ALIVE));
         }
-        if let Some(format) = format {
-            let _previous = body.insert("format".to_string(), format.clone());
+        if let Some((key, value)) = extra {
+            let _previous = body.insert(key.to_string(), value.clone());
         }
         let body = Value::Object(body);
-        let config = ureq::Agent::config_builder().timeout_global(Some(self.timeout));
+        let config = ureq::Agent::config_builder().timeout_global(Some(timeout));
         let agent = config.build().new_agent();
         let mut request = agent.post(&url).header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
@@ -286,7 +296,13 @@ fn after_think(content: &str) -> Result<String, PortError> {
 
 impl Summarizer for Ollama {
     fn summarize(&self, model: &str, transcript: &str) -> Result<String, PortError> {
-        self.chat(self.model_for(model), SYSTEM_PROMPT, transcript, None)
+        self.chat(
+            self.model_for(model),
+            SYSTEM_PROMPT,
+            transcript,
+            None,
+            self.timeout,
+        )
     }
 }
 
@@ -311,8 +327,28 @@ impl Cleaner for Ollama {
             },
             "required": ["replacements", "learned", "transcript"],
         });
-        let content = self.chat(self.model_for(model), system, request, Some(&schema))?;
+        let content = self.chat(
+            self.model_for(model),
+            system,
+            request,
+            Some(("format", &schema)),
+            self.timeout,
+        )?;
         reply_field(&content, !self.send_keep_alive, self.api_key.is_some())
+    }
+
+    /// A meeting's notes: `transcript` as the user turn under `system`, with
+    /// a context window of [`NOTES_CONTEXT`] tokens so an hour's transcript
+    /// fits, waiting at least [`NOTES_TIMEOUT`].
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError> {
+        let options = json!({"num_ctx": NOTES_CONTEXT});
+        self.chat(
+            self.model_for(model),
+            system,
+            transcript,
+            Some(("options", &options)),
+            self.timeout.max(NOTES_TIMEOUT),
+        )
     }
 }
 

@@ -53,7 +53,7 @@ import {
   exportRequest,
   renameRequest,
 } from '../../src/lib/format';
-import type { InputDevices, Phase, Snapshot } from '../../src/lib/types';
+import type { InputDevices, LibraryEntry, Phase, Snapshot } from '../../src/lib/types';
 
 const base: Snapshot = {
   revision: 1,
@@ -75,6 +75,9 @@ const base: Snapshot = {
   entryStatus: null,
   changes: null,
   vocabularyView: null,
+  meeting: false,
+  othersError: null,
+  archived: null,
 };
 
 test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
@@ -337,7 +340,7 @@ test('rowSummary falls back for a blank summary', () => {
 
 test('groupByDay groups by label in order of first appearance', () => {
   const now = new Date(2026, 9, 30, 12, 0);
-  const e = (id: string, title: string) => ({ id, title, summary: id, audio: null, raw: false });
+  const e = (id: string, title: string): LibraryEntry => ({ id, title, summary: id, audio: null, raw: false, kind: 'dictation', notes: null });
   expect(groupByDay([], now)).toEqual([]);
   const a = e('a', '2026-10-30 10:00:00');
   const b = e('b', '2026-10-29 10:00:00');

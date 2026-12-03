@@ -6,8 +6,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use scriber_core::level::{
-        CEILING_DBFS, FLOOR_DBFS, MIN_SPLIT_SEGMENT_MS, Meter, PROFILE_SKIP_MS, SilenceProfile,
-        Splitter, Tap, WINDOW_MS, feeder, is_silent_window, level, silence_profile,
+        CEILING_DBFS, FLOOR_DBFS, IDLE_SPLIT_MS, MAX_SPLIT_SEGMENT_MS, MIN_SPLIT_SEGMENT_MS, Meter,
+        PROFILE_SKIP_MS, SilenceProfile, Splitter, Tap, WINDOW_MS, feeder, is_silent_window, level,
+        silence_profile,
     };
     use scriber_core::ports::Captured;
     use scriber_core::transcript::TRAILING_SILENCE_RMS;
@@ -272,6 +273,47 @@ mod tests {
     fn all_silence_never_splits() {
         let mut tap = slow_tap();
         assert!(cuts(&mut tap, &[SILENT; 200]).is_empty(), "no split");
+    }
+
+    #[test]
+    fn the_idle_and_longest_segment_constants() {
+        assert_eq!(IDLE_SPLIT_MS, 30_000, "idle");
+        assert_eq!(MAX_SPLIT_SEGMENT_MS, 300_000, "longest");
+    }
+
+    #[test]
+    fn thirty_seconds_of_nothing_closes_the_segment() {
+        let mut tap = slow_tap();
+        assert_eq!(
+            cuts(&mut tap, &[SILENT; 1_250]),
+            vec![600, 1_200],
+            "every 30 s"
+        );
+        let mut stereo = Tap::new(2, 20, 1_500);
+        assert_eq!(
+            cuts(&mut stereo, &[SILENT; 1_250]),
+            vec![1_200],
+            "both channels count"
+        );
+    }
+
+    #[test]
+    fn a_segment_that_heard_something_is_not_cut_as_idle() {
+        let mut tap = slow_tap();
+        let input = runs(&[(LOUD, 700)]);
+        assert!(cuts(&mut tap, &input).is_empty(), "speech goes on");
+    }
+
+    #[test]
+    fn five_minutes_without_a_pause_closes_the_segment() {
+        let mut tap = slow_tap();
+        let input = runs(&[(LOUD, 12_001)]);
+        assert_eq!(cuts(&mut tap, &input), vec![6_000, 12_000], "every 5 min");
+        let mut off = Tap::new(1, 20, 0);
+        assert!(
+            cuts(&mut off, &input).is_empty(),
+            "never with the split off"
+        );
     }
 
     #[test]

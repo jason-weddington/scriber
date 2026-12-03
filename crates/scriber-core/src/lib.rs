@@ -41,6 +41,7 @@ pub mod download;
 pub mod learn;
 pub mod level;
 pub mod library;
+pub mod meeting;
 pub mod menubar;
 pub mod model;
 pub mod ports;

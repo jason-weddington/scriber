@@ -99,11 +99,11 @@ pub fn with_learned(text: &str, learned: &[String]) -> String {
 #[derive(Debug)]
 pub(super) struct Redo {
     /// The entry's id.
-    id: String,
+    pub(super) id: String,
     /// Its jobs' token (`Mark::EntryTranscribe`, `Mark::EntryCleanup`).
     token: u64,
     /// The cleanup's input text and glossary, to judge its reply.
-    source: String,
+    pub(super) source: String,
     terms: Vec<String>,
     /// For a cleanup after a transcription: Whisper's new text, which is
     /// kept even when the cleanup is not used.
@@ -161,9 +161,18 @@ fn samples(id: &str, ports: &Ports<'_>) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("its audio could not be read: {e}"))
 }
 
+/// [`DictationError::MeetingEntry`] when entry `id` is a meeting.
+fn refuse_meeting(id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+    if library::entry(ports.files, id).is_some_and(|e| e.kind == crate::model::EntryKind::Meeting) {
+        Err(DictationError::MeetingEntry)
+    } else {
+        Ok(())
+    }
+}
+
 impl Dictation {
     /// Sets entry `id`'s status: in `state`, saying `text`.
-    fn say(&mut self, id: &str, state: EntryState, text: String) {
+    pub(super) fn say(&mut self, id: &str, state: EntryState, text: String) {
         self.entry_status = Some(EntryStatus {
             id: id.to_string(),
             state,
@@ -221,7 +230,12 @@ impl Dictation {
     /// Checks that a redo (`action`) of entry `id` may start: not while
     /// dictating, only on an entry the library lists, and not while another
     /// redo runs.
-    fn may_redo(&self, action: Action, id: &str, ports: &Ports<'_>) -> Result<(), DictationError> {
+    pub(super) fn may_redo(
+        &self,
+        action: Action,
+        id: &str,
+        ports: &Ports<'_>,
+    ) -> Result<(), DictationError> {
         if matches!(
             self.phase,
             Phase::Recording | Phase::Paused | Phase::Transcribing
@@ -239,7 +253,7 @@ impl Dictation {
 
     /// Starts a redo of entry `id` saying `text` in its status, and answers
     /// its token.
-    fn start_redo(
+    pub(super) fn start_redo(
         &mut self,
         id: &str,
         source: String,
@@ -286,6 +300,7 @@ impl Dictation {
         ports: &Ports<'_>,
     ) -> Result<Job, DictationError> {
         self.may_redo(Action::CleanEntry, id, ports)?;
+        refuse_meeting(id, ports)?;
         if ports.cleaner.is_none() {
             return Err(DictationError::NoCleaner);
         }
@@ -311,6 +326,7 @@ impl Dictation {
         ports: &Ports<'_>,
     ) -> Result<Job, DictationError> {
         self.may_redo(Action::TranscribeEntry, id, ports)?;
+        refuse_meeting(id, ports)?;
         let managed = self.lifecycle == ModelLifecycle::Managed;
         if managed {
             self.ensure_managed_speech_ready(ports)?;
@@ -336,7 +352,7 @@ impl Dictation {
 
     /// The redo with `token`, taken (it is over), while the library still
     /// lists its entry; a redo whose entry went says so and is dropped.
-    fn take_redo(&mut self, token: u64, ports: &Ports<'_>) -> Option<Redo> {
+    pub(super) fn take_redo(&mut self, token: u64, ports: &Ports<'_>) -> Option<Redo> {
         if self.redo.as_ref().is_none_or(|r| r.token != token) {
             return None;
         }

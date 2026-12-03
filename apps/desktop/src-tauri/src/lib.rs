@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use scriber_engine::{
-    Action, Clipboard, Engine, EngineConfig, EngineError, Event, InputDevices, LibraryEntry, Phase,
-    PortError, Settings, Snapshot, fail, menubar,
+    Action, Clipboard, Engine, EngineConfig, EngineError, Event, InputDevices, LibraryEntry,
+    OTHERS_LEVEL_EVENT, Phase, PortError, Settings, Snapshot, fail, menubar,
 };
 use tauri::image::Image;
 use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -19,7 +19,6 @@ use tauri_plugin_notification::NotificationExt;
 
 /// Event name for a snapshot that changed in the background.
 pub const DICTATION_EVENT: &str = "dictation-changed";
-
 /// Event name for the input level while recording (`scriber_core::level`).
 pub const LEVEL_EVENT: &str = "dictation-level";
 
@@ -454,6 +453,7 @@ pub fn run() -> Result<(), tauri::Error> {
             // An emit fails only once the webview is gone: no one hears.
             let events = Arc::new(move |e: Event| match e {
                 Event::Level(l) => handle.emit(LEVEL_EVENT, l).unwrap_or_default(),
+                Event::OthersLevel(l) => handle.emit(OTHERS_LEVEL_EVENT, l).unwrap_or_default(),
                 Event::State(s) => {
                     handle.emit(DICTATION_EVENT, &s).unwrap_or_default();
                     // The tray and the notification are main-thread work.

@@ -41,6 +41,7 @@ use crate::download::{self, Source};
 use crate::learn;
 use crate::level::silence_profile;
 use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
+use crate::meeting::{self, Track};
 use crate::model::{
     Action, Changes, Download, EntryEdit, EntryExport, EntryRename, EntryStatus, Phase, Snapshot,
 };
@@ -52,6 +53,7 @@ use crate::transcript::{is_silent, join, kept_text, trim_trailing_silence};
 use crate::vocabulary::{self, VocabularyOrder};
 use serde::Serialize;
 
+mod meet;
 mod redo;
 mod vocab;
 
@@ -188,6 +190,23 @@ pub enum DictationError {
     /// System Settings could not be opened at the Accessibility pane.
     #[error("Could not open System Settings: {0}")]
     OpenSettings(PortError),
+    /// A meeting was asked for with no system audio in the ports.
+    #[error("Meetings need the Scriber app on the Mac, which can hear other apps.")]
+    NoMeetings,
+    /// Notes were asked for on an entry that is not a meeting.
+    #[error("Only a meeting has notes.")]
+    NotAMeeting,
+    /// Notes were asked for with no cleanup backend in the ports.
+    #[error("{}", crate::meeting::NOTES_NEED)]
+    NoNotesBackend,
+    /// A meeting's notes were asked for before they were written.
+    #[error("This meeting has no notes yet.")]
+    NoNotes,
+    /// A cleanup or transcription redo was asked for on a meeting.
+    #[error(
+        "A meeting keeps its transcript as it was heard: only a dictation is cleaned up or transcribed again."
+    )]
+    MeetingEntry,
 }
 
 /// The sentence shown when the speech model is missing and not downloading.
@@ -241,8 +260,8 @@ enum Work {
         prompt: Option<String>,
         loaded_only: bool,
     },
-    /// Encode library entry `id`'s audio.wav as audio.m4a.
-    Encode { id: String },
+    /// Encode library entry `id`'s `name`.wav as `name`.m4a.
+    Encode { id: String, name: &'static str },
     /// Summarize library entry `id`, whose transcript is `text`.
     Summary { id: String, text: String },
     /// Clean up session `session`'s transcript `text` with written glossary
@@ -267,6 +286,9 @@ enum Work {
         text: String,
         terms: Vec<String>,
     },
+    /// Write the notes of a meeting whose transcript is `text`, for redo
+    /// `token`.
+    EntryNotes { token: u64, text: String },
 }
 
 /// Which job an outcome is for.
@@ -280,6 +302,7 @@ enum Mark {
     Cleanup { session: u64 },
     EntryTranscribe { token: u64 },
     EntryCleanup { token: u64 },
+    EntryNotes { token: u64 },
 }
 
 impl Job {
@@ -322,6 +345,7 @@ impl Job {
             Work::Cleanup { session, .. } => Mark::Cleanup { session: *session },
             Work::EntryTranscribe { token, .. } => Mark::EntryTranscribe { token: *token },
             Work::EntryCleanup { token, .. } => Mark::EntryCleanup { token: *token },
+            Work::EntryNotes { token, .. } => Mark::EntryNotes { token: *token },
         }
     }
 
@@ -390,7 +414,7 @@ impl Job {
                     .map(|phrases| kept_text(heard_audio, &phrases).map(cleanup::Reply::new))
                     .map_err(|e| e.to_string())
             }
-            Work::Encode { id } => encode(id, ports).map(|()| None),
+            Work::Encode { id, name } => encode(id, name, ports).map(|()| None),
             Work::Summary { id, text } => {
                 summarize(id, text, ports).map(|summary| Some(cleanup::Reply::new(summary)))
             }
@@ -407,6 +431,7 @@ impl Job {
                 ..
             } => redo::heard_again(id, prompt.as_deref(), *loaded_only, ports),
             Work::EntryCleanup { text, terms, .. } => clean(text, terms, &[], ports),
+            Work::EntryNotes { text, .. } => meet::notes(text, ports),
         };
         Outcome {
             mark: self.mark(),
@@ -458,11 +483,12 @@ fn library_for<'a>(id: &str, ports: &Ports<'a>) -> Result<Library<'a>, String> {
     }
 }
 
-/// Encodes entry `id`'s audio.wav as audio.m4a, removing whichever of the
+/// Encodes entry `id`'s `name`.wav as `name`.m4a, removing whichever of the
 /// two is not kept (ignoring a failure to remove it).
-fn encode(id: &str, ports: &Ports<'_>) -> Result<(), String> {
+fn encode(id: &str, name: &str, ports: &Ports<'_>) -> Result<(), String> {
     let library = library_for(id, ports)?;
-    let (wav, m4a) = (entry_path(id, "audio.wav"), entry_path(id, "audio.m4a"));
+    let wav = entry_path(id, &format!("{name}.wav"));
+    let m4a = entry_path(id, &format!("{name}.m4a"));
     match library.encoder.to_m4a(&wav, &m4a) {
         Ok(()) => {
             let _removed = ports.files.remove(&wav);
@@ -610,6 +636,8 @@ struct SegmentLine<'a> {
     cause: &'static str,
     longest_silence_ms: u64,
     quietest_rms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track: Option<&'static str>,
 }
 
 /// A [`store::LEARNING_LOG`] line for one Copy that found corrections.
@@ -842,6 +870,23 @@ pub struct Dictation {
     /// The cleanup pass's label for the last finish (`""` before one), which
     /// [`crate::menubar::should_paste`] reads through [`Dictation::cleanup_outcome`].
     cleanup_outcome: &'static str,
+    /// Whether the session is a meeting ([`Action::RecordMeeting`]).
+    meeting: bool,
+    /// A meeting's segments: each one's track and where it starts in it.
+    tracks: BTreeMap<u32, (Track, u64)>,
+    /// The length of the system audio of every closed segment of a meeting
+    /// (`recorded_ms` counts the microphone's).
+    others_ms: u64,
+    /// Whether the system audio is capturing now.
+    others_on: bool,
+    /// Whether any system-audio segment of a meeting held a sample that was
+    /// not exactly zero (a denied permission delivers only zeros); true
+    /// after a relaunch, which cannot tell.
+    others_heard: bool,
+    /// Why the system audio is not being captured, in a meeting.
+    others_error: Option<String>,
+    /// The library entry the finished session was kept as.
+    archived: Option<String>,
 }
 
 impl Dictation {
@@ -916,6 +961,14 @@ impl Dictation {
             Action::OpenAccessibility => ports
                 .files
                 .open_url(crate::menubar::ACCESSIBILITY_PANE)
+                .map_err(DictationError::OpenSettings)
+                .map(|()| Vec::new()),
+            Action::RecordMeeting => self.record_meeting(ports).map(|()| Vec::new()),
+            Action::WriteNotes => self.write_notes(text, ports).map(|job| vec![job]),
+            Action::CopyNotes => meet::copy_notes(text, ports).map(|()| Vec::new()),
+            Action::OpenAudioCapture => ports
+                .files
+                .open_url(meeting::AUDIO_CAPTURE_PANE)
                 .map_err(DictationError::OpenSettings)
                 .map(|()| Vec::new()),
         }?;
@@ -1126,7 +1179,13 @@ impl Dictation {
             started: started(ports),
             ..Self::default()
         };
-        let stored = store::stored(ports.files).unwrap_or_default();
+        let mut stored = store::stored(ports.files).unwrap_or_default();
+        if ports.files.read(store::MEETING).is_ok() {
+            this.meeting = true;
+            this.others_heard = true;
+            this.tracks = meet::stored_tracks(ports);
+            stored = this.tracks.keys().copied().collect();
+        }
         if let Some(text) = store::transcript(ports.files) {
             this.slots = stored.iter().map(|i| (*i, Slot::Heard(None))).collect();
             this.text = text;
@@ -1204,6 +1263,9 @@ impl Dictation {
             entry_status: self.entry_status.clone(),
             changes: self.changes.clone(),
             vocabulary_view: self.vocabulary_view.clone(),
+            meeting: self.meeting,
+            others_error: self.others_error.clone(),
+            archived: self.archived.clone(),
         }
     }
 
@@ -1283,6 +1345,13 @@ impl Dictation {
         self.microphone = None;
         self.learned.clear();
         self.undo = None;
+        self.meeting = false;
+        self.tracks.clear();
+        self.others_ms = 0;
+        self.others_on = false;
+        self.others_heard = false;
+        self.others_error = None;
+        self.archived = None;
         self.phase = Phase::Ready;
     }
 
@@ -1334,6 +1403,11 @@ impl Dictation {
             // The recording is being thrown away, so a failure to stop
             // cleanly loses nothing.
             let _stopped = ports.recorder.stop();
+            if self.others_on
+                && let Some(system) = ports.system_audio
+            {
+                let _others = system.stop();
+            }
         }
         self.reset(ports);
         Ok(())
@@ -1385,7 +1459,12 @@ impl Dictation {
             return Err(DictationError::ModelMissing(why));
         }
         let saved = settings::load(ports.files);
-        let (wanted, split_ms) = (saved.input_device, saved.silence_split_ms);
+        let split_ms = if self.meeting {
+            meeting::split_ms(saved.silence_split_ms)
+        } else {
+            saved.silence_split_ms
+        };
+        let wanted = saved.input_device;
         let first = ports.recorder.start(&wanted, split_ms);
         let second = match &first {
             Err(_) if !wanted.is_empty() => Some(ports.recorder.start("", split_ms)),
@@ -1413,6 +1492,8 @@ impl Dictation {
                 started: self.started.as_deref(),
                 action: if action == Action::Record {
                     "record"
+                } else if action == Action::RecordMeeting {
+                    "meeting"
                 } else {
                     "resume"
                 },
@@ -1438,7 +1519,12 @@ impl Dictation {
     ///
     /// Illegal unless ready; the model is missing; the microphone fails.
     pub fn record(&mut self, ports: &Ports<'_>) -> Result<(), DictationError> {
-        self.start(Action::Record, Phase::Ready, ports)?;
+        self.record_as(Action::Record, ports)
+    }
+
+    /// Record or Record meeting: starts the first segment, from ready.
+    fn record_as(&mut self, action: Action, ports: &Ports<'_>) -> Result<(), DictationError> {
+        self.start(action, Phase::Ready, ports)?;
         let written: Vec<String> = self.app_terms.iter().map(|a| a.term.clone()).collect();
         if written != self.prompt_app_terms {
             self.prompt = Some(vocabulary::prompt_with_app_ordered(
@@ -1465,7 +1551,9 @@ impl Dictation {
     ///
     /// Illegal unless paused; the model is missing; the microphone fails.
     pub fn resume(&mut self, ports: &Ports<'_>) -> Result<(), DictationError> {
-        self.start(Action::Resume, Phase::Paused, ports)
+        self.start(Action::Resume, Phase::Paused, ports)?;
+        self.start_others(ports);
+        Ok(())
     }
 
     /// Stops the microphone and turns what it captured into a pending
@@ -1478,10 +1566,13 @@ impl Dictation {
                 self.notice = Some(format!(
                     "The microphone stopped: {e}. The last part was not recorded."
                 ));
+                self.close_others(ports);
                 return None;
             }
         };
-        Some(self.close_captured(&captured, "stop", ports))
+        let job = self.close_captured(&captured, "stop", Track::You, ports);
+        self.close_others(ports);
+        Some(job)
     }
 
     /// Turns `captured`, closed by `cause` ("stop" or "silence"), into a
@@ -1490,6 +1581,7 @@ impl Dictation {
         &mut self,
         captured: &Captured,
         cause: &'static str,
+        track: Track,
         ports: &Ports<'_>,
     ) -> Job {
         let profile = silence_profile(&captured.samples, captured.channels, captured.sample_rate);
@@ -1499,7 +1591,10 @@ impl Dictation {
             &SegmentLine {
                 event: "segment",
                 started: self.started.as_deref(),
-                device: self.microphone.as_deref(),
+                device: match track {
+                    Track::You => self.microphone.as_deref(),
+                    Track::Others => Some(meeting::SYSTEM_AUDIO),
+                },
                 channels: captured.channels,
                 sample_rate: captured.sample_rate,
                 samples: captured.samples.len(),
@@ -1507,13 +1602,27 @@ impl Dictation {
                 cause,
                 longest_silence_ms: profile.longest_silence_ms,
                 quietest_rms: profile.quietest_rms,
+                track: self.meeting.then(|| track.label()),
             },
         );
         let samples = to_mono_16k(captured);
-        self.recorded_ms = self.recorded_ms.saturating_add(duration_ms(samples.len()));
+        if track == Track::Others && samples.iter().any(|s| *s != 0.0) {
+            self.others_heard = true;
+        }
+        let length = duration_ms(samples.len());
+        let elapsed = match track {
+            Track::You => &mut self.recorded_ms,
+            Track::Others => &mut self.others_ms,
+        };
+        let start = *elapsed;
+        *elapsed = start.saturating_add(length);
         let index = self.next_index;
         self.next_index = index.saturating_add(1);
-        if let Err(e) = store::save(ports.files, index, &encode_wav(&samples)) {
+        if self.meeting {
+            let _: Option<(Track, u64)> = self.tracks.insert(index, (track, start));
+        }
+        let path = store::track_path(track, index);
+        if let Err(e) = ports.files.write(&path, &encode_wav(&samples)) {
             self.notice = Some(format!("Could not keep this part's audio for Retry: {e}."));
         }
         let _: Option<Slot> = self.slots.insert(index, Slot::Pending);
@@ -1532,13 +1641,23 @@ impl Dictation {
         if self.phase != Phase::Recording {
             return None;
         }
-        let closed = ports.recorder.take_closed();
+        let mut closed: Vec<(Track, Captured)> = ports
+            .recorder
+            .take_closed()
+            .into_iter()
+            .map(|c| (Track::You, c))
+            .collect();
+        if self.others_on
+            && let Some(system) = ports.system_audio
+        {
+            closed.extend(system.take_closed().into_iter().map(|c| (Track::Others, c)));
+        }
         if closed.is_empty() {
             return None;
         }
         let jobs = closed
             .into_iter()
-            .map(|captured| self.close_captured(&captured, "silence", ports))
+            .map(|(track, captured)| self.close_captured(&captured, "silence", track, ports))
             .collect();
         self.revision = self.revision.wrapping_add(1);
         self.queue(jobs, ports);
@@ -1597,7 +1716,11 @@ impl Dictation {
             if !matches!(slot, Slot::Failed(_)) {
                 continue;
             }
-            let audio = store::load(ports.files, *index).map_err(|e| e.to_string());
+            let track = self.tracks.get(index).map_or(Track::You, |(t, _)| *t);
+            let audio = ports
+                .files
+                .read(&store::track_path(track, *index))
+                .map_err(|e| e.to_string());
             match audio.and_then(|bytes| decode_wav(&bytes).map_err(|e| e.to_string())) {
                 Ok(samples) => {
                     *slot = Slot::Pending;
@@ -1646,6 +1769,7 @@ impl Dictation {
             Mark::Cleanup { session } => self.cleaned(session, outcome.result, ports),
             Mark::EntryTranscribe { token } => self.heard_entry(token, outcome.result, ports),
             Mark::EntryCleanup { token } => self.cleaned_entry(token, outcome.result, ports),
+            Mark::EntryNotes { token } => self.noted(token, outcome.result, ports),
         }
     }
 
@@ -1768,8 +1892,32 @@ impl Dictation {
                 Slot::Heard(None) | Slot::Pending => {}
             }
         }
-        let text = join(texts);
-        if !text.is_empty() && ports.cleaner.is_some() && settings::load(ports.files).cleanup {
+        let text = if self.meeting {
+            meeting::transcript(
+                self.slots
+                    .iter()
+                    .filter_map(|(index, slot)| match slot {
+                        Slot::Heard(Some(text)) => {
+                            let (track, start_ms) =
+                                self.tracks.get(index).copied().unwrap_or((Track::You, 0));
+                            Some(meeting::Part {
+                                track,
+                                start_ms,
+                                text,
+                            })
+                        }
+                        Slot::Heard(None) | Slot::Pending | Slot::Failed(_) => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            join(texts)
+        };
+        if !self.meeting
+            && !text.is_empty()
+            && ports.cleaner.is_some()
+            && settings::load(ports.files).cleanup
+        {
             let mut terms = glossary(self.vocabulary_order, ports);
             terms.truncate(cleanup::MAX_TERMS);
             let mut app_terms = Vec::new();
@@ -1811,7 +1959,11 @@ impl Dictation {
     /// copies it, and archives it with the cleanup pass's `record`.
     fn finish(&mut self, text: String, record: &CleanupRecord, ports: &Ports<'_>) {
         let whisper = record.raw.clone().unwrap_or_else(|| text.clone());
-        let glyphs = crate::shortcuts::to_glyphs(&text);
+        let glyphs = if self.meeting {
+            text.clone()
+        } else {
+            crate::shortcuts::to_glyphs(&text)
+        };
         let glyphs = learn::enforce(&glyphs, &store::learned(ports.files).unwrap_or_default());
         let mut record = record;
         let archived;
@@ -1830,12 +1982,18 @@ impl Dictation {
         let _kept = store::save_transcript(ports.files, &self.text);
         self.notice = Some(if self.text.is_empty() {
             NOTHING_HEARD.to_string()
+        } else if self.meeting {
+            meeting::SAVED.to_string()
         } else {
             match ports.clipboard.write(&self.text) {
                 Ok(()) => COPIED.to_string(),
                 Err(e) => format!("Could not copy to the clipboard: {e}. Use Copy to try again."),
             }
         });
+        let others_closed = self.tracks.values().any(|(t, _)| *t == Track::Others);
+        if others_closed && !self.others_heard {
+            self.others_error = Some(meeting::OTHERS_SILENT.to_string());
+        }
         self.archive(ports, record);
     }
 
@@ -1874,25 +2032,35 @@ impl Dictation {
             record,
             self.recorded_context.as_ref(),
             settings.keep_segments,
+            self.meeting.then_some(&self.tracks),
         ) else {
             return;
         };
+        self.archived = Some(archived.id.clone());
         store::remove_segments(ports.files);
         if let (Some(e), Some(notice)) = (&archived.keep_error, self.notice.as_mut()) {
             let _written = write!(notice, " Could not keep the exact audio of the parts: {e}.");
         }
         self.bump_library();
-        let mut jobs = Vec::new();
-        if archived.audio {
-            jobs.push(Job(Work::Encode {
-                id: archived.id.clone(),
-            }));
-        }
+        let mut jobs: Vec<Job> = archived
+            .audio
+            .iter()
+            .map(|name| {
+                Job(Work::Encode {
+                    id: archived.id.clone(),
+                    name,
+                })
+            })
+            .collect();
         if settings.summaries && lib.summarizer.is_some() {
             jobs.push(Job(Work::Summary {
-                id: archived.id,
+                id: archived.id.clone(),
                 text: self.text.clone(),
             }));
+        }
+        // Last: the notes take longest, so the title's summary does not wait.
+        if self.meeting {
+            jobs.extend(self.notes_after_meeting(&archived.id, ports));
         }
         self.queue(jobs, ports);
         if self.clear_old(lib, ports) {

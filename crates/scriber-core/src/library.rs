@@ -24,14 +24,15 @@
 //! replaces its summary with `summary_source` `"user"`, and no later model
 //! summary replaces it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::app_terms::AppTerm;
-use crate::audio::{decode_wav, duration_ms, encode_wav};
-use crate::model::LibraryEntry;
+use crate::audio::{SAMPLE_RATE, decode_wav, duration_ms, encode_wav};
+use crate::meeting::{NOTES_FILE, Track, mix};
+use crate::model::{EntryKind, LibraryEntry};
 use crate::ports::{Files, LocalTime, PortError, fail};
 use crate::store;
 
@@ -166,6 +167,51 @@ struct EntryFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup_error: Option<&'a str>,
     duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+}
+
+/// entry.json's `kind` for a meeting; a dictation has none.
+const MEETING: &str = "meeting";
+
+/// A stored segment's path and its bytes, as read.
+type Stored = (String, Result<Vec<u8>, PortError>);
+
+/// Where a meeting's segments start: each index's track and its start in
+/// milliseconds of recorded time.
+pub(crate) type Starts = BTreeMap<u32, (Track, u64)>;
+
+/// The segments `indexes` of `track` joined into one track's samples (a
+/// segment that cannot be read or decoded is left out), and each segment's
+/// path and bytes, for keeping. With `starts` (the system audio's track),
+/// silence goes before a segment that starts later than the samples so far
+/// reach, up to `reach` samples (the microphone's track, which keeps the
+/// meeting's time), so the track keeps the meeting's time where it heard
+/// nothing.
+fn joined(
+    files: &dyn Files,
+    track: Track,
+    indexes: Vec<u32>,
+    starts: Option<(&Starts, usize)>,
+) -> (Vec<f32>, Vec<Stored>) {
+    let mut all = Vec::new();
+    let mut parts = Vec::new();
+    for index in indexes {
+        let path = store::track_path(track, index);
+        let bytes = files.read(&path);
+        if let Some(samples) = bytes.as_ref().ok().and_then(|b| decode_wav(b).ok()) {
+            if let Some(((_, start_ms), reach)) =
+                starts.and_then(|(s, reach)| s.get(&index).map(|start| (start, reach)))
+            {
+                let at = start_ms.saturating_mul(u64::from(SAMPLE_RATE)) / 1_000;
+                let at = usize::try_from(at).unwrap_or(reach).min(reach);
+                all.resize(all.len().max(at), 0.0);
+            }
+            all.extend(samples);
+        }
+        parts.push((path, bytes));
+    }
+    (all, parts)
 }
 
 /// How the cleanup pass went, for a new entry: its outcome label
@@ -191,8 +237,9 @@ pub fn entry_path(id: &str, name: &str) -> String {
 pub(crate) struct Archived {
     /// The entry's id.
     pub(crate) id: String,
-    /// Whether `audio.wav` was written.
-    pub(crate) audio: bool,
+    /// The audio files written, by name without `.wav` (`audio`, and for a
+    /// meeting `you` and `others`), each to be encoded.
+    pub(crate) audio: Vec<&'static str>,
     /// The first segment that could not be kept, when `keep_segments` was on; `None` otherwise.
     pub(crate) keep_error: Option<PortError>,
 }
@@ -257,6 +304,12 @@ struct ContextFile<'a> {
 /// `keep_segments`, each stored segment is also copied unchanged to
 /// `library/<id>/segments/segment-NNNN.wav`, before entry.json; a segment that
 /// cannot be kept is reported in `keep_error` and never fails the archive.
+/// A meeting (`meeting` is where its segments start) keeps each track
+/// joined apart, `you.wav` (the microphone) and `others.wav` (the system
+/// audio, kept segments as `segments/others-NNNN.wav`), each segment at its
+/// start, and the two mixed as `audio.wav` ([`crate::meeting::mix`]), for
+/// listening; its entry.json says `"kind":"meeting"`, and lasts as long as
+/// the longer track.
 ///
 /// # Errors
 ///
@@ -268,6 +321,7 @@ pub(crate) fn archive(
     cleanup: &CleanupRecord,
     context: Option<&RecordedContext>,
     keep_segments: bool,
+    meeting: Option<&Starts>,
 ) -> Result<Archived, PortError> {
     let base = base_id(title);
     let mut taken = taken(files)?;
@@ -278,18 +332,35 @@ pub(crate) fn archive(
         n = n.saturating_add(1);
         id = format!("{base}-{n}");
     }
-    let mut all = Vec::new();
-    let mut parts = Vec::new();
-    for index in store::stored(files)? {
-        let bytes = store::load(files, index);
-        if let Some(samples) = bytes.as_ref().ok().and_then(|b| decode_wav(b).ok()) {
-            all.extend(samples);
+    let (you, mut parts) = joined(files, Track::You, store::stored(files)?, None);
+    let (others, others_parts) = match meeting {
+        Some(starts) => joined(
+            files,
+            Track::Others,
+            store::stored_others(files)?,
+            Some((starts, you.len())),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    parts.extend(others_parts);
+    let mut audio = Vec::new();
+    let all = if meeting.is_some() {
+        for (name, samples) in [("you", &you), ("others", &others)] {
+            if !samples.is_empty() {
+                files.write(
+                    &entry_path(&id, &format!("{name}.wav")),
+                    &encode_wav(samples),
+                )?;
+                audio.push(name);
+            }
         }
-        parts.push((index, bytes));
-    }
-    let audio = !all.is_empty();
-    if audio {
+        mix(&you, &others)
+    } else {
+        you
+    };
+    if !all.is_empty() {
         files.write(&entry_path(&id, "audio.wav"), &encode_wav(&all))?;
+        audio.insert(0, "audio");
     }
     files.write(&entry_path(&id, "transcript.txt"), text.as_bytes())?;
     if let Some(raw) = &cleanup.raw {
@@ -309,9 +380,8 @@ pub(crate) fn archive(
     }
     let mut keep_error = None;
     if keep_segments {
-        for (index, bytes) in parts {
-            let kept =
-                bytes.and_then(|b| files.write(&entry_path(&id, &store::segment_path(index)), &b));
+        for (path, bytes) in parts {
+            let kept = bytes.and_then(|b| files.write(&entry_path(&id, &path), &b));
             if let Err(e) = kept {
                 let _first = keep_error.get_or_insert(e);
             }
@@ -325,6 +395,7 @@ pub(crate) fn archive(
         cleanup: cleanup.label,
         cleanup_error: cleanup.error.as_deref(),
         duration_ms: duration_ms(all.len()),
+        kind: meeting.map(|_| MEETING),
     };
     let json = serde_json::to_vec(&entry).map_err(fail)?;
     let partial = entry_path(&id, "entry.json.partial");
@@ -415,8 +486,10 @@ pub(crate) fn rename(files: &dyn Files, id: &str, name: &str) -> Result<bool, Po
 
 /// Entry `id` as Markdown: its summary (the name the window shows) as a `#`
 /// heading, a blank line, then its transcript without trailing whitespace
-/// and one final newline. `None` when [`list`] does not show the entry or
-/// its transcript is unreadable.
+/// and one final newline. A meeting with notes has them (without trailing
+/// whitespace) between the heading and a `## Transcript` heading over the
+/// transcript. `None` when [`list`] does not show the entry or its
+/// transcript is unreadable.
 #[must_use]
 pub fn markdown(files: &dyn Files, id: &str) -> Option<String> {
     if !valid_id(id) {
@@ -424,7 +497,15 @@ pub fn markdown(files: &dyn Files, id: &str) -> Option<String> {
     }
     let entry = read_entry(files, id)?;
     let text = transcript(files, id)?;
-    Some(format!("# {}\n\n{}\n", entry.summary, text.trim_end()))
+    let notes = entry
+        .notes
+        .map(|notes| format!("{}\n\n## Transcript\n\n", notes.trim_end()))
+        .unwrap_or_default();
+    Some(format!(
+        "# {}\n\n{notes}{}\n",
+        entry.summary,
+        text.trim_end()
+    ))
 }
 
 /// The audio files an entry can keep, in the order [`audio`] prefers them.
@@ -459,12 +540,26 @@ fn read_entry(files: &dyn Files, id: &str) -> Option<LibraryEntry> {
     let bytes = files.read(&entry_path(id, "entry.json")).ok()?;
     let entry: Map<String, Value> = serde_json::from_slice(&bytes).ok()?;
     let names = files.list(&folder(id)).unwrap_or_default();
+    let kind = if entry.get("kind").and_then(Value::as_str) == Some(MEETING) {
+        EntryKind::Meeting
+    } else {
+        EntryKind::Dictation
+    };
     Some(LibraryEntry {
         id: id.to_string(),
         title: entry.get("title")?.as_str()?.to_string(),
         summary: entry.get("summary")?.as_str()?.to_string(),
         audio: audio_in(&names),
         raw: names.iter().any(|name| name == RAW),
+        kind,
+        notes: if kind == EntryKind::Meeting {
+            files
+                .read(&entry_path(id, NOTES_FILE))
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        } else {
+            None
+        },
     })
 }
 

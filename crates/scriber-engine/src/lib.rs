@@ -64,6 +64,7 @@ mod net;
 mod ollama;
 mod paste;
 mod stream;
+mod system_audio;
 mod trash;
 mod warm;
 mod whisper;
@@ -97,9 +98,9 @@ pub use keystroke::SystemPaster;
 pub use lexicon::WordList;
 pub use net::HttpDownloader;
 pub use ollama::{
-    CLEANUP_TIMEOUT, KEEP_ALIVE, KEEP_WARM_INTERVAL, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama,
-    RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
-    installed_models_with_auth,
+    CLEANUP_TIMEOUT, KEEP_ALIVE, KEEP_WARM_INTERVAL, NOTES_CONTEXT, NOTES_TIMEOUT,
+    OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama, RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT,
+    TAGS_TIMEOUT, WARM_TIMEOUT, installed_models, installed_models_with_auth,
 };
 pub use paste::{NoPaster, Paster};
 pub use scriber_core::app_terms::AppTerm;
@@ -107,8 +108,8 @@ pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
 pub use scriber_core::model::{
-    Action, CleanupBackend, Download, EntryExport, EntryRename, InputDevices, LibraryEntry, Phase,
-    Settings, Snapshot,
+    Action, CleanupBackend, Download, EntryExport, EntryKind, EntryRename, InputDevices,
+    LibraryEntry, Phase, Settings, Snapshot,
 };
 pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
@@ -116,6 +117,7 @@ pub use scriber_core::ports::{
 };
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
+pub use system_audio::{SYSTEM_AUDIO, SystemAudio};
 pub use trash::to_trash;
 pub use warm::Warmer;
 pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
@@ -288,6 +290,10 @@ impl EngineConfig {
     }
 }
 
+/// The event name an app's bridge gives [`Event::OthersLevel`], a meeting's
+/// system-audio level (beside the input level's `dictation-level`).
+pub const OTHERS_LEVEL_EVENT: &str = "dictation-others-level";
+
 /// What the engine reports as it works. More variants may come (a
 /// streaming mode, say).
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +305,9 @@ pub enum Event {
     /// The input level while recording, between 0 and 1, on the audio
     /// thread.
     Level(f64),
+    /// A meeting's system-audio level while recording, between 0 and 1, on
+    /// the audio thread ([`others_level_sink`]).
+    OthersLevel(f64),
     /// The session changed: on the caller's thread with the session lock held
     /// when a method answers a snapshot, or on a job (or scriber-split) thread
     /// with the lock held. The callback must never call engine methods that
@@ -418,11 +427,20 @@ pub struct Adapters {
     /// Starts the `claude` CLI for the Claude cleanup backend
     /// ([`SystemLauncher`] for the real one, [`NoLauncher`] for none).
     pub claude: Arc<dyn ClaudeLauncher + Send + Sync>,
+    /// The Mac's system audio, a meeting's second track ([`SystemAudio`]
+    /// for the real one); `None` refuses meetings.
+    pub system_audio: Option<Box<dyn Recorder + Send + Sync>>,
 }
 
 /// A level sink that reports each level to `events` as [`Event::Level`].
 pub fn level_sink(events: Arc<dyn Fn(Event) + Send + Sync>) -> LevelSink {
     Arc::new(move |l| events(Event::Level(l)))
+}
+
+/// A level sink that reports each level to `events` as
+/// [`Event::OthersLevel`], for the system audio ([`SystemAudio::new`]).
+pub fn others_level_sink(events: Arc<dyn Fn(Event) + Send + Sync>) -> LevelSink {
+    Arc::new(move |l| events(Event::OthersLevel(l)))
 }
 
 /// A clipboard that copies nowhere, for an engine opened without one.
@@ -657,8 +675,35 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Cleaner for Inner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
+        self.backend(
+            model,
+            |claude| claude.clean(system, request),
+            |ollama, model| ollama.clean(model, system, request),
+        )
+    }
+
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError> {
+        self.backend(
+            model,
+            |claude| claude.notes(system, transcript),
+            |ollama, model| ollama.notes(model, system, transcript),
+        )
+    }
+}
+
+impl Inner {
+    /// Runs `claude` when the settings choose the Claude backend, else
+    /// `ollama` with the adapters' cleaner and `model`, or with an Ollama
+    /// Cloud client and its tag when `model` (or the default model, when it is
+    /// empty) is an `ollama-cloud:` one.
+    fn backend<T>(
+        &self,
+        model: &str,
+        claude: impl FnOnce(&Claude) -> Result<T, PortError>,
+        ollama: impl FnOnce(&dyn Cleaner, &str) -> Result<T, PortError>,
+    ) -> Result<T, PortError> {
         if settings::load(&self.files).cleanup_backend == CleanupBackend::Claude {
-            return self.claude.clean(system, request);
+            return claude(&self.claude);
         }
         let effective = if model.is_empty() {
             self.default_model.as_str()
@@ -666,7 +711,7 @@ impl Cleaner for Inner {
             model
         };
         let Some(tag) = effective.strip_prefix(OLLAMA_CLOUD_PREFIX) else {
-            return self.adapters.cleaner.clean(model, system, request);
+            return ollama(&*self.adapters.cleaner, model);
         };
         if tag.trim().is_empty() {
             return Err(PortError(
@@ -679,8 +724,10 @@ impl Cleaner for Inner {
                 "no Ollama Cloud API key is configured".to_string(),
             ));
         };
-        Ollama::cloud_with_url(&self.ollama_cloud_url, tag, CLEANUP_TIMEOUT, &key)
-            .clean(tag, system, request)
+        ollama(
+            &Ollama::cloud_with_url(&self.ollama_cloud_url, tag, CLEANUP_TIMEOUT, &key),
+            tag,
+        )
     }
 }
 
@@ -699,6 +746,10 @@ impl Inner {
         .with_cleaner(self);
         let ports = match &self.lexicon {
             Some(words) => ports.with_lexicon(words),
+            None => ports,
+        };
+        let ports = match &a.system_audio {
+            Some(system) => ports.with_system_audio(&**system),
             None => ports,
         };
         if self.library {
@@ -787,6 +838,13 @@ impl Engine {
         let ollama_url = config.ollama_url.clone();
         let summary_model = config.summary_model.clone();
         let stream = config.recorder.clone();
+        // A remote microphone has no Mac speakers to hear.
+        let system_audio: Option<Box<dyn Recorder + Send + Sync>> = match &stream {
+            Some(_) => None,
+            None => Some(Box::new(SystemAudio::new(others_level_sink(Arc::clone(
+                &events,
+            ))))),
+        };
         Self::with_adapters(
             config,
             move |level| Adapters {
@@ -815,6 +873,7 @@ impl Engine {
                 trash: to_trash,
                 paster: Arc::new(SystemPaster),
                 claude: Arc::new(SystemLauncher),
+                system_audio,
             },
             events,
         )
@@ -849,6 +908,8 @@ impl Engine {
     ///         trash: to_trash,
     ///         paster: Arc::new(SystemPaster),
     ///         claude: Arc::new(SystemLauncher),
+    ///         // Or Some(Box::new(SystemAudio::new(others_level_sink(events)))) for meetings.
+    ///         system_audio: None,
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -921,6 +982,9 @@ impl Engine {
             .adapters
             .recorder
             .on_split(split_notifier(Arc::downgrade(&inner)));
+        if let Some(system) = &inner.adapters.system_audio {
+            system.on_split(split_notifier(Arc::downgrade(&inner)));
+        }
         let ports = inner.ports();
         // Launched with the lock held, so a job it queues cannot record its
         // outcome in the placeholder session.
@@ -1050,7 +1114,11 @@ impl Engine {
         ports: &Ports<'_>,
     ) -> Result<(), EngineError> {
         match action {
-            Action::Record | Action::Resume | Action::Retry | Action::TranscribeEntry => {
+            Action::Record
+            | Action::RecordMeeting
+            | Action::Resume
+            | Action::Retry
+            | Action::TranscribeEntry => {
                 if session.releasing {
                     return Err(EngineError::ModelBusy);
                 }
@@ -1084,7 +1152,10 @@ impl Engine {
             | Action::AddTerm
             | Action::RemoveTerm
             | Action::PromoteTerm
-            | Action::OpenAccessibility => {}
+            | Action::OpenAccessibility
+            | Action::WriteNotes
+            | Action::CopyNotes
+            | Action::OpenAudioCapture => {}
         }
         Ok(())
     }
@@ -2004,6 +2075,10 @@ mod tests {
         ) -> Result<scriber_core::cleanup::Reply, PortError> {
             Ok(scriber_core::cleanup::Reply::new(String::new()))
         }
+
+        fn notes(&self, _model: &str, _system: &str, _text: &str) -> Result<String, PortError> {
+            Ok("stub-notes".to_string())
+        }
     }
 
     impl Warmer for StubAdapters {
@@ -2034,6 +2109,7 @@ mod tests {
             trash: stub_trash,
             paster: Arc::new(super::NoPaster),
             claude: Arc::new(super::NoLauncher),
+            system_audio: None,
         }
     }
 
@@ -2296,5 +2372,14 @@ mod tests {
             "blank initial key is normalized to absent"
         );
         let _blank_report = blank_url_engine.shutdown();
+    }
+
+    #[test]
+    fn the_stub_cleaner_writes_stub_notes() {
+        assert_eq!(
+            StubAdapters.notes("", "", ""),
+            Ok("stub-notes".to_string()),
+            "notes"
+        );
     }
 }

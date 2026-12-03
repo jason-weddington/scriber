@@ -13,9 +13,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use scriber_core::model::{
-        Action, Change, ChangeKind, Changes, Download, EntryEdit, EntryExport, EntryRename,
-        EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings, Snapshot, TermAdd,
-        TermList, TermRemove, VocabularyTerm, VocabularyView,
+        Action, Change, ChangeKind, Changes, Download, EntryEdit, EntryExport, EntryKind,
+        EntryRename, EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings,
+        Snapshot, TermAdd, TermList, TermRemove, VocabularyTerm, VocabularyView,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -65,6 +65,9 @@ mod tests {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
     }
@@ -125,6 +128,9 @@ mod tests {
                     ],
                     learned: vec!["tightbeam".to_string()],
                 }),
+                meeting: false,
+                others_error: None,
+                archived: Some("20261026-140309".to_string()),
             },
         );
     }
@@ -207,6 +213,9 @@ mod tests {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
         round_trip(
@@ -234,6 +243,9 @@ mod tests {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
         round_trip(
@@ -258,6 +270,12 @@ mod tests {
                 entry_status: None,
                 changes: None,
                 vocabulary_view: None,
+                meeting: true,
+                others_error: Some(
+                    "Others' voices are not being captured: there is no output device. Only your microphone is recording."
+                        .to_string(),
+                ),
+                archived: None,
             },
         );
     }
@@ -272,8 +290,30 @@ mod tests {
                 summary: "A note about the board.".to_string(),
                 audio: Some("audio.m4a".to_string()),
                 raw: true,
+                kind: EntryKind::Meeting,
+                notes: Some("## Summary\nWe met.\n".to_string()),
             },
         );
+    }
+
+    #[test]
+    fn a_dictation_entry() {
+        round_trip(
+            "libraryEntryDictation",
+            &LibraryEntry {
+                id: "20261026-090000".to_string(),
+                title: "2026-10-26 09:00:00".to_string(),
+                summary: "A dictated note.".to_string(),
+                audio: None,
+                raw: false,
+                kind: EntryKind::Dictation,
+                notes: None,
+            },
+        );
+    }
+
+    #[test]
+    fn settings_shape() {
         round_trip(
             "settings",
             &Settings {
@@ -296,6 +336,7 @@ mod tests {
                 paste_into_app: true,
                 paste_permission: true,
                 cleanup_backend: scriber_core::model::CleanupBackend::Claude,
+                meeting_consent: true,
             },
         );
         let settings = Settings {
@@ -318,11 +359,12 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false,"cleanupBackend":"ollama"}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false,"cleanupBackend":"ollama","meetingConsent":false}"#),
             "camelCase, last key"
         );
         let (_, no_trash_after) = altered("settings", "trashAfterDays");

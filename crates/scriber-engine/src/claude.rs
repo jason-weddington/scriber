@@ -43,7 +43,7 @@ use scriber_core::ports::{PortError, fail};
 use scriber_core::sync::lock;
 use serde_json::{Value, json};
 
-use crate::ollama::{CLEANUP_TIMEOUT, reply_field};
+use crate::ollama::{CLEANUP_TIMEOUT, NOTES_TIMEOUT, reply_field};
 use crate::warm::Warmer;
 
 /// The model the session asks (`--model`).
@@ -393,6 +393,20 @@ impl Claude {
         }
     }
 
+    /// A meeting's notes: `transcript` as one turn of a session whose whole
+    /// system prompt is `system` (so a cleanup afterwards starts its own),
+    /// waiting at least [`NOTES_TIMEOUT`]. The answer is the text as it is.
+    pub(crate) fn notes(&self, system: &str, transcript: &str) -> Result<String, PortError> {
+        let mut state = lock(&self.state);
+        let answered = self
+            .ready(&mut state, system)
+            .and_then(|session| session.ask(transcript, self.timeout.max(NOTES_TIMEOUT)));
+        if answered.is_err() {
+            state.session = None;
+        }
+        answered
+    }
+
     /// Starts the session ahead of the next cleanup, with the last cleanup's
     /// system prompt (or no glossary before the first); a running one that
     /// is still usable is kept.
@@ -521,6 +535,8 @@ mod tests {
         Silent,
         /// Exits.
         Exit,
+        /// Prints these lines after this long.
+        Late(Duration, Vec<String>),
     }
 
     /// A result event answering `text`.
@@ -596,6 +612,17 @@ mod tests {
                 }
                 Step::Silent => {}
                 Step::Exit => drop(self.out.lock().unwrap().take()),
+                Step::Late(after, lines) => {
+                    let tx = self.out.lock().unwrap().clone();
+                    let _late = std::thread::spawn(move || {
+                        std::thread::sleep(after);
+                        for line in &lines {
+                            let _sent = tx
+                                .iter()
+                                .try_for_each(|t| t.send(format!("{line}\n").into_bytes()));
+                        }
+                    });
+                }
             }
             Ok(buf.len())
         }
@@ -1364,5 +1391,78 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(10), "at once");
         assert_eq!(launcher.kills(), 1);
+    }
+
+    #[test]
+    fn notes_are_one_turn_under_their_own_prompt_and_answer_the_text() {
+        let (dir, program) = installed();
+        let launcher = FakeLauncher::with(vec![
+            Script {
+                steps: vec![answers("## Summary\nWe met.")],
+                ..Script::default()
+            },
+            Script {
+                steps: vec![answers(&json_reply("cleaned"))],
+                ..Script::default()
+            },
+        ]);
+        let claude = backend(&dir, &program, &launcher, LONG);
+        assert_eq!(
+            claude.notes("NOTES PROMPT", "You: hi").unwrap(),
+            "## Summary\nWe met.",
+            "the text as it is"
+        );
+        assert_eq!(
+            launcher.spawns()[0].args,
+            claude_args("NOTES PROMPT"),
+            "the whole system prompt"
+        );
+        assert_eq!(launcher.written(), [turn("You: hi")], "the transcript");
+        let reply = claude.clean(cleanup::PROMPT, &request("x", &[])).unwrap();
+        assert_eq!(reply.transcript, "cleaned", "a cleanup afterwards");
+        assert_eq!(launcher.spawns().len(), 2, "starts its own session");
+        assert_eq!(launcher.kills(), 1, "the notes session is killed");
+    }
+
+    #[test]
+    fn notes_wait_longer_than_a_cleanup() {
+        let (dir, program) = installed();
+        let late = Step::Late(Duration::from_millis(400), vec![result("## Summary\nlate")]);
+        let launcher = FakeLauncher::with(vec![Script {
+            steps: vec![late],
+            ..Script::default()
+        }]);
+        let claude = backend(&dir, &program, &launcher, Duration::from_millis(100));
+        assert_eq!(
+            claude.notes("P", "x").unwrap(),
+            "## Summary\nlate",
+            "waited past the cleanup timeout"
+        );
+    }
+
+    #[test]
+    fn failed_notes_drop_the_session() {
+        let (dir, program) = installed();
+        let launcher = FakeLauncher::with(vec![
+            Script {
+                steps: vec![
+                    Step::Say(vec![
+                        r#"{"type":"result","subtype":"success","is_error":true,"result":"overloaded"}"#
+                            .to_string(),
+                    ]),
+                    answers("kept"),
+                ],
+                ..Script::default()
+            },
+            Script {
+                steps: vec![answers("again")],
+                ..Script::default()
+            },
+        ]);
+        let claude = backend(&dir, &program, &launcher, LONG);
+        assert!(claude.notes("P", "x").is_err(), "failed");
+        assert_eq!(launcher.kills(), 1, "the live session is killed");
+        assert_eq!(claude.notes("P", "x").unwrap(), "again", "a fresh session");
+        assert_eq!(launcher.spawns().len(), 2, "restarted");
     }
 }

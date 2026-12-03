@@ -787,7 +787,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
     initialSettings: { ...makeDefaultSettings(), summaries: true },
     initialLibrary: [
       {
-        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a', raw: false },
+        entry: { id: '20261101-100000', title: '2026-11-01 10:00:00', summary: 'Old recording', audio: 'audio.m4a', raw: false, kind: 'dictation', notes: null },
         transcript: 'Old text.',
       },
     ],
@@ -816,7 +816,7 @@ test('rebinds cleanly to a restarted server with lower revision and libraryRevis
       initialSettings: { ...makeDefaultSettings(), summaries: false },
       initialLibrary: [
         {
-          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a', raw: false },
+          entry: { id: '20261122-090000', title: '2026-11-22 09:00:00', summary: 'Fresh recording', audio: 'audio.m4a', raw: false, kind: 'dictation', notes: null },
           transcript: 'Fresh text.',
         },
       ],
@@ -2347,6 +2347,8 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
     summary: 'Library clipboard test',
     audio: 'audio.m4a',
     raw: false,
+    kind: 'dictation',
+    notes: null,
   };
   const server = await startStandInServer({
     distDir: testDistDir,
@@ -2414,8 +2416,8 @@ test('libraryCopy writes via library_get in click gesture, reports success only 
 test('web library: search sends a query, rename goes to the server, Export downloads Markdown, and Reveal and the player are not offered', async ({
   page,
 }) => {
-  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a', raw: false };
-  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null, raw: false };
+  const entry: LibraryEntry = { id: '20261122-110000', title: '2026-11-22 11:00:00', summary: 'Board: notes.', audio: 'audio.m4a', raw: false, kind: 'dictation', notes: null };
+  const other: LibraryEntry = { id: '20261122-100000', title: '2026-11-22 10:00:00', summary: 'Standup', audio: null, raw: false, kind: 'dictation', notes: null };
   const server = await startStandInServer({
     distDir: testDistDir,
     initialLibrary: [
@@ -2749,7 +2751,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     modelFolder: '/mac/custom/models',
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
-    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false,
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -3449,7 +3451,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-a/models',
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
-    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
+    copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false,
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3466,7 +3468,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     modelFolder: '/server-b/models',
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
-    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama',
+    copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false,
   };
 
   let releaseStaleEntryA: (() => void) | null = null;
@@ -3479,7 +3481,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsA,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a', raw: false },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server A', audio: 'audio.m4a', raw: false, kind: 'dictation', notes: null },
         transcript: 'Transcript from Server A.',
       },
     ],
@@ -3490,7 +3492,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     initialSettings: settingsB,
     initialLibrary: [
       {
-        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a', raw: false },
+        entry: { id: sharedEntryId, title: '2026-11-22 10:00:00', summary: 'Summary from Server B', audio: 'audio.m4a', raw: false, kind: 'dictation', notes: null },
         transcript: 'Transcript from Server B.',
       },
     ],

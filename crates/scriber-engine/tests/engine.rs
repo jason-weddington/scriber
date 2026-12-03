@@ -787,6 +787,8 @@ mod tests {
                 // The fake encoder writes no m4a, and the encode removed the wav.
                 audio: None,
                 raw: false,
+                kind: scriber_engine::EntryKind::Dictation,
+                notes: None,
             }],
             "the summary"
         );
@@ -1606,6 +1608,7 @@ mod tests {
                 trash: crate::common::test_trash,
                 paster: Arc::new(scriber_engine::NoPaster),
                 claude: Arc::new(scriber_engine::NoLauncher),
+                system_audio: None,
             },
             Arc::new(move |ev| {
                 if let Event::State(s) = ev
@@ -2578,6 +2581,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2648,6 +2652,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
@@ -2722,6 +2727,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2763,6 +2769,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2794,6 +2801,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         let kept = Settings {
             summaries: false,
@@ -2829,6 +2837,7 @@ mod tests {
                 paste_into_app: false,
                 paste_permission: false,
                 cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                meeting_consent: false,
             })
             .unwrap();
         let back = engine
@@ -2852,6 +2861,7 @@ mod tests {
                 paste_into_app: false,
                 paste_permission: false,
                 cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                meeting_consent: false,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2895,6 +2905,7 @@ mod tests {
                 paste_into_app: false,
                 paste_permission: false,
                 cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                meeting_consent: false,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -3301,6 +3312,7 @@ mod tests {
                 paste_into_app: false,
                 paste_permission: false,
                 cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                meeting_consent: false,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3438,6 +3450,7 @@ mod tests {
             paste_into_app: false,
             paste_permission: false,
             cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+            meeting_consent: false,
         }
     }
 
@@ -5086,6 +5099,7 @@ mod tests {
                 trash: crate::common::test_trash,
                 paster: Arc::new(scriber_engine::NoPaster),
                 claude: Arc::new(scriber_engine::NoLauncher),
+                system_audio: None,
             },
             events_cb,
         );
@@ -6566,6 +6580,7 @@ mod tests {
                     paste_into_app: true,
                     paste_permission: true,
                     cleanup_backend: scriber_engine::CleanupBackend::Ollama,
+                    meeting_consent: false,
                     ..off.clone()
                 })
                 .unwrap();
@@ -6770,6 +6785,7 @@ mod tests {
             assert!(fakes.warmer.seen().is_empty(), "Ollama is not warmed");
             let local = Settings {
                 cleanup_backend: CleanupBackend::Ollama,
+                meeting_consent: false,
                 ..engine.settings()
             };
             let answered = engine.set_settings(local).unwrap();
@@ -6832,6 +6848,187 @@ mod tests {
             let _report = engine.shutdown();
             assert!(fakes.claude.spawns().is_empty(), "never started");
             assert_eq!(engine.settings().cleanup_backend, CleanupBackend::Ollama);
+        }
+    }
+
+    /// Meetings: the system audio as a second track, and the notes from
+    /// whichever cleanup backend the settings choose.
+    mod meeting {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use scriber_core::meeting::{NOTES_FILE, NOTES_WRITTEN, PROMPT};
+        use scriber_core::model::EntryState;
+        use scriber_engine::{
+            Action, ClaudeSource, DictationError, Engine, EngineConfig, EngineError, EntryKind,
+            Event, OTHERS_LEVEL_EVENT, OllamaCloudConfig, Snapshot, others_level_sink,
+        };
+        use serde_json::{Value, json};
+        use tempfile::TempDir;
+
+        use super::{CloudStub, chat_reply, library_config, write};
+        use crate::common::{FakeCleaner, FakeRecorder, Fakes, until};
+
+        fn fakes(reply: Result<&str, &str>) -> Fakes {
+            let cleaner = FakeCleaner::default();
+            *cleaner.reply.lock().unwrap() = reply.map(str::to_string).map_err(str::to_string);
+            Fakes {
+                cleaner,
+                system: Some(FakeRecorder::default()),
+                ..Fakes::default()
+            }
+        }
+
+        /// Records a meeting through to its notes' outcome.
+        fn meet(engine: &Engine, rx: &std::sync::mpsc::Receiver<Event>) -> Snapshot {
+            let _ready = engine.act(Action::New, "").unwrap();
+            let started = engine.act(Action::RecordMeeting, "").unwrap();
+            assert!(started.meeting, "a meeting");
+            let _done = engine.act(Action::Done, "").unwrap();
+            until(rx, |s| {
+                s.entry_status
+                    .as_ref()
+                    .is_some_and(|e| e.state != EntryState::Working)
+            })
+            .unwrap()
+        }
+
+        fn notes(dir: &TempDir, id: &str) -> String {
+            std::fs::read_to_string(dir.path().join("library").join(id).join(NOTES_FILE)).unwrap()
+        }
+
+        #[test]
+        fn a_meeting_hears_both_tracks_and_writes_notes_with_ollama() {
+            let dir = TempDir::new().unwrap();
+            let fakes = fakes(Ok("## Summary\nWe met."));
+            let system = fakes.system.clone().unwrap();
+            let (engine, rx) = fakes.open(library_config(&dir));
+            let _ready = engine.act(Action::New, "").unwrap();
+            let _started = engine.act(Action::RecordMeeting, "").unwrap();
+            assert_eq!(system.starts.load(Ordering::SeqCst), 1, "system audio on");
+            system.close_at_silence(scriber_engine::Captured {
+                samples: vec![0.5; 16_000],
+                channels: 1,
+                sample_rate: 16_000,
+            });
+            let _split = until(&rx, |s| s.segments == 1).unwrap();
+            let _done = engine.act(Action::Done, "").unwrap();
+            let s = until(&rx, |s| {
+                s.entry_status
+                    .as_ref()
+                    .is_some_and(|e| e.state != EntryState::Working)
+            })
+            .unwrap();
+            assert_eq!(system.stops.load(Ordering::SeqCst), 1, "system audio off");
+            let entry = s.entry_status.unwrap();
+            assert_eq!(
+                (entry.state, entry.text.as_str()),
+                (EntryState::Done, NOTES_WRITTEN),
+                "written"
+            );
+            let id = s.archived.unwrap();
+            assert_eq!(notes(&dir, &id), "## Summary\nWe met.\n", "notes.md");
+            assert_eq!(
+                s.text, "You: hello world\n\nOthers: hello world hello world",
+                "labelled turns"
+            );
+            let listed = engine.library();
+            assert_eq!(listed[0].kind, EntryKind::Meeting, "a meeting");
+            let requests = fakes.cleaner.requests.lock().unwrap().clone();
+            assert_eq!(
+                requests,
+                std::slice::from_ref(&s.text),
+                "the transcript asked about"
+            );
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn notes_from_claude() {
+            let dir = TempDir::new().unwrap();
+            write(&dir, "settings.json", br#"{"cleanup_backend":"claude"}"#);
+            write(&dir, "bin/claude", b"#!/bin/sh\n");
+            let fakes = fakes(Ok("not used"));
+            *fakes.claude.reply.lock().unwrap() = "## Summary\nFrom Claude.".to_string();
+            let (engine, rx) = fakes.open(EngineConfig {
+                claude: ClaudeSource::Path(dir.path().join("bin/claude")),
+                ..library_config(&dir)
+            });
+            let s = meet(&engine, &rx);
+            assert_eq!(
+                notes(&dir, &s.archived.unwrap()),
+                "## Summary\nFrom Claude.\n",
+                "Claude's"
+            );
+            assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 0, "not Ollama");
+            let spawns = fakes.claude.spawns();
+            assert_eq!(
+                spawns.last().unwrap().args.last().map(String::as_str),
+                Some(PROMPT),
+                "the notes prompt"
+            );
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn notes_from_ollama_cloud() {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
+            );
+            let stub = CloudStub::start(vec![chat_reply("## Summary\nFrom the cloud.")], None);
+            let fakes = fakes(Ok("not used"));
+            let (engine, rx) = fakes.open(EngineConfig {
+                ollama_cloud: Some(OllamaCloudConfig {
+                    url: stub.url.clone(),
+                    api_key: Some("synthetic-notes-key".to_string()),
+                }),
+                ..library_config(&dir)
+            });
+            let s = meet(&engine, &rx);
+            assert_eq!(
+                notes(&dir, &s.archived.unwrap()),
+                "## Summary\nFrom the cloud.\n",
+                "the cloud's"
+            );
+            assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 0, "not local");
+            let body: &Value = &stub.captured.lock().unwrap()[0].body;
+            assert_eq!(
+                body.get("model"),
+                Some(&json!("gemma4:31b")),
+                "the bare tag"
+            );
+            assert_eq!(
+                body.pointer("/options/num_ctx"),
+                Some(&json!(32_768)),
+                "a long context"
+            );
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn an_engine_without_system_audio_refuses_meetings() {
+            let dir = TempDir::new().unwrap();
+            let (engine, _rx) = Fakes::default().open(library_config(&dir));
+            let _ready = engine.act(Action::New, "").unwrap();
+            assert_eq!(
+                engine.act(Action::RecordMeeting, ""),
+                Err(EngineError::Refused(DictationError::NoMeetings)),
+                "refused"
+            );
+            let _report = engine.shutdown();
+        }
+
+        #[test]
+        fn the_others_level_has_its_own_event() {
+            assert_eq!(OTHERS_LEVEL_EVENT, "dictation-others-level", "pinned");
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = Arc::clone(&seen);
+            let sink = others_level_sink(Arc::new(move |e| into.lock().unwrap().push(e)));
+            sink(0.5);
+            assert_eq!(*seen.lock().unwrap(), [Event::OthersLevel(0.5)], "reported");
         }
     }
 }

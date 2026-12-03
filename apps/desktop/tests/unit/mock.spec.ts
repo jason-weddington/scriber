@@ -6,6 +6,12 @@ import { expect, test } from '@playwright/test';
 import { DEFAULT_PAUSE_SHORTCUT, DEFAULT_TOGGLE_SHORTCUT, LEGAL } from '../../src/lib/format';
 import {
   ACCESSIBILITY_PANE,
+  AUDIO_CAPTURE_PANE,
+  MEETING_SPLIT_MS,
+  meetingTranscript,
+  MOCK_NOTES,
+  notesFailed,
+  othersNotCaptured,
   COPIED,
   DEFAULT_LEARNED_VOCABULARY,
   DEFAULT_MODEL_FOLDER,
@@ -137,6 +143,10 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   removeTerm: 'remove the term',
   promoteTerm: 'move the term to the vocabulary',
   openAccessibility: 'open System Settings',
+  recordMeeting: 'record a meeting',
+  writeNotes: 'write the notes',
+  copyNotes: 'copy the notes',
+  openAudioCapture: 'open System Settings',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */
@@ -294,9 +304,9 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
     const fresh = await new Mock('').settingsGet();
     expect([fresh.pasteIntoApp, fresh.pastePermission], 'off, not granted').toEqual([false, false]);
     const granted = new Mock('?pasteIntoApp=on&pastePermission=granted');
-    expect(await granted.settingsGet()).toMatchObject({ pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama' });
+    expect(await granted.settingsGet()).toMatchObject({ pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama', meetingConsent: false });
     const mock = new Mock('');
-    const on = await mock.settingsSet({ ...(await mock.settingsGet()), pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama' });
+    const on = await mock.settingsSet({ ...(await mock.settingsGet()), pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama', meetingConsent: false });
     expect([on.pasteIntoApp, on.pastePermission], 'saved; the client cannot grant it').toEqual([true, false]);
     expect(mock.handle.pasteRequests, 'turning it on asks macOS').toBe(1);
     await mock.settingsSet({ ...on, summaries: false });
@@ -335,10 +345,10 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
       ['libraryEntry', entry],
       ['settings', settings],
     ] as const) {
-      const allowedTypes = types([shapes[name] ?? {}]);
+      const allowedTypes = types(name === 'libraryEntry' ? [shapes.libraryEntry ?? {}, shapes.libraryEntryDictation ?? {}] : [shapes[name] ?? {}]);
       expect(Object.keys(value ?? {}).sort(), `${name} keys`).toEqual([...allowedTypes.keys()].sort());
       for (const [k, v] of Object.entries(value ?? {})) {
-        expect(allowedTypes.get(k)?.has(typeof v), `${name} ${k}`).toBe(true);
+        expect(allowedTypes.get(k)?.has(v === null ? 'null' : typeof v), `${name} ${k}`).toBe(true);
       }
     }
   });
@@ -569,6 +579,8 @@ test('titles are local time, zero-padded', () => {
     summary: 'Preloaded recording number 2.',
     audio: 'audio.wav',
     raw: false,
+    kind: 'dictation',
+    notes: null,
     transcript: 'This is preloaded recording number 2.',
   });
 });
@@ -663,8 +675,8 @@ test('summaries off, or Ollama down, keep the excerpt; nothing is archived from 
 
 test('settings round-trip, and the library calls fail on request', async () => {
   const mock = new Mock('?libraryOpen=0&summaries=off');
-  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' })).toEqual({
+  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: '/x/terms.txt',
@@ -676,9 +688,9 @@ test('settings round-trip, and the library calls fail on request', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama'
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false
   });
-  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
+  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
   await expect(mock.libraryGet('../segments')).rejects.toThrow(NOT_IN_LIBRARY);
   for (const call of ['library_list', 'library_get', 'library_copy', 'settings_get', 'settings_set'] as const) {
     const failing = new Mock(`?fail=${call}&library=1`);
@@ -687,7 +699,7 @@ test('settings round-trip, and the library calls fail on request', async () => {
       library_get: () => failing.libraryGet('20261026-090000'),
       library_copy: () => failing.libraryCopy('20261026-090000'),
       settings_get: () => failing.settingsGet(),
-      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' }),
+      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false }),
     }[call];
     await expect(attempt(), call).rejects.toThrow(`Mock failure: ${call}`);
   }
@@ -704,16 +716,16 @@ test('the copy sound starts on, and ?copySound=off turns it off', async () => {
   expect((await new Mock('?copySound=off').settingsGet()).copySound, '?copySound=off').toBe(false);
   // A plain bool, like cleanup: settings_set carries it through as sent.
   const mock = new Mock('');
-  expect((await mock.settingsSet({ ...(await mock.settingsGet()), copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' })).copySound).toBe(false);
+  expect((await mock.settingsSet({ ...(await mock.settingsGet()), copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).copySound).toBe(false);
   expect(mock.handle.saved.map((s) => s.copySound), 'saved as sent').toEqual([false]);
 });
 
 test('the vocabulary file is kept like the engine keeps it', async () => {
   const mock = new Mock('');
   expect((await mock.settingsGet()).vocabulary, 'the default, as a path').toBe(MOCK_VOCABULARY);
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
-  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' })).toEqual({
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
+  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: MOCK_VOCABULARY,
@@ -725,10 +737,10 @@ test('the vocabulary file is kept like the engine keeps it', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama'
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false
   });
   // Stored as '': a later '' keeps the default rather than an old path.
-  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' })).vocabulary).toBe(MOCK_VOCABULARY);
+  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).vocabulary).toBe(MOCK_VOCABULARY);
   expect(mock.handle.saved.map((s) => s.vocabulary), 'saved as sent').toEqual(['/x/terms.txt', '', MOCK_VOCABULARY, '']);
 });
 
@@ -863,7 +875,7 @@ test('the model folder panel picks ?picked=, a default, or nothing, and fails on
 test('opening the vocabulary file records the resolved path, or fails like the engine', async () => {
   const mock = new Mock('');
   await mock.vocabularyOpen();
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' });
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
   await mock.vocabularyOpen();
   expect(mock.handle.opened).toEqual([MOCK_VOCABULARY, '/x/terms.txt']);
   const failing = new Mock('?fail=vocabulary_open');
@@ -877,7 +889,7 @@ test('the models are kept like the engine keeps them', async () => {
   expect([got.summaryModel, got.cleanupModel], 'the defaults, by name').toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
   expect((await new Mock('?summaryModel=llama3:70b').settingsGet()).summaryModel).toBe('llama3:70b');
   expect((await new Mock('?cleanupModel=llama3:70b').settingsGet()).cleanupModel).toBe('llama3:70b');
-  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' as const };
+  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' as const, meetingConsent: false };
   await mock.settingsSet({ ...base, summaryModel: 'gemma3:4b', cleanupModel: 'llama3:8b' });
   const kept = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
   expect([kept.summaryModel, kept.cleanupModel], "'' keeps them").toEqual(['gemma3:4b', 'llama3:8b']);
@@ -1646,9 +1658,9 @@ test.describe('the automatic clearing like the core', () => {
   test('expiredIds: a second past the cutoff goes; exactly at it, and a bad title, stay', () => {
     const now = new Date(2026, 9, 26, 14, 3, 9);
     const entries = [
-      { id: 'a', title: '2026-09-26 14:03:09', summary: '', audio: null, raw: false },
-      { id: 'b', title: '2026-09-26 14:03:08', summary: '', audio: null, raw: false },
-      { id: 'c', title: 'not a moment', summary: '', audio: null, raw: false },
+      { id: 'a', title: '2026-09-26 14:03:09', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
+      { id: 'b', title: '2026-09-26 14:03:08', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
+      { id: 'c', title: 'not a moment', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
     ];
     expect(expiredIds(entries, now, 30)).toEqual(['b']);
     expect(expiredIds(entries, now, 90)).toEqual([]);
@@ -1709,5 +1721,26 @@ test('the cleanup backend is the local model unless Claude is chosen, and round-
   const mock = new Mock('');
   expect((await mock.settingsSet({ ...(await mock.settingsGet()), cleanupBackend: 'claude' })).cleanupBackend).toBe('claude');
   expect((await mock.settingsGet()).cleanupBackend, 'saved').toBe('claude');
-  expect((await mock.settingsSet({ ...(await mock.settingsGet()), cleanupBackend: 'ollama' })).cleanupBackend).toBe('ollama');
+  expect((await mock.settingsSet({ ...(await mock.settingsGet()), cleanupBackend: 'ollama', meetingConsent: false })).cleanupBackend).toBe('ollama');
+});
+
+test('a meeting merges its tracks into turns and speaks the core sentences', () => {
+  expect(
+    meetingTranscript([
+      { track: 'Others', startMs: 3000, text: ' see you ' },
+      { track: 'You', startMs: 0, text: 'hello' },
+      { track: 'Others', startMs: 0, text: 'hi' },
+      { track: 'Others', startMs: 1000, text: '  ' },
+      { track: 'Others', startMs: 2000, text: 'there' },
+      { track: 'You', startMs: 4000, text: 'bye' },
+      { track: 'You', startMs: 5000, text: null },
+    ]),
+    'the core test: a tie goes to you, empty parts dropped, a track joined',
+  ).toBe('You: hello\n\nOthers: hi there see you\n\nYou: bye');
+  expect(meetingTranscript([])).toBe('');
+  expect(othersNotCaptured('no output device')).toBe("Others' voices are not being captured: no output device. Only your microphone is recording.");
+  expect(notesFailed('timed out')).toBe('Could not write the notes: timed out. Notes need the local AI (Ollama) or Claude; the transcript is saved.');
+  expect(AUDIO_CAPTURE_PANE).toBe('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  expect(MEETING_SPLIT_MS).toBe(1000);
+  expect(MOCK_NOTES.startsWith('## Summary\n'), 'notes the core accepts').toBe(true);
 });

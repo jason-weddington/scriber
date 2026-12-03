@@ -877,7 +877,8 @@ fn serialize_event<T: Serialize>(event: &str, payload: T) -> String {
 
 /// Formats `hub_event` if it passes the bootstrap filter: discards levels at or
 /// before `boundary_seq` and snapshots strictly older than `bootstrap_revision`,
-/// preserving equal revisions and newer snapshots.
+/// preserving equal revisions and newer snapshots. A system-audio level is
+/// never sent: a web client records no meetings.
 pub(crate) fn format_filtered_event(
     hub_event: &HubEvent,
     boundary_seq: u64,
@@ -898,6 +899,7 @@ pub(crate) fn format_filtered_event(
                 Some(serialize_event(DICTATION_EVENT, snapshot))
             }
         }
+        Event::OthersLevel(_) => None,
     }
 }
 
@@ -914,8 +916,9 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 }
 
 /// Whether `action` acts on the host's own desktop (a file the host's user
-/// chose, the host's Finder, the host's System Settings), so a web client is refused it: it would write
-/// to or show something on the server's machine, not the browser's.
+/// chose, the host's Finder, the host's System Settings, the host's clipboard
+/// or the host's system audio), so a web client is refused it: it would write
+/// to, show or record something on the server's machine, not the browser's.
 pub(crate) fn host_only(action: Action) -> bool {
     match action {
         Action::ExportEntry
@@ -925,7 +928,10 @@ pub(crate) fn host_only(action: Action) -> bool {
         | Action::AddTerm
         | Action::RemoveTerm
         | Action::PromoteTerm
-        | Action::OpenAccessibility => true,
+        | Action::OpenAccessibility
+        | Action::RecordMeeting
+        | Action::CopyNotes
+        | Action::OpenAudioCapture => true,
         Action::New
         | Action::Record
         | Action::Pause
@@ -946,7 +952,8 @@ pub(crate) fn host_only(action: Action) -> bool {
         | Action::EditEntry
         | Action::CleanEntry
         | Action::TranscribeEntry
-        | Action::ShowChanges => false,
+        | Action::ShowChanges
+        | Action::WriteNotes => false,
     }
 }
 
@@ -981,6 +988,10 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::RemoveTerm => "removeTerm",
         Action::PromoteTerm => "promoteTerm",
         Action::OpenAccessibility => "openAccessibility",
+        Action::RecordMeeting => "recordMeeting",
+        Action::WriteNotes => "writeNotes",
+        Action::CopyNotes => "copyNotes",
+        Action::OpenAudioCapture => "openAudioCapture",
     }
 }
 

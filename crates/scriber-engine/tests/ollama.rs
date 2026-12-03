@@ -11,9 +11,10 @@ mod tests {
 
     use scriber_core::cleanup;
     use scriber_engine::{
-        CLEANUP_TIMEOUT, Cleaner as _, KEEP_ALIVE, KEEP_WARM_INTERVAL, OLLAMA_CLOUD_PREFIX,
-        OLLAMA_CLOUD_URL, Ollama, RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, Summarizer as _,
-        TAGS_TIMEOUT, WARM_TIMEOUT, Warmer as _, installed_models, installed_models_with_auth,
+        CLEANUP_TIMEOUT, Cleaner as _, KEEP_ALIVE, KEEP_WARM_INTERVAL, NOTES_CONTEXT,
+        NOTES_TIMEOUT, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama, RELEASE_TIMEOUT,
+        SUMMARY_TIMEOUT, SYSTEM_PROMPT, Summarizer as _, TAGS_TIMEOUT, WARM_TIMEOUT, Warmer as _,
+        installed_models, installed_models_with_auth,
     };
     use serde_json::{Value, json};
 
@@ -293,6 +294,67 @@ mod tests {
                 ],
             }),
             "the body"
+        );
+    }
+
+    #[test]
+    fn notes_ask_for_a_long_context_and_answer_the_text() {
+        assert_eq!(NOTES_TIMEOUT, Duration::from_secs(600), "notes timeout");
+        assert_eq!(NOTES_CONTEXT, 32_768, "notes context");
+        let (base, rx) = serve(&reply("## Summary\nWe met."));
+        let notes = Ollama::with_timeout(&base, "m", CLEANUP_TIMEOUT)
+            .notes("", "S", "You: hi")
+            .unwrap();
+        assert_eq!(notes, "## Summary\nWe met.", "the content as it is");
+        let (line, body) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(line, "POST /api/chat HTTP/1.1", "the request line");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "m",
+                "stream": false,
+                "think": false,
+                "keep_alive": "10m",
+                "options": {"num_ctx": 32_768},
+                "messages": [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": "You: hi"},
+                ],
+            }),
+            "the body"
+        );
+    }
+
+    #[test]
+    fn notes_wait_longer_than_the_configured_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answer = reply("## Summary\nlate");
+        let _server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                let _read = reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            thread::sleep(Duration::from_millis(600));
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        let ollama = Ollama::with_timeout(&base, "m", Duration::from_millis(200));
+        assert_eq!(
+            ollama.notes("", "S", "x").unwrap(),
+            "## Summary\nlate",
+            "waited"
         );
     }
 

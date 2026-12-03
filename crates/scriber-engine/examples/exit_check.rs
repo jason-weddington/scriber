@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let left = WARM_UP.saturating_sub(started.elapsed());
         match rx.recv_timeout(left) {
             Ok(Event::State(s)) => break s,
-            Ok(Event::Level(_)) => {}
+            Ok(Event::Level(_) | Event::OthersLevel(_)) => {}
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                 return Err("exit_check: warm-up did not report within 300 s".into());
             }

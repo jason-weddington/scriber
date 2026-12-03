@@ -602,12 +602,19 @@ impl Summarizer for FakeSummarizer {
 
 /// Answers scripted replies in turn (the request's transcript, unchanged,
 /// when none is left) and records every `(system, request)` it is given.
+/// Notes answer from `notes_answers` in turn ([`NOTES`] when none is left)
+/// and record every `(model, system, transcript)` in `notes_calls`.
 #[derive(Default)]
 pub(crate) struct FakeCleaner {
     pub(crate) answers: RefCell<VecDeque<Result<String, String>>>,
     pub(crate) calls: RefCell<Vec<(String, String)>>,
     pub(crate) models: RefCell<Vec<String>>,
+    pub(crate) notes_answers: RefCell<VecDeque<Result<String, String>>>,
+    pub(crate) notes_calls: RefCell<Vec<(String, String, String)>>,
 }
+
+/// The fake cleaner's notes when no answer is scripted.
+pub(crate) const NOTES: &str = "## Summary\nWe met.\n\n## Decisions\n- None.\n";
 
 impl Cleaner for FakeCleaner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
@@ -632,6 +639,19 @@ impl Cleaner for FakeCleaner {
                 }
                 cleanup::Reply::new(answer)
             })
+            .map_err(PortError)
+    }
+
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError> {
+        self.notes_calls.borrow_mut().push((
+            model.to_string(),
+            system.to_string(),
+            transcript.to_string(),
+        ));
+        self.notes_answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Ok(NOTES.to_string()))
             .map_err(PortError)
     }
 }
@@ -674,6 +694,8 @@ pub(crate) struct World {
     pub(crate) summarizer: FakeSummarizer,
     pub(crate) cleaner: FakeCleaner,
     pub(crate) lexicon: FakeLexicon,
+    /// The system audio, a meeting's second track.
+    pub(crate) system: FakeRecorder,
     /// Every progress report a job made through [`World::run`].
     pub(crate) progress: RefCell<Vec<u64>>,
 }
@@ -707,6 +729,11 @@ impl World {
     /// [`Self::library_ports`] with the cleanup model.
     pub(crate) fn library_cleaner_ports(&self) -> Ports<'_> {
         self.library_ports().with_cleaner(&self.cleaner)
+    }
+
+    /// [`Self::library_cleaner_ports`] with the system audio, for meetings.
+    pub(crate) fn meeting_ports(&self) -> Ports<'_> {
+        self.library_cleaner_ports().with_system_audio(&self.system)
     }
 
     /// [`Self::library_cleaner_ports`] with the word list.
