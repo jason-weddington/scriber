@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.18.2 - 2026-12-03
+#### Bug Fixes
+- Drop trailing phantom phrases whose only loud audio is 100 ms boundary bleed from preceding speech - (5e4743b) - vortac-dispatch
+
+- - -
+
 ## v0.18.1 - 2026-12-03
 #### Bug Fixes
 - Configure native-tls platform roots in Ollama ureq client and catch job panics in Engine - (423ca3d) - vortac-dispatch
