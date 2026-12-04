@@ -4,6 +4,7 @@
 examine_globs = [
     "crates/scriber-core/src/**/*.rs",
     "crates/scriber-engine/src/**/*.rs",
+    "crates/scriber-mcp/src/**/*.rs",
     "crates/scriber-server/src/**/*.rs",
 ]
 # The engine's cpal and whisper.cpp adapters need a microphone and a speech
@@ -15,7 +16,10 @@ examine_globs = [
 # so tests use a scripted stand-in (Adapters::claude); claude.rs holds the rules.
 # The system audio (a Core Audio process tap through cpal) needs the Mac's audio
 # server and its permission, so tests inject a fake (Adapters::system_audio).
-# Server test modules live under src/tests* and are excluded from production mutation scope.
+# scriber-mcp's main.rs opens the real engine (microphone, Whisper) on the
+# process's stdio; everything it calls is in the crate's other modules, tested
+# in process with a fake engine.
+# Server and MCP test modules live under src/tests* and are excluded from production mutation scope.
 exclude_globs = [
     "crates/scriber-engine/src/claude_proc.rs",
     "crates/scriber-engine/src/device.rs",
@@ -23,6 +27,9 @@ exclude_globs = [
     "crates/scriber-engine/src/system_audio.rs",
     "crates/scriber-engine/src/trash.rs",
     "crates/scriber-engine/src/whisper.rs",
+    "crates/scriber-mcp/src/main.rs",
+    "crates/scriber-mcp/src/tests.rs",
+    "crates/scriber-mcp/src/tests/**/*.rs",
     "crates/scriber-server/src/tests.rs",
     "crates/scriber-server/src/tests/**/*.rs",
 ]

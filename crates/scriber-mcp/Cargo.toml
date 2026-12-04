@@ -1,0 +1,20 @@
+[package]
+name = "scriber-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Scriber as a Model Context Protocol server over stdio: dictate from the Mac's microphone and read the Scriber app's library from Claude Code, Kiro CLI and other MCP clients."
+publish = false
+
+[dependencies]
+scriber-core = { path = "../scriber-core" }
+scriber-engine = { path = "../scriber-engine" }
+
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

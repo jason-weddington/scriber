@@ -1204,6 +1204,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "scriber-mcp"
+version = "0.18.0"
+dependencies = [
+ "scriber-core",
+ "scriber-engine",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "scriber-server"
 version = "0.18.0"
 dependencies = [

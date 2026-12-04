@@ -18,7 +18,7 @@ mode=${1:?usage: gate.sh pre-commit|pre-push|full|release}
 case "$mode" in pre-commit|pre-push|full|release) ;; *) echo "unknown mode: $mode" >&2; exit 2 ;; esac
 
 # Coverage floors. RATCHET UP as coverage climbs, never down.
-# Rust: line coverage of the core, engine and server, at least 98.
+# Rust: line coverage of the core, engine, MCP server and web server, at least 98.
 RUST_COVERAGE_FLOOR=100
 # Frontend: line coverage of src/ (unit + e2e; the mock is excluded, see
 # apps/desktop/tests/coverage/options.ts), whole-number percent.
@@ -93,10 +93,11 @@ step unit-tests in_app pnpm exec playwright test --project unit
 # Measures afresh (cargo llvm-cov cleans its old profiles first), so a gate can
 # never pass on coverage data left by an earlier commit.
 # The engine's cpal and whisper.cpp adapters (and its smoke example) need a
-# microphone and a speech model the gate never has, so they are not measured;
-# every other file in the core, engine and server is held to the floor.
+# microphone and a speech model the gate never has, so they are not measured,
+# nor is scriber-mcp's main.rs (it opens the real engine on the real stdio);
+# every other file in the core, engine, MCP server and web server is held to the floor.
 step coverage cargo llvm-cov nextest --workspace --locked \
-  --ignore-filename-regex 'crates/scriber-engine/(src/(claude_proc|device|keystroke|system_audio|trash|whisper)\.rs|examples/)' \
+  --ignore-filename-regex 'crates/scriber-engine/(src/(claude_proc|device|keystroke|system_audio|trash|whisper)\.rs|examples/)|crates/scriber-mcp/src/main\.rs' \
   --fail-under-lines "$RUST_COVERAGE_FLOOR"
 # nextest does not run doctests; without this they silently never run.
 step doctests cargo test --doc --workspace --locked
