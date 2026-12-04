@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Cursor, Read, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -167,6 +167,10 @@ impl Encoder for FakeEncoder {
     fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
         Ok(())
     }
+
+    fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// Deterministic summarizer.
@@ -191,6 +195,10 @@ impl Cleaner for FakeCleaner {
         _request: &str,
     ) -> Result<cleanup::Reply, PortError> {
         Ok(cleanup::Reply::new(String::new()))
+    }
+
+    fn notes(&self, _model: &str, _system: &str, _transcript: &str) -> Result<String, PortError> {
+        Ok("## Summary\nServer notes.\n".to_string())
     }
 }
 
@@ -244,6 +252,7 @@ impl FakeEngineBundle {
             move |level| {
                 recorder.with_level(level);
                 Adapters {
+                    system_audio: None,
                     recorder: Box::new(recorder),
                     transcriber: Box::new(transcriber),
                     downloader: Box::new(downloader),
@@ -252,11 +261,24 @@ impl FakeEngineBundle {
                     summarizer: Box::new(FakeSummarizer),
                     cleaner: Box::new(FakeCleaner),
                     warmer: Arc::new(FakeWarmer),
+                    trash: test_trash,
+                    paster: Arc::new(scriber_engine::NoPaster),
+                    claude: Arc::new(scriber_engine::NoLauncher),
                 }
             },
             events,
         )
     }
+}
+
+/// A stand-in for the user's Trash: moves `path` into `Trash/` in the
+/// data folder, so the real Trash is never touched.
+pub(crate) fn test_trash(path: &Path) -> Result<(), PortError> {
+    let (Some(name), Some(root)) = (path.file_name(), path.parent().and_then(Path::parent)) else {
+        return Err(PortError("not in a folder".to_string()));
+    };
+    std::fs::create_dir_all(root.join("Trash")).map_err(|e| PortError(e.to_string()))?;
+    std::fs::rename(path, root.join("Trash").join(name)).map_err(|e| PortError(e.to_string()))
 }
 
 /// Loopback HTTP server answering one `GET /api/tags` request, optionally

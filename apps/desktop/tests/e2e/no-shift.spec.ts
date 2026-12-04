@@ -178,12 +178,87 @@ for (const colorScheme of ['light', 'dark'] as const) {
         test('entry copy failure', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page, { fail: 'library_copy', library: '1' });
-          await page.locator('#library li').first().getByRole('button').click();
+          await page.locator('#library li').first().getByRole('button').first().click();
           await expectNoShift(page, page.locator('#entry-transcript'), async () => {
             await press(page, 'Copy');
             await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_copy');
           });
           await rowHeight(page);
+        });
+
+        test('entry rename field and its refusal', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await expectNoShift(page, page.locator('.entry-actions'), async () => {
+              await page.getByRole('main').getByRole('button', { name: 'Rename' }).click();
+              await expect(page.getByRole('textbox', { name: 'Name' })).toBeFocused();
+            });
+            await expectNoShift(page, page.getByRole('textbox', { name: 'Name' }), async () => {
+              await page.getByRole('textbox', { name: 'Name' }).fill(' ');
+              await page.getByRole('textbox', { name: 'Name' }).press('Enter');
+              await expect(page.getByRole('main').getByRole('alert')).toHaveText('A recording needs a name.');
+            });
+          });
+          await rowHeight(page);
+        });
+
+        test('entry audio played and moved', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expect(page.locator('.player-time')).toHaveText('0:00 / 0:03');
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await expectNoShift(page, page.locator('.player-position'), async () => {
+              await page.getByRole('button', { name: 'Play recording' }).click();
+              await expect(page.getByRole('button', { name: 'Pause recording' })).toBeVisible();
+              await page.getByRole('slider', { name: 'Playback position' }).fill('2500');
+              await expect(page.locator('.player-time')).toHaveText(/^0:0[23] \/ 0:03$/);
+              await page.getByRole('button', { name: 'Pause recording' }).click();
+              await expect(page.getByRole('button', { name: 'Play recording' })).toBeVisible();
+            });
+          });
+          await rowHeight(page);
+        });
+
+        test('entry audio that cannot be played', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1', audio: 'broken', hold: 'library_get' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('.player'), async () => {
+            await expect(page.getByRole('main').getByRole('alert')).toHaveText("Could not play this recording's audio.");
+          });
+          await rowHeight(page);
+        });
+
+        test('entry exported', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '1' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          await expectNoShift(page, page.locator('#entry-transcript'), async () => {
+            await page.getByRole('main').getByRole('button', { name: 'Export…' }).click();
+            await expect(page.locator('.entry-status')).toHaveText('Exported to Preloaded recording number 1.md.');
+          });
+          await rowHeight(page);
+        });
+
+        test('library search', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '12' });
+          const field = page.getByRole('searchbox', { name: 'Search recordings' });
+          await expectNoShift(page, field, async () => {
+            await expectNoShift(page, page.locator('.library-scroll'), async () => {
+              await expectNoShift(page, page.locator('#library li').first(), async () => {
+                await field.fill('number 1');
+                await expect(page.locator('#library li')).toHaveCount(4);
+              });
+              await field.fill('nowhere');
+              await expect(page.locator('#library')).toContainText('No recordings match.');
+              await field.press('Escape');
+              await expect(page.locator('#library li')).toHaveCount(12);
+            });
+          });
         });
 
         test('settings note', async ({ page }) => {
@@ -237,6 +312,47 @@ for (const colorScheme of ['light', 'dark'] as const) {
             });
           });
           await rowHeight(page);
+        });
+
+        test('the Undo after a delete, in the recorder', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '3' });
+          await press(page, 'New', 'Record', 'Done');
+          const t = page.locator('#transcript');
+          const c = page.locator('.controls');
+          await expectNoShift(page, t, async () => {
+            await expectNoShift(page, c, async () => {
+              await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+              await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+              await expect(status(page)).toHaveText('Moved to the Trash.');
+              await expect(button(page, 'Undo')).toBeVisible();
+            });
+          });
+          await rowHeight(page);
+          await expectNoShift(page, c, async () => {
+            await press(page, 'Undo');
+            await expect(button(page, 'Undo')).toHaveCount(0);
+          });
+          await rowHeight(page);
+        });
+
+        test('the Undo after a delete, beside a shown entry', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { library: '3' });
+          await page.locator('#library li').first().getByRole('button').first().click();
+          const t = page.locator('#entry-transcript');
+          await expect(t).toBeVisible();
+          await expectNoShift(page, t, async () => {
+            await page.locator('#library li').nth(1).getByRole('button', { name: 'Move to Trash' }).click();
+            await page.locator('dialog.confirm').getByRole('button', { name: 'Move to Trash' }).click();
+            await expect(page.locator('.entry-status')).toHaveText('Moved to the Trash.');
+            await expect(button(page, 'Undo')).toBeVisible();
+          });
+          await rowHeight(page);
+          await expectNoShift(page, t, async () => {
+            await press(page, 'Undo');
+            await expect(page.locator('.entry-status')).toHaveText('');
+          });
         });
 
         test('failed undo', async ({ page }) => {

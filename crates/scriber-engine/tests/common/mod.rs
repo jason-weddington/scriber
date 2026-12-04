@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead as _, BufReader, Cursor, Read, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
-    Adapters, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine, EngineConfig,
-    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
-    StreamRecorder, Summarizer, Transcriber, Warmer,
+    Adapters, Afconvert, Captured, ClaudeChild, ClaudeLauncher, ClaudeSpawn, Cleaner, Clipboard,
+    Clock, Downloader, Encoder, Engine, EngineConfig, Event, InputDevices, LevelSink, LocalTime,
+    Paster, Phrase, PortError, Recorder, Snapshot, StreamRecorder, Summarizer, Transcriber,
+    TrashFolder, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -490,15 +491,22 @@ impl Clock for FakeClock {
     }
 }
 
-/// An encoder that counts its calls and writes nothing.
+/// An encoder that counts its calls and writes nothing (so a decode leaves
+/// no WAV to read).
 #[derive(Clone, Default)]
 pub(crate) struct FakeEncoder {
     pub(crate) calls: Arc<AtomicU32>,
+    pub(crate) decodes: Arc<AtomicU32>,
 }
 
 impl Encoder for FakeEncoder {
     fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
         let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn to_wav(&self, _m4a: &str, _wav: &str) -> Result<(), PortError> {
+        let _before = self.decodes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -597,6 +605,25 @@ impl Cleaner for FakeCleaner {
             })
             .map_err(PortError)
     }
+
+    /// Answers the same reply as `clean`, as text, recording the transcript
+    /// among the requests.
+    fn notes(&self, model: &str, _system: &str, transcript: &str) -> Result<String, PortError> {
+        self.models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(model.to_string());
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(transcript.to_string());
+        let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map_err(PortError)
+    }
 }
 
 /// A warmer that records each call on entry, as `("warm", model)` or
@@ -687,6 +714,189 @@ impl Clipboard for RecordingClipboard {
     }
 }
 
+/// A stand-in for the paste keystroke: macOS allows it when `allowed` is
+/// set (and a request grants it when `grant` is), Scriber is frontmost when
+/// `frontmost` is, a paste fails when `fail` is; every request is counted
+/// and every paste kept with the moment it came.
+#[derive(Clone, Default)]
+pub(crate) struct FakePaster {
+    pub(crate) allowed: Arc<AtomicBool>,
+    pub(crate) grant: Arc<AtomicBool>,
+    pub(crate) frontmost: Arc<AtomicBool>,
+    pub(crate) fail: Arc<AtomicBool>,
+    pub(crate) requests: Arc<AtomicUsize>,
+    pub(crate) pastes: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl FakePaster {
+    /// A paster macOS allows.
+    pub(crate) fn allowed() -> Self {
+        let paster = Self::default();
+        paster.allowed.store(true, Ordering::SeqCst);
+        paster
+    }
+
+    /// The moments of the pastes so far.
+    pub(crate) fn pasted(&self) -> Vec<Instant> {
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Paster for FakePaster {
+    fn allowed(&self) -> bool {
+        self.allowed.load(Ordering::SeqCst)
+    }
+
+    fn request(&self) -> bool {
+        let _before = self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.grant.load(Ordering::SeqCst) {
+            self.allowed.store(true, Ordering::SeqCst);
+        }
+        self.allowed.load(Ordering::SeqCst)
+    }
+
+    fn scriber_frontmost(&self) -> bool {
+        self.frontmost.load(Ordering::SeqCst)
+    }
+
+    fn paste(&self) -> Result<(), PortError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(PortError("the keystroke was refused".to_string()));
+        }
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Instant::now());
+        Ok(())
+    }
+}
+
+/// A stand-in for the `claude` CLI: every launch is logged in `spawns`,
+/// each line written to it in `turns`, and each turn is answered with a
+/// stream-json `result` event carrying `reply`. Each kill of a live
+/// process is counted in `kills`.
+#[derive(Clone)]
+pub(crate) struct FakeClaude {
+    pub(crate) spawns: Arc<Mutex<Vec<ClaudeSpawn>>>,
+    pub(crate) turns: Arc<Mutex<Vec<String>>>,
+    pub(crate) kills: Arc<AtomicUsize>,
+    pub(crate) reply: Arc<Mutex<String>>,
+}
+
+impl Default for FakeClaude {
+    fn default() -> Self {
+        Self {
+            spawns: Arc::default(),
+            turns: Arc::default(),
+            kills: Arc::default(),
+            reply: Arc::new(Mutex::new(
+                r#"{"replacements":[],"learned":[],"transcript":"Zed world"}"#.to_string(),
+            )),
+        }
+    }
+}
+
+impl FakeClaude {
+    /// The launches so far.
+    pub(crate) fn spawns(&self) -> Vec<ClaudeSpawn> {
+        self.spawns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The kills of a live process so far.
+    pub(crate) fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+}
+
+/// The fake CLI's output: blocks until a line or the end.
+struct ClaudeOut {
+    rx: Receiver<Vec<u8>>,
+    buf: Cursor<Vec<u8>>,
+}
+
+impl Read for ClaudeOut {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.buf.read(out)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        match self.rx.recv() {
+            Ok(bytes) => {
+                self.buf = Cursor::new(bytes);
+                self.buf.read(out)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+/// The fake CLI's input: answers each line with the reply.
+struct ClaudeIn {
+    fake: FakeClaude,
+    out: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
+}
+
+impl std::io::Write for ClaudeIn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.fake
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(String::from_utf8_lossy(buf).into_owned());
+        let reply = self
+            .fake
+            .reply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let event = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": reply,
+        });
+        if let Some(tx) = &*self.out.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _sent = tx.send(format!("{event}\n").into_bytes());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ClaudeLauncher for FakeClaude {
+    fn launch(&self, spawn: &ClaudeSpawn) -> Result<ClaudeChild, PortError> {
+        self.spawns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(spawn.clone());
+        let (tx, rx) = mpsc::channel();
+        let out = Arc::new(Mutex::new(Some(tx)));
+        let (killed, kills) = (Arc::clone(&out), Arc::clone(&self.kills));
+        Ok(ClaudeChild {
+            stdin: Box::new(ClaudeIn {
+                fake: self.clone(),
+                out,
+            }),
+            stdout: Box::new(ClaudeOut {
+                rx,
+                buf: Cursor::new(Vec::new()),
+            }),
+            kill: Arc::new(move || {
+                let live = killed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if live.is_some() {
+                    let _before = kills.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        })
+    }
+}
+
 /// Every fake, and the engine's events.
 #[derive(Default)]
 pub(crate) struct Fakes {
@@ -697,6 +907,17 @@ pub(crate) struct Fakes {
     pub(crate) summarizer: FakeSummarizer,
     pub(crate) cleaner: FakeCleaner,
     pub(crate) warmer: FakeWarmer,
+    /// Makes the Trash refuse every folder ([`broken_trash`]).
+    pub(crate) trash_broken: bool,
+    /// The paste keystroke's stand-in.
+    pub(crate) paster: FakePaster,
+    /// The `claude` CLI's stand-in.
+    pub(crate) claude: FakeClaude,
+    /// The real `afconvert` adapter over this binary (a stub script) in
+    /// place of the fake encoder.
+    pub(crate) afconvert: Option<PathBuf>,
+    /// The system audio, a meeting's second track; `None` refuses meetings.
+    pub(crate) system: Option<FakeRecorder>,
 }
 
 impl Fakes {
@@ -748,6 +969,18 @@ impl Fakes {
             self.cleaner.clone(),
         );
         let warmer = self.warmer.clone();
+        let paster = self.paster.clone();
+        let claude = self.claude.clone();
+        let system = self.system.clone();
+        let encoder: Box<dyn Encoder + Send + Sync> = match &self.afconvert {
+            Some(binary) => Box::new(Afconvert::new(binary.clone(), config.data_dir.clone())),
+            None => Box::new(encoder),
+        };
+        let trash: TrashFolder = if self.trash_broken {
+            broken_trash
+        } else {
+            test_trash
+        };
         let engine = Engine::with_adapters(
             config,
             move |level| Adapters {
@@ -755,15 +988,36 @@ impl Fakes {
                 transcriber: Box::new(transcriber),
                 downloader: Box::new(downloader),
                 clock: Box::new(FakeClock),
-                encoder: Box::new(encoder),
+                encoder,
                 summarizer: Box::new(summarizer),
                 cleaner: Box::new(cleaner),
                 warmer: Arc::new(warmer),
+                trash,
+                paster: Arc::new(paster),
+                claude: Arc::new(claude),
+                system_audio: system.map(|r| -> Box<dyn Recorder + Send + Sync> { Box::new(r) }),
             },
             events(tx),
         );
         (engine, rx)
     }
+}
+
+/// A stand-in for the user's Trash: moves `path` into `Trash/` in the
+/// data folder (beside the `library` folder that holds it), so a test sees
+/// what was trashed and the real Trash is never touched.
+pub(crate) fn test_trash(path: &Path) -> Result<(), PortError> {
+    let fail = |e: &dyn std::fmt::Display| PortError(e.to_string());
+    let (Some(name), Some(root)) = (path.file_name(), path.parent().and_then(Path::parent)) else {
+        return Err(PortError("not in a folder".to_string()));
+    };
+    std::fs::create_dir_all(root.join("Trash")).map_err(|e| fail(&e))?;
+    std::fs::rename(path, root.join("Trash").join(name)).map_err(|e| fail(&e))
+}
+
+/// A Trash that refuses every folder.
+pub(crate) fn broken_trash(_path: &Path) -> Result<(), PortError> {
+    Err(PortError("the Trash is unavailable".to_string()))
 }
 
 /// An events callback that forwards to `tx`.
@@ -782,7 +1036,7 @@ pub(crate) fn until(
     loop {
         match rx.recv_timeout(PATIENCE.saturating_sub(started.elapsed()))? {
             Event::State(s) if want(&s) => return Ok(s),
-            Event::State(_) | Event::Level(_) => {}
+            Event::State(_) | Event::Level(_) | Event::OthersLevel(_) => {}
         }
     }
 }

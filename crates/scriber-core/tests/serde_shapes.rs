@@ -13,7 +13,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use scriber_core::model::{
-        Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
+        Action, Change, ChangeKind, Changes, Download, EntryEdit, EntryExport, EntryKind,
+        EntryRename, EntryState, EntryStatus, InputDevices, LibraryEntry, Phase, Settings,
+        Snapshot, TermAdd, TermList, TermRemove, VocabularyTerm, VocabularyView,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -60,6 +62,12 @@ mod tests {
                 partial: "First thought.\n\nSecond thought.".to_string(),
                 raw_text: None,
                 post_processing: true,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
     }
@@ -85,8 +93,99 @@ mod tests {
                 partial: "First thought.\n\nsecond thought".to_string(),
                 raw_text: Some("First thought.\n\nsecond thought".to_string()),
                 post_processing: false,
+                entry_status: Some(EntryStatus {
+                    id: "20261026-140309".to_string(),
+                    state: EntryState::Done,
+                    text: "Saved. Learned: Tightbeam.".to_string(),
+                }),
+                changes: Some(Changes {
+                    id: "session".to_string(),
+                    parts: vec![
+                        Change {
+                            kind: ChangeKind::Same,
+                            text: "First thought.\n\n".to_string(),
+                        },
+                        Change {
+                            kind: ChangeKind::Deleted,
+                            text: "second thought ".to_string(),
+                        },
+                        Change {
+                            kind: ChangeKind::Inserted,
+                            text: "Second thought.".to_string(),
+                        },
+                    ],
+                }),
+                vocabulary_view: Some(VocabularyView {
+                    vocabulary: vec![
+                        VocabularyTerm {
+                            term: "Tauri".to_string(),
+                            spoken: None,
+                        },
+                        VocabularyTerm {
+                            term: "SQL".to_string(),
+                            spoken: Some("sequel".to_string()),
+                        },
+                    ],
+                    learned: vec!["tightbeam".to_string()],
+                }),
+                meeting: false,
+                others_error: None,
+                archived: Some("20261026-140309".to_string()),
             },
         );
+    }
+
+    #[test]
+    fn term_edits() {
+        round_trip(
+            "termAdd",
+            &TermAdd {
+                list: TermList::Vocabulary,
+                term: "SQL".to_string(),
+                spoken: "sequel".to_string(),
+            },
+        );
+        round_trip(
+            "termRemove",
+            &TermRemove {
+                list: TermList::Learned,
+                term: "tightbeam".to_string(),
+            },
+        );
+        let (extra, missing) = altered("termAdd", "spoken");
+        assert!(serde_json::from_value::<TermAdd>(extra).is_err(), "extra");
+        assert!(
+            serde_json::from_value::<TermAdd>(missing).is_err(),
+            "spoken is required"
+        );
+        let (extra_term, missing_term) = altered("termRemove", "term");
+        assert!(
+            serde_json::from_value::<TermRemove>(extra_term).is_err(),
+            "extra"
+        );
+        assert!(
+            serde_json::from_value::<TermRemove>(missing_term).is_err(),
+            "missing"
+        );
+        let mut view = fixture("snapshot");
+        let terms = view.pointer_mut("/vocabularyView/vocabulary/0").unwrap();
+        let _: Option<Value> = terms.as_object_mut().unwrap().remove("spoken");
+        let read: Snapshot = serde_json::from_value(view).unwrap();
+        assert_eq!(
+            read.vocabulary_view.unwrap().vocabulary[0].spoken,
+            None,
+            "a missing spoken reads as none"
+        );
+        assert!(
+            serde_json::from_value::<TermList>(json!("glossary")).is_err(),
+            "two lists"
+        );
+        assert_eq!(TermList::Vocabulary.to_string(), "vocabulary");
+        assert_eq!(TermList::Learned.to_string(), "learned vocabulary");
+    }
+
+    #[test]
+    fn snapshot_failed_downloading_and_paused() {
         round_trip(
             "snapshotFailed",
             &Snapshot {
@@ -111,6 +210,12 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
         round_trip(
@@ -135,6 +240,12 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             },
         );
         round_trip(
@@ -156,6 +267,15 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
+                meeting: true,
+                others_error: Some(
+                    "Others' voices are not being captured: there is no output device. Only your microphone is recording."
+                        .to_string(),
+                ),
+                archived: None,
             },
         );
     }
@@ -168,8 +288,32 @@ mod tests {
                 id: "20261026-140309".to_string(),
                 title: "2026-10-26 14:03:09".to_string(),
                 summary: "A note about the board.".to_string(),
+                audio: Some("audio.m4a".to_string()),
+                raw: true,
+                kind: EntryKind::Meeting,
+                notes: Some("## Summary\nWe met.\n".to_string()),
             },
         );
+    }
+
+    #[test]
+    fn a_dictation_entry() {
+        round_trip(
+            "libraryEntryDictation",
+            &LibraryEntry {
+                id: "20261026-090000".to_string(),
+                title: "2026-10-26 09:00:00".to_string(),
+                summary: "A dictated note.".to_string(),
+                audio: None,
+                raw: false,
+                kind: EntryKind::Dictation,
+                notes: None,
+            },
+        );
+    }
+
+    #[test]
+    fn settings_shape() {
         round_trip(
             "settings",
             &Settings {
@@ -188,6 +332,11 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                trash_after_days: 90,
+                paste_into_app: true,
+                paste_permission: true,
+                cleanup_backend: scriber_core::model::CleanupBackend::Claude,
+                meeting_consent: true,
             },
         );
         let settings = Settings {
@@ -206,13 +355,49 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            trash_after_days: 0,
+            paste_into_app: false,
+            paste_permission: false,
+            cleanup_backend: scriber_core::model::CleanupBackend::Ollama,
+            meeting_consent: false,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"trashAfterDays":0,"pasteIntoApp":false,"pastePermission":false,"cleanupBackend":"ollama","meetingConsent":false}"#),
             "camelCase, last key"
         );
+        let (_, no_trash_after) = altered("settings", "trashAfterDays");
+        assert_eq!(
+            serde_json::from_value::<Settings>(no_trash_after)
+                .unwrap()
+                .trash_after_days,
+            0,
+            "a client that leaves trashAfterDays out means off"
+        );
+        let (_, no_backend) = altered("settings", "cleanupBackend");
+        assert_eq!(
+            serde_json::from_value::<Settings>(no_backend)
+                .unwrap()
+                .cleanup_backend,
+            scriber_core::model::CleanupBackend::Ollama,
+            "a client that leaves cleanupBackend out means the local model"
+        );
+        let mut other = serde_json::to_value(&settings).unwrap();
+        other["cleanupBackend"] = serde_json::json!("gpt");
+        assert!(
+            serde_json::from_value::<Settings>(other).is_err(),
+            "the bridge refuses a backend it does not know"
+        );
+        for key in ["pasteIntoApp", "pastePermission"] {
+            let (_, left_out) = altered("settings", key);
+            let read = serde_json::from_value::<Settings>(left_out).unwrap();
+            assert_eq!(
+                (read.paste_into_app, read.paste_permission),
+                (key != "pasteIntoApp", key != "pastePermission"),
+                "a client that leaves {key} out means false"
+            );
+        }
     }
 
     #[test]
@@ -313,6 +498,58 @@ mod tests {
     }
 
     #[test]
+    fn entry_rename_and_export_requests() {
+        round_trip(
+            "entryRename",
+            &EntryRename {
+                id: "20261026-140309".to_string(),
+                name: "Board notes".to_string(),
+            },
+        );
+        round_trip(
+            "entryExport",
+            &EntryExport {
+                id: "20261026-140309".to_string(),
+                path: "/Users/me/Documents/Board notes.md".to_string(),
+            },
+        );
+        round_trip(
+            "entryEdit",
+            &EntryEdit {
+                id: "20261026-140309".to_string(),
+                text: "First thought.\n\nSecond thought.".to_string(),
+            },
+        );
+        let (edit_extra, edit_missing) = altered("entryEdit", "text");
+        assert!(
+            serde_json::from_value::<EntryEdit>(edit_extra).is_err(),
+            "edit: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryEdit>(edit_missing).is_err(),
+            "edit: missing field"
+        );
+        let (extra, missing) = altered("entryRename", "name");
+        assert!(
+            serde_json::from_value::<EntryRename>(extra).is_err(),
+            "rename: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryRename>(missing).is_err(),
+            "rename: missing field"
+        );
+        let (export_extra, export_missing) = altered("entryExport", "path");
+        assert!(
+            serde_json::from_value::<EntryExport>(export_extra).is_err(),
+            "export: unknown field"
+        );
+        assert!(
+            serde_json::from_value::<EntryExport>(export_missing).is_err(),
+            "export: missing field"
+        );
+    }
+
+    #[test]
     fn library_entry_and_settings_refuse_unknown_and_missing_fields() {
         let (extra, missing) = altered("libraryEntry", "summary");
         assert!(
@@ -404,6 +641,24 @@ mod tests {
             (Action::Accept, "accept"),
             (Action::DownloadModel, "downloadModel"),
             (Action::UndoLearn, "undoLearn"),
+            (Action::DeleteEntry, "deleteEntry"),
+            (Action::DeleteEntries, "deleteEntries"),
+            (Action::UndoDelete, "undoDelete"),
+            (Action::FinishDelete, "finishDelete"),
+            (Action::ShowEntry, "showEntry"),
+            (Action::RenameEntry, "renameEntry"),
+            (Action::ExportEntry, "exportEntry"),
+            (Action::RevealEntry, "revealEntry"),
+            (Action::EditEntry, "editEntry"),
+            (Action::CleanEntry, "cleanEntry"),
+            (Action::TranscribeEntry, "transcribeEntry"),
+            (Action::ShowChanges, "showChanges"),
+            (Action::OpenVocabulary, "openVocabulary"),
+            (Action::CloseVocabulary, "closeVocabulary"),
+            (Action::AddTerm, "addTerm"),
+            (Action::RemoveTerm, "removeTerm"),
+            (Action::PromoteTerm, "promoteTerm"),
+            (Action::OpenAccessibility, "openAccessibility"),
         ] {
             assert_eq!(serde_json::to_value(action).unwrap(), json!(name), "{name}");
             assert_eq!(
@@ -448,6 +703,41 @@ mod tests {
             serde_json::from_value::<Snapshot>(no_post).is_err(),
             "a missing postProcessing is refused"
         );
+        let (_, no_status) = altered("snapshot", "entryStatus");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(no_status)
+                .unwrap()
+                .entry_status,
+            None,
+            "a missing entryStatus reads as none"
+        );
+        let (_, no_changes) = altered("snapshot", "changes");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(no_changes)
+                .unwrap()
+                .changes,
+            None,
+            "a missing changes reads as none"
+        );
+        let (_, no_entry_raw) = altered("libraryEntry", "raw");
+        assert!(
+            serde_json::from_value::<LibraryEntry>(no_entry_raw).is_err(),
+            "a library entry without raw is refused"
+        );
+        for (state, name) in [
+            (EntryState::Working, "working"),
+            (EntryState::Done, "done"),
+            (EntryState::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(name), "{name}");
+        }
+        for (kind, name) in [
+            (ChangeKind::Same, "same"),
+            (ChangeKind::Inserted, "inserted"),
+            (ChangeKind::Deleted, "deleted"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(name), "{name}");
+        }
         let (_, no_raw) = altered("snapshot", "rawText");
         assert_eq!(
             serde_json::from_value::<Snapshot>(no_raw).unwrap().raw_text,

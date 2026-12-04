@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use scriber_engine::{
-    DataDir, Engine, EngineConfig, Event, ModelSource, ShutdownReport, StreamRecorder,
+    ClaudeSource, DataDir, Engine, EngineConfig, Event, ModelSource, ShutdownReport, StreamRecorder,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -221,7 +221,10 @@ pub(crate) fn persist_model_folder(
 }
 
 /// Builds the production [`EngineConfig`] for `scriber-server`: shared
-/// [`StreamRecorder`], no clipboard, recording library enabled.
+/// [`StreamRecorder`], no clipboard, recording library enabled, and the
+/// Claude cleanup backend off ([`ClaudeSource::Off`]): no web client can make
+/// the host send transcripts to Anthropic, even through a hand-made
+/// `settings_set`.
 #[must_use]
 pub(crate) fn production_engine_config(
     data_dir: PathBuf,
@@ -233,6 +236,7 @@ pub(crate) fn production_engine_config(
         recorder: Some(recorder),
         // clipboard stays None from EngineConfig::new
         library: true,
+        claude: ClaudeSource::Off,
         ..EngineConfig::new(data_dir)
     }
 }

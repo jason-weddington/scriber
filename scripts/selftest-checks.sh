@@ -46,13 +46,16 @@ expect_fail() {
 arch=scripts/check-architecture.sh
 core=crates/scriber-core
 engine=crates/scriber-engine
+mcp=crates/scriber-mcp
 app=apps/desktop/src-tauri
 
 # Plant a real banned dependency already locked in the workspace Cargo.lock
 # (via scriber-server) so `cargo update --offline` works without network access.
+# It goes after the crate's `thiserror` line, or the line of the dependency
+# named fourth.
 plant_dep() {
-  local crate=$1 dep=$2 spec=$3
-  DEP_LINE="$dep = $spec" perl -pi -e 's/^thiserror = .*$/$&\n$ENV{DEP_LINE}/' "$crate/Cargo.toml" &&
+  local crate=$1 dep=$2 spec=$3 after=${4:-thiserror}
+  DEP_LINE="$dep = $spec" AFTER="$after" perl -pi -e 's/^\Q$ENV{AFTER}\E = .*$/$&\n$ENV{DEP_LINE}/' "$crate/Cargo.toml" &&
     cargo update --offline -q
 }
 export -f plant_dep
@@ -68,6 +71,12 @@ expect_fail "the engine depends on tokio" "$arch" \
 expect_fail "the engine depends on axum" "$arch" \
   "plant_dep $engine axum '{ version = \"0.8.9\", default-features = false }'" \
   'scriber-engine depends on axum'
+expect_fail "the MCP server depends on tokio" "$arch" \
+  "plant_dep $mcp tokio '{ version = \"1\", default-features = false }' serde_json" \
+  'scriber-mcp depends on tokio'
+expect_fail "the MCP server depends on axum" "$arch" \
+  "plant_dep $mcp axum '{ version = \"0.8.9\", default-features = false }' serde_json" \
+  'scriber-mcp depends on axum'
 expect_fail "the core reads a file directly" "$arch" \
   "printf 'fn f() { let _ = std::fs::read(\"x\"); }\n' >> $core/src/dictation.rs" \
   'direct I/O in the core'

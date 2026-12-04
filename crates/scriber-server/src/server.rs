@@ -803,6 +803,15 @@ struct DictationActArgs {
     text: String,
 }
 
+/// `library_list`'s arguments: `{}` lists every entry, `{"query":<string>}`
+/// only the matching ones.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryListArgs {
+    #[serde(default)]
+    query: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LibraryIdArgs {
@@ -868,7 +877,8 @@ fn serialize_event<T: Serialize>(event: &str, payload: T) -> String {
 
 /// Formats `hub_event` if it passes the bootstrap filter: discards levels at or
 /// before `boundary_seq` and snapshots strictly older than `bootstrap_revision`,
-/// preserving equal revisions and newer snapshots.
+/// preserving equal revisions and newer snapshots. A system-audio level is
+/// never sent: a web client records no meetings.
 pub(crate) fn format_filtered_event(
     hub_event: &HubEvent,
     boundary_seq: u64,
@@ -889,6 +899,7 @@ pub(crate) fn format_filtered_event(
                 Some(serialize_event(DICTATION_EVENT, snapshot))
             }
         }
+        Event::OthersLevel(_) => None,
     }
 }
 
@@ -901,6 +912,48 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
         Phase::Transcribing => "transcribing",
         Phase::Finished => "finished",
         Phase::Failed => "failed",
+    }
+}
+
+/// Whether `action` acts on the host's own desktop (a file the host's user
+/// chose, the host's Finder, the host's System Settings, the host's clipboard
+/// or the host's system audio), so a web client is refused it: it would write
+/// to, show or record something on the server's machine, not the browser's.
+pub(crate) fn host_only(action: Action) -> bool {
+    match action {
+        Action::ExportEntry
+        | Action::RevealEntry
+        | Action::OpenVocabulary
+        | Action::CloseVocabulary
+        | Action::AddTerm
+        | Action::RemoveTerm
+        | Action::PromoteTerm
+        | Action::OpenAccessibility
+        | Action::RecordMeeting
+        | Action::CopyNotes
+        | Action::OpenAudioCapture => true,
+        Action::New
+        | Action::Record
+        | Action::Pause
+        | Action::Resume
+        | Action::Done
+        | Action::Discard
+        | Action::Retry
+        | Action::Copy
+        | Action::Accept
+        | Action::DownloadModel
+        | Action::UndoLearn
+        | Action::DeleteEntry
+        | Action::DeleteEntries
+        | Action::UndoDelete
+        | Action::FinishDelete
+        | Action::ShowEntry
+        | Action::RenameEntry
+        | Action::EditEntry
+        | Action::CleanEntry
+        | Action::TranscribeEntry
+        | Action::ShowChanges
+        | Action::WriteNotes => false,
     }
 }
 
@@ -917,6 +970,28 @@ pub(crate) fn action_name(action: Action) -> &'static str {
         Action::Accept => "accept",
         Action::DownloadModel => "downloadModel",
         Action::UndoLearn => "undoLearn",
+        Action::DeleteEntry => "deleteEntry",
+        Action::DeleteEntries => "deleteEntries",
+        Action::UndoDelete => "undoDelete",
+        Action::FinishDelete => "finishDelete",
+        Action::ShowEntry => "showEntry",
+        Action::RenameEntry => "renameEntry",
+        Action::ExportEntry => "exportEntry",
+        Action::RevealEntry => "revealEntry",
+        Action::EditEntry => "editEntry",
+        Action::CleanEntry => "cleanEntry",
+        Action::TranscribeEntry => "transcribeEntry",
+        Action::ShowChanges => "showChanges",
+        Action::OpenVocabulary => "openVocabulary",
+        Action::CloseVocabulary => "closeVocabulary",
+        Action::AddTerm => "addTerm",
+        Action::RemoveTerm => "removeTerm",
+        Action::PromoteTerm => "promoteTerm",
+        Action::OpenAccessibility => "openAccessibility",
+        Action::RecordMeeting => "recordMeeting",
+        Action::WriteNotes => "writeNotes",
+        Action::CopyNotes => "copyNotes",
+        Action::OpenAudioCapture => "openAudioCapture",
     }
 }
 
@@ -1395,22 +1470,22 @@ async fn dispatch_engine_call(
             }
         }
         "dictation_act" => match serde_json::from_value::<DictationActArgs>(args) {
+            Ok(parsed) if host_only(parsed.action) => Err(NOT_AVAILABLE_ERR.to_string()),
             Ok(parsed) => run_dictation_act(state, conn_id, parsed.action, parsed.text)
                 .await
                 .map(|s| serialize_ok(id, s)),
             Err(_) => Err("Invalid arguments for dictation_act.".to_string()),
         },
-        "library_list" => {
-            if serde_json::from_value::<EmptyArgs>(args).is_err() {
-                Err("Invalid arguments for library_list.".to_string())
-            } else {
+        "library_list" => match serde_json::from_value::<LibraryListArgs>(args) {
+            Ok(parsed) => {
                 let engine = state.engine.clone();
-                run_blocking(Box::new(move || engine.library()))
+                run_blocking(Box::new(move || engine.library_search(&parsed.query)))
                     .await
                     .map(|entries| serialize_ok(id, entries))
                     .map_err(str::to_string)
             }
-        }
+            Err(_) => Err("Invalid arguments for library_list.".to_string()),
+        },
         "library_get" => match serde_json::from_value::<LibraryIdArgs>(args) {
             Ok(parsed) => {
                 let engine = state.engine.clone();

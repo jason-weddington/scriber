@@ -86,7 +86,7 @@ fn runs<'a>(original: &'a [Word], edited: &'a [Word]) -> Vec<Run<'a>> {
         .count();
     let old = part(original, prefix, original.len().saturating_sub(suffix));
     let new = part(edited, prefix, edited.len().saturating_sub(suffix));
-    let table = lcs_table(old, new);
+    let table = lcs_table(old, new, |a, b| a.text == b.text);
     let lcs = |row: usize, col: usize| {
         table
             .get(row)
@@ -116,8 +116,8 @@ fn runs<'a>(original: &'a [Word], edited: &'a [Word]) -> Vec<Run<'a>> {
 }
 
 /// `table[i][j]`: the length of the longest common subsequence of
-/// `old[i..]` and `new[j..]`.
-fn lcs_table(old: &[Word], new: &[Word]) -> Vec<Vec<usize>> {
+/// `old[i..]` and `new[j..]`, items matching when `same` says so.
+pub(crate) fn lcs_table<T>(old: &[T], new: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<Vec<usize>> {
     let mut table = vec![vec![0usize; new.len().saturating_add(1)]; old.len().saturating_add(1)];
     for (row, a) in old.iter().enumerate().rev() {
         for (col, b) in new.iter().enumerate().rev() {
@@ -129,7 +129,7 @@ fn lcs_table(old: &[Word], new: &[Word]) -> Vec<Vec<usize>> {
                     .unwrap_or(0)
             };
             let (down, right) = (row.saturating_add(1), col.saturating_add(1));
-            let value = if a.text == b.text {
+            let value = if same(a, b) {
                 cell(down, right).saturating_add(1)
             } else {
                 cell(down, col).max(cell(row, right))

@@ -241,8 +241,9 @@ test('each phase lists its controls in order, with the primary first and Discard
     page.locator('.controls button').evaluateAll((els) => els.map((el) => el.childNodes[0]?.textContent?.trim()));
   await open(page);
   await press(page, 'New');
-  expect(await labels()).toEqual(['Record', 'Discard']);
+  expect(await labels()).toEqual(['Record', 'Record meeting', 'Discard']);
   await expect(button(page, 'Record')).toHaveClass(/primary/);
+  await expect(button(page, 'Record meeting')).toHaveClass(/secondary/);
   await expect(button(page, 'Discard')).toHaveClass(/quiet/);
   await press(page, 'Record');
   expect(await labels()).toEqual(['Pause', 'Done', 'Discard']);
@@ -264,7 +265,7 @@ test('each phase lists its controls in order, with the primary first and Discard
 test('New is the primary button only in a fresh window', async ({ page }) => {
   await open(page, { library: '1' });
   await expect(button(page, 'New')).toHaveClass(/primary/);
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await expect(page.getByRole('textbox', { name: 'Transcript' })).toBeVisible();
   await expect(button(page, 'New')).not.toHaveClass(/primary/);
   await press(page, 'New');

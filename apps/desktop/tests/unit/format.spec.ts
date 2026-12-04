@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { expect, test } from '@playwright/test';
 
 import {
@@ -21,6 +24,8 @@ import {
   DEFAULT_TOGGLE_SHORTCUT,
   formatBytes,
   formatElapsed,
+  NO_AUDIO_TITLE,
+  playbackTime,
   type KeyPress,
   LEGAL,
   opensSettings,
@@ -35,9 +40,27 @@ import {
   shortcutGlyphs,
   statusText,
   statusLine,
+  COPIED_MS,
+  COPIED_NOTICE,
+  NEW_TITLE,
   statusAlert,
+  DELETE_SHORTCUT,
+  DELETE_TITLE,
+  deletesEntry,
+  entryMarkdown,
+  exportedNotice,
+  exportFileName,
+  exportRequest,
+  renameRequest,
+  MEETING_CONSENT,
+  MEETING_CONTROL,
+  MEETING_HINT,
+  NO_NOTES_YET,
+  notesBlocks,
+  notesReason,
+  notesRuns,
 } from '../../src/lib/format';
-import type { InputDevices, Phase, Snapshot } from '../../src/lib/types';
+import type { InputDevices, LibraryEntry, Phase, Snapshot } from '../../src/lib/types';
 
 const base: Snapshot = {
   revision: 1,
@@ -56,6 +79,12 @@ const base: Snapshot = {
   partial: '',
   rawText: null,
   postProcessing: false,
+  entryStatus: null,
+  changes: null,
+  vocabularyView: null,
+  meeting: false,
+  othersError: null,
+  archived: null,
 };
 
 test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
@@ -72,6 +101,9 @@ test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
     [-5, '0:00'],
   ];
   for (const [ms, want] of cases) expect(formatElapsed(ms), String(ms)).toBe(want);
+  expect(playbackTime(1_500, 3_000), 'the player: elapsed / total').toBe('0:01 / 0:03');
+  expect(playbackTime(0, 3_723_000)).toBe('0:00 / 1:02:03');
+  expect(NO_AUDIO_TITLE).toBe('No audio was kept for this recording');
 });
 
 test('parts are counted in words', () => {
@@ -131,6 +163,9 @@ test('the status line says what to do next in every phase', () => {
     [{ phase: 'failed', error: 'Part 1 of 1 could not be transcribed.' }, 'The transcript is not ready.'],
   ];
   for (const [patch, want] of cases) expect(statusText({ ...base, ...patch }), JSON.stringify(patch)).toBe(want);
+  const cleaning = { ...base, phase: 'transcribing' as const, postProcessing: true };
+  expect(statusText(cleaning, 'claude'), 'Claude is named, never local AI').toBe('Post-processing with Claude…');
+  expect(statusText(cleaning, 'ollama')).toBe('Post-processing with local AI…');
 });
 
 test('the bar geometry is 4 px bars 2 px apart, at most 512 levels', () => {
@@ -312,7 +347,7 @@ test('rowSummary falls back for a blank summary', () => {
 
 test('groupByDay groups by label in order of first appearance', () => {
   const now = new Date(2026, 9, 30, 12, 0);
-  const e = (id: string, title: string) => ({ id, title, summary: id });
+  const e = (id: string, title: string): LibraryEntry => ({ id, title, summary: id, audio: null, raw: false, kind: 'dictation', notes: null });
   expect(groupByDay([], now)).toEqual([]);
   const a = e('a', '2026-10-30 10:00:00');
   const b = e('b', '2026-10-29 10:00:00');
@@ -386,6 +421,160 @@ test('the status line adds what a Copy learned, only when finished', () => {
   expect(statusLine(rec)).toBe(statusText(rec));
 });
 
+test('once the copied notice has had its moment the status line says what it would without it', () => {
+  const fin: Snapshot = { ...base, phase: 'finished', notice: COPIED_NOTICE, learned: ['tightbeam'] };
+  expect(COPIED_NOTICE).toBe('Copied to the clipboard.');
+  expect(COPIED_MS).toBe(2500);
+  expect(NEW_TITLE).toBe(`New (${String(SHORTCUTS.new?.hint)})`);
+  expect(statusLine(fin, true)).toBe('Copied to the clipboard. Learned: tightbeam.');
+  expect(statusLine(fin, false)).toBe('The transcript is ready. Learned: tightbeam.');
+  expect(statusLine({ ...fin, learned: [] }, false)).toBe('The transcript is ready.');
+  const more = { ...fin, notice: 'Copied to the clipboard. Could not keep troubleshooting audio: disk full.' };
+  expect(statusLine(more, false), 'a notice with more to say stays').toBe(`${more.notice} Learned: tightbeam.`);
+  const rec: Snapshot = { ...fin, phase: 'recording', notice: COPIED_NOTICE };
+  expect(statusLine(rec, false)).toBe('Recording. Pause to think, Done when you have said it all.');
+});
+
+test('the recorder row offers Record meeting beside Record in ready, only where meetings can be recorded', () => {
+  const ready = controlsFor('ready', true);
+  expect(ready.map((c) => c.label)).toEqual(['Record', 'Record meeting', 'Discard']);
+  expect(ready[1]).toEqual(MEETING_CONTROL);
+  expect(MEETING_CONTROL).toEqual({ action: 'recordMeeting', label: 'Record meeting', rank: 'secondary' });
+  expect(controlsFor('ready', false), 'the web build offers no meeting').toEqual(controlsFor('ready'));
+  expect(controlsFor('ready').map((c) => c.label)).toEqual(['Record', 'Discard']);
+  for (const phase of ['idle', 'recording', 'paused', 'transcribing', 'finished', 'failed'] as Phase[]) {
+    expect(controlsFor(phase, true), phase).toEqual(controlsFor(phase));
+  }
+  expect(SHORTCUTS.recordMeeting, 'a meeting has no shortcut, so Space never records other people').toBeUndefined();
+});
+
+test('Record meeting is allowed only in ready, like the core (outside its LEGAL table)', () => {
+  for (const phase of Object.keys(LEGAL) as Phase[]) {
+    expect(allowed(phase, 'recordMeeting'), phase).toBe(phase === 'ready');
+    expect(LEGAL[phase], phase).not.toContain('recordMeeting');
+  }
+});
+
+test('the meeting sentences', () => {
+  expect(MEETING_HINT).toBe("Works best with earphones: Scriber hears your microphone and the other apps' sound.");
+  expect(MEETING_CONSENT).toBe('Recording others may require their consent. Let everyone in the meeting know you are recording.');
+  expect(NO_NOTES_YET).toBe('This meeting has no notes yet.');
+});
+
+test("why a meeting has no notes: its status while they are written or after they failed, else that it has none yet", () => {
+  const working = { id: 'm', state: 'working' as const, text: 'Writing the meeting notes…' };
+  const failed = { id: 'm', state: 'failed' as const, text: 'Could not write the notes: connection refused.' };
+  expect(notesReason(null, 'm')).toBe(NO_NOTES_YET);
+  expect(notesReason(working, 'm')).toBe('Writing the meeting notes…');
+  expect(notesReason(failed, 'm')).toBe('Could not write the notes: connection refused.');
+  expect(notesReason({ ...failed, id: 'other' }, 'm'), "another entry's status").toBe(NO_NOTES_YET);
+  expect(notesReason({ id: 'm', state: 'done', text: 'Notes written.' }, 'm')).toBe(NO_NOTES_YET);
+});
+
+test('notes runs split at **bold** pairs, an unpaired ** staying as text', () => {
+  expect(notesRuns('plain')).toEqual([{ text: 'plain', bold: false }]);
+  expect(notesRuns('a **b** c')).toEqual([
+    { text: 'a ', bold: false },
+    { text: 'b', bold: true },
+    { text: ' c', bold: false },
+  ]);
+  expect(notesRuns('**all**')).toEqual([{ text: 'all', bold: true }]);
+  expect(notesRuns('**one** and **two**')).toEqual([
+    { text: 'one', bold: true },
+    { text: ' and ', bold: false },
+    { text: 'two', bold: true },
+  ]);
+  expect(notesRuns('2 ** 3 is **8')).toEqual([
+    { text: '2 ', bold: false },
+    { text: ' 3 is ', bold: true },
+    { text: '8', bold: false },
+  ]);
+  expect(notesRuns('a ** b')).toEqual([{ text: 'a ** b', bold: false }]);
+  expect(notesRuns('****')).toEqual([{ text: '****', bold: false }]);
+  expect(notesRuns('')).toEqual([]);
+});
+
+test('notes become headings, lists and paragraphs', () => {
+  const md = '## Summary\nWe met.\nIt went **well**.\n\n## Decisions\n- Ship it.\n* Keep **both**.\n+ Third.\n\n## Open questions\n- None.\n';
+  expect(notesBlocks(md)).toEqual([
+    { kind: 'heading', level: 4, runs: [{ text: 'Summary', bold: false }] },
+    {
+      kind: 'paragraph',
+      runs: [
+        { text: 'We met.', bold: false },
+        { text: ' It went ', bold: false },
+        { text: 'well', bold: true },
+        { text: '.', bold: false },
+      ],
+    },
+    { kind: 'heading', level: 4, runs: [{ text: 'Decisions', bold: false }] },
+    {
+      kind: 'list',
+      items: [
+        [{ text: 'Ship it.', bold: false }],
+        [
+          { text: 'Keep ', bold: false },
+          { text: 'both', bold: true },
+          { text: '.', bold: false },
+        ],
+        [{ text: 'Third.', bold: false }],
+      ],
+    },
+    { kind: 'heading', level: 4, runs: [{ text: 'Open questions', bold: false }] },
+    { kind: 'list', items: [[{ text: 'None.', bold: false }]] },
+  ]);
+});
+
+test('heading levels sit under the pane: # and ## are h4, ### h5, deeper h6; closing #s go', () => {
+  const levels = notesBlocks('# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six ##\n####### Seven').map((b) =>
+    b.kind === 'heading' ? [b.level, b.runs.map((r) => r.text).join('')] : [b.kind],
+  );
+  expect(levels).toEqual([
+    [4, 'One'],
+    [4, 'Two'],
+    [5, 'Three'],
+    [6, 'Four'],
+    [6, 'Five'],
+    [6, 'Six'],
+    ['paragraph'],
+  ]);
+  expect(notesBlocks('#hashtag'), 'no space: not a heading').toEqual([{ kind: 'paragraph', runs: [{ text: '#hashtag', bold: false }] }]);
+  expect(notesBlocks('## C# notes'), 'a # inside stays').toEqual([{ kind: 'heading', level: 4, runs: [{ text: 'C# notes', bold: false }] }]);
+});
+
+test('a blank line ends a list or a paragraph; a heading ends either; Windows line endings read the same', () => {
+  expect(notesBlocks('- a\n\n- b').map((b) => b.kind)).toEqual(['list', 'list']);
+  expect(notesBlocks('one\n\ntwo').map((b) => b.kind)).toEqual(['paragraph', 'paragraph']);
+  expect(notesBlocks('- a\nafter').map((b) => b.kind), 'a line after a list starts a paragraph').toEqual(['list', 'paragraph']);
+  expect(notesBlocks('para\n- a').map((b) => b.kind)).toEqual(['paragraph', 'list']);
+  expect(notesBlocks('- a\n## H\n- b').map((b) => b.kind)).toEqual(['list', 'heading', 'list']);
+  expect(notesBlocks('text\n## H\nmore').map((b) => b.kind)).toEqual(['paragraph', 'heading', 'paragraph']);
+  expect(notesBlocks('## A\r\n- b\r\n\r\nc\rd')).toEqual(notesBlocks('## A\n- b\n\nc\nd'));
+  expect(notesBlocks('  - indented')).toEqual([{ kind: 'list', items: [[{ text: 'indented', bold: false }]] }]);
+  expect(notesBlocks('-not a bullet')).toEqual([{ kind: 'paragraph', runs: [{ text: '-not a bullet', bold: false }] }]);
+  expect(notesBlocks('')).toEqual([]);
+  expect(notesBlocks('\n  \n\t\n')).toEqual([]);
+});
+
+test('notes never carry markup: an injection attempt is plain text in the blocks', () => {
+  const attack = '<img src=x onerror=alert(1)>';
+  const md = `## Summary <script>alert(1)</script>\n${attack}\n- **<b onclick=alert(1)>x</b>**\n- [link](javascript:alert(1)) &amp; &lt;`;
+  const blocks = notesBlocks(md);
+  expect(blocks).toEqual([
+    { kind: 'heading', level: 4, runs: [{ text: 'Summary <script>alert(1)</script>', bold: false }] },
+    { kind: 'paragraph', runs: [{ text: attack, bold: false }] },
+    {
+      kind: 'list',
+      items: [[{ text: '<b onclick=alert(1)>x</b>', bold: true }], [{ text: '[link](javascript:alert(1)) &amp; &lt;', bold: false }]],
+    },
+  ]);
+  // Every block is text runs and nothing else: no field holds HTML for the view to inject.
+  for (const block of blocks) {
+    const runs = block.kind === 'list' ? block.items.flat() : block.runs;
+    for (const run of runs) expect(Object.keys(run).sort()).toEqual(['bold', 'text']);
+  }
+});
+
 test('the status alert: action error, then failure, then model error', () => {
   const failed: Snapshot = { ...base, phase: 'failed', error: 'boom', modelError: 'no model' };
   expect(statusAlert(failed, 'act')).toBe('act');
@@ -394,6 +583,11 @@ test('the status alert: action error, then failure, then model error', () => {
   expect(statusAlert({ ...failed, phase: 'ready' }, null)).toBe('no model');
   expect(statusAlert({ ...base, modelError: 'no model' }, 'act')).toBe('act');
   expect(statusAlert(base, null)).toBeNull();
+  const others = "Others' voices are not being captured: there is no output device. Only your microphone is recording.";
+  const meeting: Snapshot = { ...base, phase: 'recording', meeting: true, othersError: others, modelError: 'no model' };
+  expect(statusAlert(meeting, null), "why the others are not heard, before the model's error").toBe(others);
+  expect(statusAlert(meeting, 'act')).toBe('act');
+  expect(statusAlert({ ...meeting, phase: 'failed', error: 'boom' }, null)).toBe('boom');
 });
 
 test('the default toggle shortcut is the core\'s Opt+Cmd+D', () => {
@@ -473,4 +667,40 @@ test('capturing a shortcut reads the key code, not the character', () => {
   expect(capture({ altKey: true, metaKey: true }, 'Escape')).toEqual({ kind: 'cancel' });
   expect(capture({}, '')).toEqual({ kind: 'badKey' });
   expect(capture({ altKey: true }, 'ArrowLeft')).toEqual({ kind: 'badKey' });
+});
+
+test('⌘⌫ asks to move the shown entry to the Trash, and only ⌘⌫ alone', () => {
+  expect(deletesEntry(press('Backspace', { metaKey: true }))).toBe(true);
+  expect(deletesEntry(press('Backspace'))).toBe(false);
+  expect(deletesEntry(press('Delete', { metaKey: true }))).toBe(false);
+  for (const mod of ['ctrlKey', 'altKey', 'shiftKey'] as const) {
+    expect(deletesEntry(press('Backspace', { metaKey: true, [mod]: true })), mod).toBe(false);
+  }
+  expect(DELETE_SHORTCUT).toEqual({ aria: 'Meta+Backspace', hint: '⌘⌫' });
+  expect(DELETE_TITLE).toBe(`Move to Trash (${DELETE_SHORTCUT.hint})`);
+});
+
+test('an entry exports as the core writes it: name heading, blank line, transcript, one newline', () => {
+  expect(entryMarkdown('Board notes', 'First.\n\nSecond. \n\n')).toBe('# Board notes\n\nFirst.\n\nSecond.\n');
+  expect(entryMarkdown('x', 'kept\u00a0\u3000')).toBe('# x\n\nkept\n');
+  expect(entryMarkdown('x', 'zero width\uFEFF')).toBe('# x\n\nzero width\uFEFF\n');
+  expect(entryMarkdown('x', '')).toBe('# x\n\n\n');
+});
+
+test('Export suggests a file name from the entry name', () => {
+  expect(exportFileName('Board notes')).toBe('Board notes.md');
+  expect(exportFileName(' a/b: c ')).toBe('a-b- c.md');
+  expect(exportFileName('   ')).toBe('Recording.md');
+  expect(exportFileName('A dictated note.')).toBe('A dictated note.md');
+  expect(exportFileName(' ... ')).toBe('Recording.md');
+  expect(exportFileName('é'.repeat(120))).toBe(`${'é'.repeat(100)}.md`);
+  expect(exportFileName(`${'a'.repeat(99)} b`)).toBe(`${'a'.repeat(99)}.md`);
+  expect(exportedNotice('/Users/me/Board notes.md')).toBe('Exported to Board notes.md.');
+  expect(exportedNotice('Board notes.md')).toBe('Exported to Board notes.md.');
+});
+
+test('rename and export requests are the fixture shapes as JSON', () => {
+  const shapes = JSON.parse(readFileSync(resolve(process.cwd(), '../../crates/scriber-core/tests/fixtures/bridge-shapes.json'), 'utf8')) as Record<string, Record<string, unknown>>;
+  expect(JSON.parse(renameRequest('20261026-140309', 'Board notes'))).toEqual(shapes.entryRename);
+  expect(JSON.parse(exportRequest('20261026-140309', '/Users/me/Documents/Board notes.md'))).toEqual(shapes.entryExport);
 });

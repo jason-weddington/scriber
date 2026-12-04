@@ -1,17 +1,20 @@
 //! The menu bar's pure decisions: the toggle table, the six items and their
 //! flags, the shortcut grammar, the three icons and the busy icon's pulse
-//! frames, the notification rule, the copy sound's rule and the log lines.
+//! frames, the notification rule, the copy sound's rule, the paste rule and
+//! the log lines.
 
 #[expect(dead_code, reason = "these tests need only some of the fakes")]
 mod common;
 
 #[cfg(test)]
 mod tests {
+    use scriber_core::cleanup;
     use scriber_core::dictation::{COPIED, Dictation, DictationError, NOTHING_HEARD};
     use scriber_core::menubar::{
-        COPY_SOUND, DEFAULT_PAUSE_SHORTCUT, DEFAULT_SHORTCUT, Icon, Item, Log, PULSE_TICK_MS,
-        Sound, Toggle, accelerator, accelerator_or_default, icon, icon_at, items, notice, pause,
-        sound, toggle,
+        ACCESSIBILITY_PANE, COPY_SOUND, DEFAULT_PAUSE_SHORTCUT, DEFAULT_SHORTCUT, Finish, Icon,
+        Item, Log, PASTE_DELAY_MS, PULSE_TICK_MS, Paste, Sound, Toggle, accelerator,
+        accelerator_or_default, icon, icon_at, items, may_post, notice, pause, should_paste, sound,
+        toggle,
     };
     use scriber_core::model::{Action, Phase, Snapshot};
 
@@ -88,6 +91,12 @@ mod tests {
             partial: String::new(),
             raw_text: None,
             post_processing: false,
+            entry_status: None,
+            changes: None,
+            vocabulary_view: None,
+            meeting: false,
+            others_error: None,
+            archived: None,
         }
     }
 
@@ -413,6 +422,177 @@ mod tests {
                 snapshot.phase
             );
         }
+    }
+
+    /// The paste rule as the spec states it, clause by clause, for the
+    /// table test to compare with.
+    fn paste_spec(previous: Phase, now: &Snapshot, on: bool, from: Finish, cleanup: &str) -> Paste {
+        let copied = now.notice.as_deref() == Some(COPIED);
+        let kept = matches!(cleanup, "off" | "unchanged" | "cleaned");
+        match (now.phase, previous) {
+            (Phase::Finished, Phase::Finished) => Paste::AlreadyFinished,
+            (Phase::Finished, _) if !on => Paste::Off,
+            (Phase::Finished, _) if from == Finish::Window => Paste::Window,
+            (Phase::Finished, _) if !copied => Paste::Notice,
+            (Phase::Finished, _) if !kept => Paste::Cleanup,
+            (Phase::Finished, _) => Paste::Paste,
+            _ => Paste::NotFinished,
+        }
+    }
+
+    #[test]
+    fn the_paste_rule_is_pinned_for_every_combination() {
+        let notices = [
+            Some(COPIED),
+            Some("Copied to the clipboard. Could not keep the exact audio of the parts: nope."),
+            Some(NOTHING_HEARD),
+            Some("Could not copy to the clipboard: nope. Use Copy to try again."),
+            None,
+        ];
+        let cleanups = [
+            cleanup::OFF,
+            cleanup::UNCHANGED,
+            cleanup::CLEANED,
+            cleanup::FAILED,
+            "rejected-empty",
+            "rejected-new-words",
+            "",
+        ];
+        let mut pasted = 0;
+        for previous in PHASES {
+            for phase in PHASES {
+                for notice in notices {
+                    for on in [false, true] {
+                        for from in [Finish::Window, Finish::Shortcut, Finish::Menu] {
+                            for cleanup in cleanups {
+                                let mut now = finished(notice, 1);
+                                now.phase = phase;
+                                let want = paste_spec(previous, &now, on, from, cleanup);
+                                assert_eq!(
+                                    should_paste(previous, &now, on, from, cleanup),
+                                    want,
+                                    "{previous} -> {phase}, {notice:?}, on {on}, {from:?}, {cleanup:?}"
+                                );
+                                if want == Paste::Paste {
+                                    pasted += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Six phases before finished, two gestures, three kept cleanups.
+        assert_eq!(pasted, 6 * 2 * 3, "only the copied transition pastes");
+        let now = finished(Some(COPIED), 1);
+        for (previous, on, from, cleanup, want) in [
+            (
+                Phase::Transcribing,
+                true,
+                Finish::Shortcut,
+                cleanup::OFF,
+                Paste::Paste,
+            ),
+            (
+                Phase::Transcribing,
+                true,
+                Finish::Menu,
+                cleanup::CLEANED,
+                Paste::Paste,
+            ),
+            (
+                Phase::Finished,
+                false,
+                Finish::Window,
+                cleanup::FAILED,
+                Paste::AlreadyFinished,
+            ),
+            (
+                Phase::Transcribing,
+                false,
+                Finish::Window,
+                cleanup::FAILED,
+                Paste::Off,
+            ),
+            (
+                Phase::Transcribing,
+                true,
+                Finish::Window,
+                cleanup::FAILED,
+                Paste::Window,
+            ),
+            (
+                Phase::Transcribing,
+                true,
+                Finish::Menu,
+                cleanup::FAILED,
+                Paste::Cleanup,
+            ),
+        ] {
+            assert_eq!(
+                should_paste(previous, &now, on, from, cleanup),
+                want,
+                "clause order: {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paste_is_posted_only_with_the_permission_and_another_app_in_front() {
+        assert_eq!(may_post(true, false), Paste::Paste, "allowed, another app");
+        assert_eq!(may_post(true, true), Paste::Frontmost, "Scriber in front");
+        assert_eq!(may_post(false, false), Paste::Permission, "not allowed");
+        assert_eq!(
+            may_post(false, true),
+            Paste::Permission,
+            "the permission first"
+        );
+    }
+
+    #[test]
+    fn the_paste_names_and_constants_are_pinned() {
+        assert_eq!(PASTE_DELAY_MS, 150, "the delay after the copy");
+        assert_eq!(
+            ACCESSIBILITY_PANE,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "the pane"
+        );
+        assert_eq!(Finish::default(), Finish::Window, "the window by default");
+        for (from, want) in [
+            (Finish::Window, "window"),
+            (Finish::Shortcut, "shortcut"),
+            (Finish::Menu, "menu"),
+        ] {
+            assert_eq!(from.name(), want, "{from:?}");
+        }
+        for (paste, want) in [
+            (Paste::Paste, "paste"),
+            (Paste::Off, "off"),
+            (Paste::NotFinished, "not_finished"),
+            (Paste::AlreadyFinished, "already_finished"),
+            (Paste::Window, "window"),
+            (Paste::Notice, "notice"),
+            (Paste::Cleanup, "cleanup"),
+            (Paste::Permission, "permission"),
+            (Paste::Frontmost, "frontmost"),
+        ] {
+            assert_eq!(paste.reason(), want, "{paste:?}");
+        }
+        let line = serde_json::to_string(&Log::Paste {
+            from: "shortcut",
+            phase: "finished",
+            previous: "transcribing",
+            paste_into_app: true,
+            reason: "paste",
+            outcome: "failed",
+            error: Some("the keystroke was refused"),
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"{"event":"paste","from":"shortcut","phase":"finished","previous":"transcribing","paste_into_app":true,"reason":"paste","outcome":"failed","error":"the keystroke was refused"}"#,
+            "compact, no transcript"
+        );
     }
 
     #[test]

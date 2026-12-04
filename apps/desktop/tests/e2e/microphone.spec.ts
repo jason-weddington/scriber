@@ -74,7 +74,7 @@ test('the control is not shown while a library entry is', async ({ page }) => {
   await open(page, { library: '30' });
   await press(page, 'New');
   await expect(mic(page)).toHaveCount(1);
-  await page.locator('#library li').first().getByRole('button').click();
+  await page.locator('#library li').first().getByRole('button').first().click();
   await expect(page.getByRole('heading', { level: 2 })).toBeVisible();
   await expect(mic(page)).toHaveCount(0);
 });

@@ -324,9 +324,71 @@ progress {
   gap: 8px;
 }
 
-.transcript > label {
+/* The transcript's name and its tools (Show changes, the redos, Edit; Save
+   and Cancel while editing), at one height whatever tools it has, so none
+   coming or going moves the box below. */
+.transcript-head {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+}
+
+.transcript-head > label,
+.transcript-name {
   font-weight: 600;
+}
+
+.transcript-tools {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+button.tool {
+  height: 28px;
+  padding: 0 12px;
+}
+
+button.entry-action[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* The changes from Whisper's text, in the transcript box's place: inserted
+   words underlined, deleted ones struck through, each tinted too. */
+.changes {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 52px 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.changes:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.changes ins {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+}
+
+.changes del {
+  color: inherit;
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+  background: color-mix(in srgb, var(--error) 16%, transparent);
 }
 
 .transcript-box {
@@ -451,8 +513,35 @@ button.icon {
 }
 
 .library li {
+  position: relative;
   flex-shrink: 0;
   border-bottom: 1px solid var(--line);
+}
+
+/* Each row's small trash button, top right; shown on hover, focus or
+   selection so the list stays quiet. The row's text keeps clear of it. */
+.library li > button:first-child {
+  padding-right: 28px;
+}
+
+.library li button.row-delete {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: auto;
+  padding: 3px;
+  color: var(--muted);
+  opacity: 0;
+}
+
+.library li:hover button.row-delete,
+.library li:focus-within button.row-delete,
+.library li:has(> button[aria-current='true']) button.row-delete {
+  opacity: 1;
+}
+
+.library li button.row-delete:hover:not(:disabled) {
+  color: var(--error);
 }
 
 .library li button {
@@ -470,6 +559,54 @@ button.icon {
 
 .library li button[aria-current='true'] {
   background: var(--line);
+}
+
+/* Selecting: each row is its checkbox and its text. */
+.library li.checkable label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.library li.checkable input {
+  flex-shrink: 0;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.entry-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* The bar under the list while selecting: how many, Move to Trash, Cancel. */
+.select-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.select-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.select-bar button {
+  padding: 3px 10px;
+  font-size: 13px;
 }
 
 .entry-summary {
@@ -519,12 +656,344 @@ button.icon {
   outline-offset: -2px;
 }
 
-/* An entry shown in the main pane. */
-.entry-heading {
+/* An entry shown in the main pane: its name (a text field while renamed,
+   the same height, so nothing moves) and the pencil beside it, then Export,
+   Reveal in Finder and Move to Trash at the end of the row. Each is a
+   bordered 28 px icon button with a 16 px glyph, visible at rest. */
+.entry-head {
   flex-shrink: 0;
-  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+}
+
+.entry-heading,
+.entry-rename {
+  height: 28px;
   font-size: 15px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+.entry-heading {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.entry-rename {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+}
+
+.entry-rename:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.entry-actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+button.entry-action {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+button.entry-action:hover:not(:disabled) {
+  color: var(--text);
+}
+
+button.entry-delete:hover:not(:disabled) {
+  color: var(--error);
+}
+
+.entry-when {
+  flex-shrink: 0;
+  margin: -4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+/* The shown entry's player, below its date: the play/pause button, the
+   position slider filling the row, then elapsed / total in a width that
+   holds "00:00 / 00:00", so the slider never moves while it plays. */
+.player {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+}
+
+.player-position {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.player-position:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.player-time {
+  flex-shrink: 0;
+  min-width: 11ch;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* The drawer's search field, above the list, with the Select toggle beside it. */
+.library-search {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 2px;
+}
+
+.library-search button.select-toggle {
+  flex-shrink: 0;
+  padding: 4px;
+}
+
+.library-search button.select-toggle[aria-pressed='true'] {
+  color: var(--accent);
+}
+
+.library-search input {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.library-search input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.library-search input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* The confirmation before a recording goes to the Trash, and the one before an unsaved edit is discarded. */
+.confirm,
+.ask {
+  margin: auto;
+  padding: 16px;
+  width: min(380px, calc(100vw - 32px));
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 30%);
+}
+
+.confirm::backdrop,
+.ask::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.confirm h2,
+.ask h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.confirm p,
+.ask p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.confirm-label {
+  font-weight: 600;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+button.danger {
+  color: var(--accent-text);
+  background: var(--error);
+  border-color: var(--error);
+}
+
+
+/* The vocabulary editor: a modal over Settings. Its list scrolls inside a box
+   of fixed height, so filtering or editing never moves the form below it. */
+.vocab {
+  margin: auto;
+  padding: 0;
+  width: min(440px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100vh - 2 * var(--band-height));
+  overflow: hidden;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 30%);
+}
+
+.vocab[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.vocab::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.vocab-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.vocab input {
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.vocab input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.vocab-list {
+  flex: none;
+  height: min(240px, 40vh);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.vocab-list ul {
+  margin: 0;
+  padding: 2px 0;
+  list-style: none;
+}
+
+.vocab-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 4px 0 8px;
+}
+
+.vocab-list li:hover,
+.vocab-list li:focus-within {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.vocab-term {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.vocab-spoken {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.vocab-term + .vocab-promote,
+.vocab-term + .vocab-remove {
+  margin-left: auto;
+}
+
+.vocab-promote {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+button.vocab-remove {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}
+
+.vocab-empty {
+  margin: 0;
+  padding: 8px;
+  color: var(--muted);
+}
+
+.vocab-add {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vocab-add input {
+  flex: 1 1 0;
+}
+
+.vocab-add button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.vocab .error {
+  font-size: 12px;
 }
 
 /* Settings: a centred modal over a dimming overlay. */
@@ -585,6 +1054,20 @@ button.icon {
   color: var(--muted);
 }
 
+/* The line under the cleanup backend: two lines reserved, so switching
+   between the short local sentence and the Claude one moves nothing; the
+   Claude one (text leaves the Mac) is in the body colour and bold. */
+.settings .privacy {
+  margin: 0;
+  min-height: calc(2lh);
+  color: var(--muted);
+}
+
+.settings .privacy.off-mac {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .version {
   margin: 4px 0 0;
   color: var(--muted);
@@ -638,6 +1121,16 @@ button.icon {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* The paste switch's permission line: always one line (the full sentence on
+   hover), so the answer read when Settings opens moves nothing. */
+.vocabulary .permission {
+  margin: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .switch input {
@@ -787,4 +1280,130 @@ button:active:not(:disabled, [aria-current='true']) {
 .partial:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* ---- meetings ---- */
+
+/* The line under Record meeting in ready. */
+.hint {
+  flex-shrink: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* "Meeting" in the band beside the time while the session is a meeting: in
+   the recording colour while it records, like the time. */
+.meeting-label {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border: 1px solid currentcolor;
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.meeting-label.live {
+  color: var(--recording);
+}
+
+/* A meeting's two meters, You and Others, share the free height; each is
+   labelled above its bars. */
+.meter.labelled {
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.meter-label {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+/* A meeting entry's notes over its transcript: the two split the pane, and
+   each scrolls inside itself, so the notes being written moves nothing. */
+.notes {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notes .transcript-name {
+  margin: 0;
+  font-size: inherit;
+}
+
+.transcript.beside-notes {
+  flex-basis: 0;
+}
+
+.notes-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.notes-body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.notes-body h4,
+.notes-body h5,
+.notes-body h6 {
+  margin: 10px 0 2px;
+  font-size: 13px;
+}
+
+.notes-body > :first-child {
+  margin-top: 0;
+}
+
+.notes-body p,
+.notes-body ul {
+  margin: 0 0 6px;
+}
+
+.notes-body ul {
+  padding-left: 20px;
+}
+
+.notes-none {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+}
+
+.notes-none p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The two-person glyph before a meeting's time in the drawer. */
+.entry-kind {
+  display: inline-flex;
+  margin-right: 4px;
+  vertical-align: -1px;
 }

@@ -229,6 +229,43 @@ pub trait Files {
     ///
     /// The file cannot be renamed.
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Moves the folder at `folder`, with everything in it, to the user's
+    /// Trash, where it can still be recovered.
+    ///
+    /// # Errors
+    ///
+    /// The folder is missing or cannot be moved.
+    fn trash(&self, folder: &str) -> Result<(), PortError>;
+
+    /// Moves the folder at `from`, with everything in it, to `to` in one
+    /// step (a rename within the data folder), creating `to`'s parent
+    /// folder if needed. Never replaces anything: it refuses when anything
+    /// is at `to` already.
+    ///
+    /// # Errors
+    ///
+    /// There is no folder at `from`, something is at `to`, or the folder
+    /// cannot be moved.
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Shows the file or folder at `path` selected in the user's file
+    /// manager (the Finder on macOS), changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is at `path`, or the file manager cannot show it.
+    fn reveal(&self, path: &str) -> Result<(), PortError>;
+
+    /// Opens `url` with the system's opener (macOS's `open`), as
+    /// [`crate::model::Action::OpenAccessibility`] does with
+    /// [`crate::menubar::ACCESSIBILITY_PANE`], changing nothing in the data
+    /// folder.
+    ///
+    /// # Errors
+    ///
+    /// The opener cannot be started or fails.
+    fn open_url(&self, url: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.
@@ -298,6 +335,15 @@ pub trait Encoder {
     ///
     /// The encoder is missing or fails.
     fn to_m4a(&self, wav: &str, m4a: &str) -> Result<(), PortError>;
+
+    /// Decodes the M4A file at `m4a` as a 16 kHz mono 16-bit PCM WAV file at
+    /// `wav`, so a library entry's audio can be transcribed again; both paths
+    /// are relative to the data folder.
+    ///
+    /// # Errors
+    ///
+    /// The decoder is missing or fails.
+    fn to_wav(&self, m4a: &str, wav: &str) -> Result<(), PortError>;
 }
 
 /// A local language model, for a library entry's one-sentence summary.
@@ -332,6 +378,17 @@ pub trait Cleaner {
         system: &str,
         request: &str,
     ) -> Result<crate::cleanup::Reply, PortError>;
+
+    /// The model's answer, as text, to a meeting's `transcript` under the
+    /// notes prompt `system` ([`crate::meeting::PROMPT`]); judging it is the
+    /// core's job ([`crate::meeting::accept`]). `model` is as for
+    /// [`Self::clean`].
+    ///
+    /// # Errors
+    ///
+    /// The model cannot be reached, answers with an error, or the reply was
+    /// cut off.
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError>;
 }
 
 /// A word list of ordinary English words, consulted both to distinguish
@@ -381,6 +438,9 @@ pub struct Ports<'a> {
     /// ([`crate::context`]) and vocabulary learning ([`crate::learn`],
     /// [`crate::cleanup`]); `None` disables those dictionary checks.
     pub lexicon: Option<&'a dyn Lexicon>,
+    /// The Mac's system audio, a meeting's second track
+    /// ([`crate::meeting`]); `None` refuses meetings.
+    pub system_audio: Option<&'a dyn Recorder>,
 }
 
 impl<'a> Ports<'a> {
@@ -405,6 +465,7 @@ impl<'a> Ports<'a> {
             library: None,
             cleaner: None,
             lexicon: None,
+            system_audio: None,
         }
     }
 
@@ -423,6 +484,15 @@ impl<'a> Ports<'a> {
     pub fn with_cleaner(self, cleaner: &'a dyn Cleaner) -> Self {
         Self {
             cleaner: Some(cleaner),
+            ..self
+        }
+    }
+
+    /// These ports, recording a meeting's second track from `system_audio`.
+    #[must_use]
+    pub fn with_system_audio(self, system_audio: &'a dyn Recorder) -> Self {
+        Self {
+            system_audio: Some(system_audio),
             ..self
         }
     }

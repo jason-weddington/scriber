@@ -204,6 +204,22 @@ pub(crate) struct FakeFiles {
     pub(crate) fail_remove: Cell<bool>,
     pub(crate) fail_append: Cell<bool>,
     pub(crate) fail_rename: Cell<bool>,
+    pub(crate) fail_trash: Cell<bool>,
+    /// Makes [`Files::trash`] fail for a folder ending with this.
+    pub(crate) fail_trash_suffix: RefCell<Option<String>>,
+    pub(crate) fail_move: Cell<bool>,
+    /// Makes [`Files::move_folder`] fail when its `from` ends with this.
+    pub(crate) fail_move_suffix: RefCell<Option<String>>,
+    /// Folders moved via [`Files::move_folder`], as (from, to), in order.
+    pub(crate) moved: RefCell<Vec<(String, String)>>,
+    /// Folders moved to the Trash via [`Files::trash`], in order.
+    pub(crate) trashed: RefCell<Vec<String>>,
+    pub(crate) fail_reveal: Cell<bool>,
+    /// Paths shown in the file manager via [`Files::reveal`], in order.
+    pub(crate) revealed: RefCell<Vec<String>>,
+    pub(crate) fail_open_url: Cell<bool>,
+    /// URLs opened via [`Files::open_url`], in order.
+    pub(crate) opened_urls: RefCell<Vec<String>>,
     /// Makes a write fail when its path ends with this.
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
@@ -323,6 +339,87 @@ impl Files for FakeFiles {
             .remove(from)
             .ok_or_else(|| PortError("no such file".to_string()))?;
         let _: Option<_> = files.insert(to.to_string(), bytes);
+        Ok(())
+    }
+
+    fn trash(&self, folder: &str) -> Result<(), PortError> {
+        if self.fail_trash.get()
+            || self
+                .fail_trash_suffix
+                .borrow()
+                .as_deref()
+                .is_some_and(|suffix| folder.ends_with(suffix))
+        {
+            return Err(PortError("the Trash is unavailable".to_string()));
+        }
+        let prefix = format!("{folder}/");
+        let mut files = self.files.borrow_mut();
+        let before = files.len();
+        files.retain(|path, _| !path.starts_with(&prefix));
+        if files.len() == before {
+            return Err(PortError("no such folder".to_string()));
+        }
+        self.trashed.borrow_mut().push(folder.to_string());
+        Ok(())
+    }
+
+    fn move_folder(&self, from: &str, to: &str) -> Result<(), PortError> {
+        if self.fail_move.get()
+            || self
+                .fail_move_suffix
+                .borrow()
+                .as_deref()
+                .is_some_and(|suffix| from.ends_with(suffix))
+        {
+            return Err(PortError("the folder is in use".to_string()));
+        }
+        let (from_prefix, to_prefix) = (format!("{from}/"), format!("{to}/"));
+        let mut files = self.files.borrow_mut();
+        if files.keys().any(|k| k == to || k.starts_with(&to_prefix)) {
+            return Err(PortError("something is already there".to_string()));
+        }
+        let moving: Vec<String> = files
+            .keys()
+            .filter(|k| k.starts_with(&from_prefix))
+            .cloned()
+            .collect();
+        if moving.is_empty() {
+            return Err(PortError("no such folder".to_string()));
+        }
+        for path in moving {
+            if let Some(bytes) = files.remove(&path) {
+                let rest = path.strip_prefix(&from_prefix).unwrap_or_default();
+                let _: Option<_> = files.insert(format!("{to}/{rest}"), bytes);
+            }
+        }
+        self.moved
+            .borrow_mut()
+            .push((from.to_string(), to.to_string()));
+        Ok(())
+    }
+
+    fn reveal(&self, path: &str) -> Result<(), PortError> {
+        if self.fail_reveal.get() {
+            return Err(PortError("the Finder is unavailable".to_string()));
+        }
+        let prefix = format!("{path}/");
+        let there = self
+            .files
+            .borrow()
+            .keys()
+            .any(|k| k == path || k.starts_with(&prefix));
+        if !there {
+            return Err(PortError("nothing is there".to_string()));
+        }
+        self.revealed.borrow_mut().push(path.to_string());
+        Ok(())
+    }
+
+    fn open_url(&self, url: &str) -> Result<(), PortError> {
+        if self.fail_open_url.get() {
+            return Err(PortError("System Settings is unavailable".to_string()));
+        }
+        self.opened_urls.borrow_mut().push(url.to_string());
         Ok(())
     }
 }
@@ -447,12 +544,15 @@ impl Clock for FakeClock {
     }
 }
 
-/// Records every encode asked for; fails while `fail` is set. Writes
-/// nothing.
+/// Records every encode and decode asked for; fails while `fail` (an
+/// encode) or `fail_decode` (a decode) is set. Writes nothing: a test that
+/// wants a decode's output puts it at the WAV path itself.
 #[derive(Default)]
 pub(crate) struct FakeEncoder {
     pub(crate) calls: RefCell<Vec<(String, String)>>,
     pub(crate) fail: Cell<bool>,
+    pub(crate) decodes: RefCell<Vec<(String, String)>>,
+    pub(crate) fail_decode: Cell<bool>,
 }
 
 impl Encoder for FakeEncoder {
@@ -462,6 +562,17 @@ impl Encoder for FakeEncoder {
             .push((wav.to_string(), m4a.to_string()));
         if self.fail.get() {
             Err(PortError("afconvert is missing".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn to_wav(&self, m4a: &str, wav: &str) -> Result<(), PortError> {
+        self.decodes
+            .borrow_mut()
+            .push((m4a.to_string(), wav.to_string()));
+        if self.fail_decode.get() {
+            Err(PortError("afconvert could not decode it".to_string()))
         } else {
             Ok(())
         }
@@ -491,12 +602,19 @@ impl Summarizer for FakeSummarizer {
 
 /// Answers scripted replies in turn (the request's transcript, unchanged,
 /// when none is left) and records every `(system, request)` it is given.
+/// Notes answer from `notes_answers` in turn ([`NOTES`] when none is left)
+/// and record every `(model, system, transcript)` in `notes_calls`.
 #[derive(Default)]
 pub(crate) struct FakeCleaner {
     pub(crate) answers: RefCell<VecDeque<Result<String, String>>>,
     pub(crate) calls: RefCell<Vec<(String, String)>>,
     pub(crate) models: RefCell<Vec<String>>,
+    pub(crate) notes_answers: RefCell<VecDeque<Result<String, String>>>,
+    pub(crate) notes_calls: RefCell<Vec<(String, String, String)>>,
 }
+
+/// The fake cleaner's notes when no answer is scripted.
+pub(crate) const NOTES: &str = "## Summary\nWe met.\n\n## Decisions\n- None.\n";
 
 impl Cleaner for FakeCleaner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
@@ -521,6 +639,19 @@ impl Cleaner for FakeCleaner {
                 }
                 cleanup::Reply::new(answer)
             })
+            .map_err(PortError)
+    }
+
+    fn notes(&self, model: &str, system: &str, transcript: &str) -> Result<String, PortError> {
+        self.notes_calls.borrow_mut().push((
+            model.to_string(),
+            system.to_string(),
+            transcript.to_string(),
+        ));
+        self.notes_answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Ok(NOTES.to_string()))
             .map_err(PortError)
     }
 }
@@ -563,6 +694,8 @@ pub(crate) struct World {
     pub(crate) summarizer: FakeSummarizer,
     pub(crate) cleaner: FakeCleaner,
     pub(crate) lexicon: FakeLexicon,
+    /// The system audio, a meeting's second track.
+    pub(crate) system: FakeRecorder,
     /// Every progress report a job made through [`World::run`].
     pub(crate) progress: RefCell<Vec<u64>>,
 }
@@ -596,6 +729,11 @@ impl World {
     /// [`Self::library_ports`] with the cleanup model.
     pub(crate) fn library_cleaner_ports(&self) -> Ports<'_> {
         self.library_ports().with_cleaner(&self.cleaner)
+    }
+
+    /// [`Self::library_cleaner_ports`] with the system audio, for meetings.
+    pub(crate) fn meeting_ports(&self) -> Ports<'_> {
+        self.library_cleaner_ports().with_system_audio(&self.system)
     }
 
     /// [`Self::library_cleaner_ports`] with the word list.

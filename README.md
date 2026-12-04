@@ -65,6 +65,8 @@ Each finished dictation with a transcript is kept in `library/<id>/` in the same
 
 Library titles come from a local [Ollama](https://ollama.com) server, if one is running at `http://127.0.0.1:11434` with the `qwen3.8:27b-mlx` model (`ollama pull qwen3.8:27b-mlx`). Until a title arrives, or when Ollama is not running, an entry shows the first words of its transcript instead. The switch "Generate library titles with local AI (Ollama)" in Settings (the gear) turns titles off for new recordings. Nothing is sent anywhere but that local server.
 
+Post-processing (the cleanup pass, off by default) can instead ask Claude: Settings' "Cleanup backend" offers "Claude (Sonnet, via the claude CLI)", which keeps one `claude -p` session of your own [Claude Code](https://docs.anthropic.com/en/docs/claude-code) running (installed and logged in; Scriber looks for `claude` on `PATH`, in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin` and `/usr/local/bin`). This is the one setting that sends text off the Mac: each transcript goes to Anthropic on your account, about $0.0025 per cleanup. It is never chosen for you, and the web server never offers it. To check it by hand (the tests never run the real CLI): choose Claude, turn post-processing on, dictate a sentence with a vocabulary term misheard, and confirm the transcript comes back corrected, that `ps -ax | grep "claude -p"` lists one session, and that it is gone after quitting or switching back to Local AI.
+
 ## Develop
 
 ```sh
@@ -82,6 +84,50 @@ bash scripts/install.sh
 ```
 
 Builds the release app, verifies its signature (ad hoc, so it runs on the machine that built it) and installs it in `/Applications`. The first Record asks for the microphone; allow it in the prompt (or later in System Settings, Privacy & Security, Microphone).
+
+## Use Scriber from Claude Code or Kiro CLI
+
+`scriber-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: an AI coding agent in your terminal launches it and gets three tools.
+
+- `dictate`: records you from the Mac's microphone until you pause (2.5 s of silence by default) or two minutes pass, transcribes it on the Mac, and gives the agent the text. Ask the agent to "take dictation" or "let me say it"; it tells you to start talking.
+- `search_recordings`: searches the Scriber app's library (dictations and meetings) by words in their summary or transcript.
+- `get_recording`: one recording's transcript, plus its notes when it is a meeting.
+
+**Privacy.** Transcription happens on your Mac, but whatever a tool returns (a dictation, a search result, a transcript, meeting notes) goes to the agent, so it is sent to the agent's model provider like the rest of your conversation. The library tools only read the app's data folder; they never change it.
+
+Install it (builds a release binary and copies it to `~/.local/bin/scriber-mcp`):
+
+```sh
+bash scripts/install-mcp.sh
+```
+
+**Claude Code.** Add it for the current project, or with `--scope user` for every project:
+
+```sh
+claude mcp add scriber -- ~/.local/bin/scriber-mcp
+claude mcp add --scope user scriber -- ~/.local/bin/scriber-mcp
+```
+
+Claude Code's tool timeouts for a stdio server are far longer than `dictate`'s 10-minute cap, but it moves a tool call still running after two minutes to a background task (`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`, per its environment-variable reference), so set `max_seconds` under 120 if you want the transcript in the same turn.
+
+**Kiro CLI.** Add the server to `~/.kiro/settings/mcp.json` (every workspace; the Kiro IDE shares this file) or to `.kiro/settings/mcp.json` in a project, with the absolute path to the binary:
+
+```json
+{
+  "mcpServers": {
+    "scriber": {
+      "command": "/Users/<you>/.local/bin/scriber-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+This follows Kiro's MCP configuration page (kiro.dev/docs/mcp/configuration) as of December 2026; check it if your Kiro CLI version reads another location.
+
+**The microphone.** macOS asks for microphone access on behalf of the terminal app that started the agent (Terminal, iTerm2, Ghostty, ...), not Scriber, the first time `dictate` runs; allow it there, or later in System Settings, Privacy & Security, Microphone.
+
+**The speech model.** `dictate` uses the model the Scriber app downloaded (`~/Library/Application Support/com.jasonweddington.scriber/models/ggml-large-v3-turbo.bin`). Without it, it says so and starts its own 1.6 GB download; open the Scriber app once, or run `bash scripts/fetch-model.sh`, instead. `scriber-mcp` keeps its own session and settings in `~/Library/Application Support/com.jasonweddington.scriber-mcp`, apart from the app's, so the two can run at once. `dictate` takes `cleanup: true` to tidy the transcript with your local Ollama model, and `terms` (names and jargon) to spell right.
 
 ## Use the web app
 

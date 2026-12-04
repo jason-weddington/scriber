@@ -29,7 +29,7 @@ use crate::server::{
     CLOSE_UNAUTHORIZED, DICTATION_EVENT, EventHub, LEVEL_EVENT, MAX_WS_PAYLOAD, NOT_AVAILABLE_ERR,
     NoopHooks, SERVER_VERSION, SUBSCRIBER_QUEUE_CAPACITY, ServerHooks, ServerState, WsReadError,
     WsReader, action_name, constant_time_eq, dispatch_text_rpc, format_filtered_event,
-    handle_connection, handle_pcm, phase_name, read_static_asset, router, run_blocking,
+    handle_connection, handle_pcm, host_only, phase_name, read_static_asset, router, run_blocking,
     websocket_accept_key, ws_upgrade, ws_write_frame,
 };
 use crate::tests::fakes::{
@@ -752,6 +752,11 @@ fn production_engine_config_and_cli_entry() {
     assert!(cfg.clipboard.is_none(), "clipboard is None");
     assert!(cfg.library, "library is enabled");
     assert_eq!(
+        cfg.claude,
+        scriber_engine::ClaudeSource::Off,
+        "the server never starts the claude CLI"
+    );
+    assert_eq!(
         cfg.lexicon,
         LexiconSource::Bundled,
         "bundled SCOWL dictionary inherited from EngineConfig::new"
@@ -1274,6 +1279,56 @@ async fn hello_handshake_control_frames_and_4401_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bridge_action_names_are_pinned() {
+    for (action, name) in [
+        (Action::New, "new"),
+        (Action::Record, "record"),
+        (Action::Pause, "pause"),
+        (Action::Resume, "resume"),
+        (Action::Done, "done"),
+        (Action::Discard, "discard"),
+        (Action::Retry, "retry"),
+        (Action::Copy, "copy"),
+        (Action::Accept, "accept"),
+        (Action::DownloadModel, "downloadModel"),
+        (Action::UndoLearn, "undoLearn"),
+        (Action::DeleteEntry, "deleteEntry"),
+        (Action::DeleteEntries, "deleteEntries"),
+        (Action::UndoDelete, "undoDelete"),
+        (Action::FinishDelete, "finishDelete"),
+        (Action::ShowEntry, "showEntry"),
+        (Action::RenameEntry, "renameEntry"),
+        (Action::ExportEntry, "exportEntry"),
+        (Action::RevealEntry, "revealEntry"),
+        (Action::EditEntry, "editEntry"),
+        (Action::CleanEntry, "cleanEntry"),
+        (Action::TranscribeEntry, "transcribeEntry"),
+        (Action::ShowChanges, "showChanges"),
+        (Action::OpenVocabulary, "openVocabulary"),
+        (Action::CloseVocabulary, "closeVocabulary"),
+        (Action::AddTerm, "addTerm"),
+        (Action::RemoveTerm, "removeTerm"),
+        (Action::PromoteTerm, "promoteTerm"),
+        (Action::OpenAccessibility, "openAccessibility"),
+        (Action::RecordMeeting, "recordMeeting"),
+        (Action::WriteNotes, "writeNotes"),
+        (Action::CopyNotes, "copyNotes"),
+        (Action::OpenAudioCapture, "openAudioCapture"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(action).unwrap(),
+            json!(name),
+            "Action {name}"
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(json!(name)).unwrap(),
+            action,
+            "Action {name} parses"
+        );
+    }
+}
+
+#[test]
 fn wire_and_bridge_fixtures_and_enum_values_pinned() {
     let wire: Value = serde_json::from_str(WIRE_FIXTURE).unwrap();
     let bridge: Value = serde_json::from_str(BRIDGE_FIXTURE).unwrap();
@@ -1324,31 +1379,6 @@ fn wire_and_bridge_fixtures_and_enum_values_pinned() {
         bridge["settings"],
         "nested Settings fixture round-trips"
     );
-
-    for (action, name) in [
-        (Action::New, "new"),
-        (Action::Record, "record"),
-        (Action::Pause, "pause"),
-        (Action::Resume, "resume"),
-        (Action::Done, "done"),
-        (Action::Discard, "discard"),
-        (Action::Retry, "retry"),
-        (Action::Copy, "copy"),
-        (Action::Accept, "accept"),
-        (Action::DownloadModel, "downloadModel"),
-        (Action::UndoLearn, "undoLearn"),
-    ] {
-        assert_eq!(
-            serde_json::to_value(action).unwrap(),
-            json!(name),
-            "Action {name}"
-        );
-        assert_eq!(
-            serde_json::from_value::<Action>(json!(name)).unwrap(),
-            action,
-            "Action {name} parses"
-        );
-    }
 
     for (phase, name) in [
         (Phase::Idle, "idle"),
@@ -1490,6 +1520,100 @@ async fn rpc_fixed_values_unavailable_and_real_library() {
     assert_eq!(
         miss_copy["err"], "That recording is no longer in the library.",
         "missing entry error on library_copy"
+    );
+    let (found, _) = client
+        .call(
+            61,
+            "library_list",
+            json!({ "query": secret_transcript.to_uppercase() }),
+        )
+        .await;
+    assert_eq!(found["ok"], list_rep["ok"], "a query finds the entry");
+    let (none, _) = client
+        .call(62, "library_list", json!({ "query": "zzz no such words" }))
+        .await;
+    assert_eq!(none["ok"], json!([]), "a query that matches nothing");
+    let (rename_rep, _) = client
+        .call(
+            63,
+            "dictation_act",
+            json!({
+                "action": "renameEntry",
+                "text": json!({ "id": entry_id, "name": "Board notes" }).to_string(),
+            }),
+        )
+        .await;
+    assert!(
+        rename_rep["ok"]["libraryRevision"].is_u64(),
+        "renameEntry answers with a snapshot: {rename_rep}"
+    );
+    let (renamed, _) = client
+        .call(64, "library_list", json!({ "query": "board NOTES" }))
+        .await;
+    assert_eq!(
+        renamed["ok"][0]["summary"], "Board notes",
+        "listed by its new name"
+    );
+    let host = TempDir::new().unwrap();
+    let export_path = host.path().join("web-export.md");
+    for (idx, action, text) in [
+        (
+            65,
+            "exportEntry",
+            json!({ "id": entry_id, "path": export_path.to_str().unwrap() }).to_string(),
+        ),
+        (66, "revealEntry", entry_id.clone()),
+        (67, "openVocabulary", String::new()),
+        (68, "closeVocabulary", String::new()),
+        (
+            69,
+            "addTerm",
+            json!({ "list": "vocabulary", "term": "Zed", "spoken": "" }).to_string(),
+        ),
+        (
+            70,
+            "removeTerm",
+            json!({ "list": "learned", "term": "Zed" }).to_string(),
+        ),
+        (71, "promoteTerm", "Zed".to_string()),
+    ] {
+        let (rep, _) = client
+            .call(
+                idx,
+                "dictation_act",
+                json!({ "action": action, "text": text }),
+            )
+            .await;
+        assert_eq!(
+            rep,
+            json!({ "id": idx, "err": NOT_AVAILABLE_ERR }),
+            "{action} is not available over the web"
+        );
+    }
+    assert!(!export_path.exists(), "nothing written on the host");
+    let (delete_rep, _) = client
+        .call(
+            19,
+            "dictation_act",
+            json!({ "action": "deleteEntry", "text": entry_id }),
+        )
+        .await;
+    assert!(
+        delete_rep["ok"]["libraryRevision"].is_u64(),
+        "deleteEntry answers with a snapshot: {delete_rep}"
+    );
+    let (relisted, _) = client.call(20, "library_list", json!({})).await;
+    assert_eq!(relisted["ok"], json!([]), "the deleted entry is not listed");
+    let (miss_delete, _) = client
+        .call(
+            21,
+            "dictation_act",
+            json!({ "action": "deleteEntry", "text": entry_id }),
+        )
+        .await;
+    assert_eq!(
+        miss_delete["err"], "That recording is no longer in the library.",
+        "missing entry error on deleteEntry"
     );
 
     drop(client);
@@ -1723,6 +1847,12 @@ impl ServerHooks for BootstrapHook {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                entry_status: None,
+                changes: None,
+                vocabulary_view: None,
+                meeting: false,
+                others_error: None,
+                archived: None,
             };
             hub.publish(Event::Level(0.42));
             hub.publish(Event::Level(0.43));
@@ -1877,6 +2007,18 @@ async fn controlled_concurrent_bootstrap_publish_filtering() {
         )
         .is_none(),
         "level at boundary seq discarded"
+    );
+    assert!(
+        format_filtered_event(
+            &crate::server::HubEvent {
+                seq: 9,
+                event: Event::OthersLevel(0.1),
+            },
+            5,
+            2,
+        )
+        .is_none(),
+        "a system-audio level is never sent"
     );
 
     drop(boot_client);
@@ -2845,8 +2987,48 @@ async fn framing_and_name_and_blocking_edge_cases() {
         (Action::Accept, "accept"),
         (Action::DownloadModel, "downloadModel"),
         (Action::UndoLearn, "undoLearn"),
+        (Action::DeleteEntry, "deleteEntry"),
+        (Action::DeleteEntries, "deleteEntries"),
+        (Action::UndoDelete, "undoDelete"),
+        (Action::FinishDelete, "finishDelete"),
+        (Action::ShowEntry, "showEntry"),
+        (Action::RenameEntry, "renameEntry"),
+        (Action::ExportEntry, "exportEntry"),
+        (Action::RevealEntry, "revealEntry"),
+        (Action::EditEntry, "editEntry"),
+        (Action::CleanEntry, "cleanEntry"),
+        (Action::TranscribeEntry, "transcribeEntry"),
+        (Action::ShowChanges, "showChanges"),
+        (Action::OpenVocabulary, "openVocabulary"),
+        (Action::CloseVocabulary, "closeVocabulary"),
+        (Action::AddTerm, "addTerm"),
+        (Action::RemoveTerm, "removeTerm"),
+        (Action::PromoteTerm, "promoteTerm"),
+        (Action::OpenAccessibility, "openAccessibility"),
+        (Action::RecordMeeting, "recordMeeting"),
+        (Action::WriteNotes, "writeNotes"),
+        (Action::CopyNotes, "copyNotes"),
+        (Action::OpenAudioCapture, "openAudioCapture"),
     ] {
         assert_eq!(action_name(action), want, "action_name {want}");
+        assert_eq!(
+            host_only(action),
+            matches!(
+                action,
+                Action::ExportEntry
+                    | Action::RevealEntry
+                    | Action::OpenVocabulary
+                    | Action::CloseVocabulary
+                    | Action::AddTerm
+                    | Action::RemoveTerm
+                    | Action::PromoteTerm
+                    | Action::OpenAccessibility
+                    | Action::RecordMeeting
+                    | Action::CopyNotes
+                    | Action::OpenAudioCapture
+            ),
+            "host_only {want}"
+        );
     }
 
     // run_blocking converts panic JoinError into shutdown error.

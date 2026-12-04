@@ -6,6 +6,7 @@ macOS dictation app: Rust core, Tauri 2 shell, Svelte 5 frontend. New, Record, P
 
 - `crates/scriber-core` (root cargo workspace): all logic. No Tauri, no async runtime, no direct I/O: every effect is a trait in `src/ports.rs`. Fakes for every port are in `tests/common`. The recording library (`library.rs`, `settings.rs`) adds the `Clock`, `Encoder` and `Summarizer` ports, which travel together in `ports::Library` and are only used with the library on.
 - `crates/scriber-engine` (root cargo workspace): the core plus the real adapters (cpal, whisper-rs, `std::fs`, ureq, jiff, afconvert, Ollama over ureq) and a std-thread job queue, behind a small `Engine` API that any Rust app can depend on. No Tauri, no async runtime, no `axum`. Its fakes are in its own `tests/common`. The gate never needs Ollama or afconvert: the Ollama adapter is tested against an in-process HTTP stub and the afconvert adapter against stub scripts; the lead checks the real ones on the Mac.
+- `crates/scriber-mcp` (root cargo workspace): `scriber-mcp`, a Model Context Protocol server over stdio (JSON-RPC, newline-delimited, blocking loop, no `tokio`) for Claude Code and Kiro CLI, with the tools `dictate` (its own engine in its own data folder, the app's model when present), `search_recordings` and `get_recording` (the desktop app's library, read-only). All logic is tested in process (`src/tests.rs`, fakes in `src/tests/fakes.rs`) over in-memory streams and `Engine::with_adapters`; only `src/main.rs` (the real engine and stdio) is left out of coverage and mutation testing. Same 100% line and zero-survivor bar. Never run it against the real microphone from an agent session.
 - `crates/scriber-server` (root cargo workspace): axum HTTP/WebSocket host around `scriber-engine` (`StreamRecorder`, `clipboard: None`, `library: true`) with shared-token `/ws`, `GET /healthz` and symlink-safe static serving from `SCRIBER_WEB_DIR`. The only crate allowed to depend on `tokio` and `axum`. Held to the same 100% Rust line coverage floor and zero-survivor mutation scope (`src/**/*.rs`, excluding `src/tests*`), tested in process over loopback WebSockets and a loopback HTTP `/api/tags` stub using `Engine::with_adapters` and local fakes (`src/tests/fakes.rs`).
 - `apps/desktop/src-tauri`: its OWN cargo workspace (`apps/desktop/Cargo.toml`, own `Cargo.lock`). A thin client over the engine: the clipboard adapter, the two events and one `#[tauri::command]` per contract entry, each forwarding to the `Engine`.
 - `apps/desktop/src`: Svelte 5 + TypeScript. `src/lib/bridge.ts` is the only file that imports `@tauri-apps/*`; outside Tauri it answers from `src/lib/mock.ts`.
@@ -16,11 +17,12 @@ macOS dictation app: Rust core, Tauri 2 shell, Svelte 5 frontend. New, Record, P
 ```sh
 bash scripts/gate.sh pre-commit      # what every commit must pass (~10 s warm)
 bash scripts/gate.sh full            # everything but mutation testing: coverage, audits, e2e, build
-bash scripts/gate.sh release         # full plus mutation testing over the core, engine and server; release.sh runs it
-cargo nextest run --workspace        # core, engine and server tests while iterating
+bash scripts/gate.sh release         # full plus mutation testing over the core, engine, MCP server and web server; release.sh runs it
+cargo nextest run --workspace        # core, engine, MCP server and web server tests while iterating
 cd apps/desktop && pnpm test         # frontend unit + e2e while iterating
 cd apps/desktop && pnpm dev          # the frontend in a browser, on the mock
 bash scripts/install.sh              # release build, verify the signature, install to /Applications
+bash scripts/install-mcp.sh          # release build of scriber-mcp, copied to ~/.local/bin/scriber-mcp
 bash scripts/fetch-model.sh          # download the speech model into the app data folder (never in the gate)
 bash scripts/smoke.sh                # real-model check: `say` + ffmpeg + the app's Whisper adapter
 bash scripts/exit-check.sh [--control]   # Mac exit check: quitting with the model loaded must not abort
@@ -33,7 +35,7 @@ cargo run --release -p scriber-engine --example extract -- <config.json>   # stu
 - **`scripts/gate.sh` is the definition of done.** The hooks call it, and so should you before you say anything is finished. Run `bash scripts/gate.sh full` for a change of any size.
 - **Hooks check, never fix.** When `fmt` or `cargo-sort` fails, run `cargo fmt --all` or `cargo sort --workspace --grouped` yourself (in both workspaces) and commit again. Never commit with `--no-verify`.
 - **Coverage floors only go up.** They are literals at the top of `scripts/gate.sh` (Rust lines, currently 100; frontend lines, currently 99). When coverage climbs, raise them; never lower one to get a change through.
-- **Zero surviving mutants** in the core, engine and server production source, checked by `gate.sh release`, which release.sh runs; a survivor found there blocks the release and gets a test.
+- **Zero surviving mutants** in the core, engine, MCP server and web server production source, checked by `gate.sh release`, which release.sh runs; a survivor found there blocks the release and gets a test.
 - **Mutation-test your own diff before you finish** any change to `crates/` (including newly added files: stage them with `git add` or diff a commit against `origin/main`): `git diff origin/main > /tmp/my.diff && mkdir -p target/mutants-tmp && TMPDIR="$PWD/target/mutants-tmp" cargo mutants --in-diff /tmp/my.diff --jobs 6`, then add tests until nothing is missed or times out (a loop must provably advance, so a mutated match cannot hang it). It is not a hook and not part of `gate.sh`; it exists so survivors are fixed where the context is, instead of failing the release.
 - **No `#[allow(...)]`.** Use `#[expect(lint, reason = "...")]`, which fails once it is no longer needed.
 - **No logic in `src-tauri`**, and no `@tauri-apps` import outside `bridge.ts`. `scripts/check-architecture.sh` enforces both.

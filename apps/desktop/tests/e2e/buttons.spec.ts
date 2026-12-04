@@ -69,10 +69,10 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the selected library row shows no veil', async ({ page }) => {
       await open(page, { library: '2' });
       const rows = page.locator('#library li');
-      await rows.nth(0).getByRole('button').click();
+      await rows.nth(0).getByRole('button').first().click();
       const selected = page.locator('#library li button[aria-current="true"]');
-      await rows.nth(1).getByRole('button').hover();
-      await expect(rows.nth(1).getByRole('button')).not.toHaveCSS('background-image', 'none');
+      await rows.nth(1).getByRole('button').first().hover();
+      await expect(rows.nth(1).getByRole('button').first()).not.toHaveCSS('background-image', 'none');
       await selected.hover();
       await expect(selected).toHaveCSS('background-image', 'none');
       await page.mouse.down();

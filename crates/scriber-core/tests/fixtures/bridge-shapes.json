@@ -15,7 +15,30 @@
     "learned": ["tightbeam"],
     "partial": "First thought.\n\nsecond thought",
     "rawText": "First thought.\n\nsecond thought",
-    "postProcessing": false
+    "postProcessing": false,
+    "entryStatus": {
+      "id": "20261026-140309",
+      "state": "done",
+      "text": "Saved. Learned: Tightbeam."
+    },
+    "changes": {
+      "id": "session",
+      "parts": [
+        { "kind": "same", "text": "First thought.\n\n" },
+        { "kind": "deleted", "text": "second thought " },
+        { "kind": "inserted", "text": "Second thought." }
+      ]
+    },
+    "vocabularyView": {
+      "vocabulary": [
+        { "term": "Tauri", "spoken": null },
+        { "term": "SQL", "spoken": "sequel" }
+      ],
+      "learned": ["tightbeam"]
+    },
+    "meeting": false,
+    "othersError": null,
+    "archived": "20261026-140309"
   },
   "snapshotFailed": {
     "revision": 7,
@@ -33,7 +56,13 @@
     "learned": [],
     "partial": "First thought.",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "entryStatus": null,
+    "changes": null,
+    "vocabularyView": null,
+    "meeting": false,
+    "othersError": null,
+    "archived": null
   },
   "snapshotPaused": {
     "revision": 4,
@@ -51,7 +80,13 @@
     "learned": [],
     "partial": "First thought.",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "entryStatus": null,
+    "changes": null,
+    "vocabularyView": null,
+    "meeting": true,
+    "othersError": "Others' voices are not being captured: there is no output device. Only your microphone is recording.",
+    "archived": null
   },
   "snapshotPostProcessing": {
     "revision": 5,
@@ -69,7 +104,13 @@
     "learned": [],
     "partial": "First thought.\n\nSecond thought.",
     "rawText": null,
-    "postProcessing": true
+    "postProcessing": true,
+    "entryStatus": null,
+    "changes": null,
+    "vocabularyView": null,
+    "meeting": false,
+    "othersError": null,
+    "archived": null
   },
   "snapshotDownloading": {
     "revision": 1,
@@ -90,12 +131,52 @@
     "learned": [],
     "partial": "",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "entryStatus": null,
+    "changes": null,
+    "vocabularyView": null,
+    "meeting": false,
+    "othersError": null,
+    "archived": null
   },
   "libraryEntry": {
     "id": "20261026-140309",
     "title": "2026-10-26 14:03:09",
-    "summary": "A note about the board."
+    "summary": "A note about the board.",
+    "audio": "audio.m4a",
+    "raw": true,
+    "kind": "meeting",
+    "notes": "## Summary\nWe met.\n"
+  },
+  "libraryEntryDictation": {
+    "id": "20261026-090000",
+    "title": "2026-10-26 09:00:00",
+    "summary": "A dictated note.",
+    "audio": null,
+    "raw": false,
+    "kind": "dictation",
+    "notes": null
+  },
+  "entryEdit": {
+    "id": "20261026-140309",
+    "text": "First thought.\n\nSecond thought."
+  },
+  "entryRename": {
+    "id": "20261026-140309",
+    "name": "Board notes"
+  },
+  "termAdd": {
+    "list": "vocabulary",
+    "term": "SQL",
+    "spoken": "sequel"
+  },
+  "termRemove": {
+    "list": "learned",
+    "term": "tightbeam"
+  },
+  "entryExport": {
+    "id": "20261026-140309",
+    "path": "/Users/me/Documents/Board notes.md"
   },
   "settings": {
     "summaries": true,
@@ -112,7 +193,12 @@
     "modelFolder": "/data/models",
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
-    "copySound": true
+    "copySound": true,
+    "trashAfterDays": 90,
+    "pasteIntoApp": true,
+    "pastePermission": true,
+    "cleanupBackend": "claude",
+    "meetingConsent": true
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",

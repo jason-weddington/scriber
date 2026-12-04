@@ -13,10 +13,11 @@
 // version reads 0.0.0-mock. A green browser test can therefore never be read
 // as proof that the Tauri path works.
 import { getVersion } from '@tauri-apps/api/app';
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { appDataDir, join } from '@tauri-apps/api/path';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { open } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 
 import scowlWords from '../../../../crates/scriber-engine/data/scowl-en-60.txt?raw';
 
@@ -33,8 +34,9 @@ import {
   type WebConnectionConfig,
   type WebUiState,
 } from './bridge-web';
+import { editRequest, exportFileName, exportRequest, renameRequest, termAddRequest, termRemoveRequest } from './format';
 import { Mock } from './mock';
-import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './types';
+import type { Action, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './types';
 
 export { INITIAL_WEB_UI_STATE, projectWebSnapshot, WebCopyError };
 export type {
@@ -51,6 +53,9 @@ export const DICTATION_EVENT = 'dictation-changed';
 
 /** The event src-tauri emits with the input level while recording (LEVEL_EVENT in lib.rs). */
 export const LEVEL_EVENT = 'dictation-level';
+
+/** The event src-tauri emits with the system audio's level while a meeting records (scriber_engine::OTHERS_LEVEL_EVENT, emitted in lib.rs). */
+export const OTHERS_LEVEL_EVENT = 'dictation-others-level';
 
 /** True inside the Tauri webview rather than a plain browser. */
 export function underTauri(): boolean {
@@ -115,6 +120,7 @@ export function identify(): void {
         libraryList,
         libraryGet,
         libraryCopy,
+        libraryAudio,
         settingsGet,
         ollamaModels,
         inputDevices,
@@ -167,11 +173,165 @@ export async function act(action: Action, text = ''): Promise<Snapshot> {
   return invoke<Snapshot>('dictation_act', { action, text });
 }
 
-/** The recording library, newest first. */
-export async function libraryList(): Promise<LibraryEntry[]> {
-  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryList();
-  if (!underTauri()) return mock().libraryList();
-  return invoke<LibraryEntry[]>('library_list');
+/**
+ * Moves library entry `id` to the Trash: `dictation_act` with `deleteEntry`
+ * and the id as its text. Answers with the snapshot, whose `libraryRevision`
+ * has grown so the drawer lists the library again.
+ */
+export async function libraryDelete(id: string): Promise<Snapshot> {
+  return act('deleteEntry', id);
+}
+
+/**
+ * Moves the library entries `ids` to the Trash together: `dictation_act` with
+ * `deleteEntries` and the ids as a JSON array. The core checks every id before
+ * any moves; when only some move it rejects with "Moved N of M to the Trash: …"
+ * (and the library has still changed).
+ */
+export async function libraryDeleteMany(ids: string[]): Promise<Snapshot> {
+  return act('deleteEntries', JSON.stringify(ids));
+}
+
+/** Undo of the last move to the Trash: `dictation_act` with `undoDelete`; the entries are back in the library. */
+export async function libraryUndoDelete(): Promise<Snapshot> {
+  return act('undoDelete');
+}
+
+/** The Undo lapsed: `dictation_act` with `finishDelete`, so the entries the last delete holds go on to the Trash. */
+export async function libraryFinishDelete(): Promise<Snapshot> {
+  return act('finishDelete');
+}
+
+/** Tells the core which entry the window shows (`''`: none), so the automatic clearing never moves it: `dictation_act` with `showEntry`. */
+export async function libraryShow(id: string): Promise<Snapshot> {
+  return act('showEntry', id);
+}
+
+/**
+ * Names library entry `id` `name`: `dictation_act` with `renameEntry` and an
+ * EntryRename as JSON. The name (on one line) replaces the entry's summary
+ * for good; the snapshot's `libraryRevision` has grown.
+ */
+export async function libraryRename(id: string, name: string): Promise<Snapshot> {
+  return act('renameEntry', renameRequest(id, name));
+}
+
+/**
+ * Export…: the native save panel, suggesting `<name>.md` (exportFileName),
+ * then `dictation_act` with `exportEntry` and an EntryExport as JSON, so the
+ * core writes the entry's Markdown there. Resolves to the path written, or
+ * null when the panel was cancelled. In the web build there is no save panel
+ * and the server must not write to its own disk: the browser downloads the
+ * Markdown instead, and this resolves to the file name.
+ */
+export async function libraryExport(id: string, name: string): Promise<string | null> {
+  const file = exportFileName(name);
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryExport(id, name, file);
+  const path = underTauri() ? await save({ defaultPath: file, filters: [{ name: 'Markdown', extensions: ['md'] }] }) : await mock().pickExportFile(file);
+  if (path === null) return null;
+  await act('exportEntry', exportRequest(id, path));
+  return path;
+}
+
+/**
+ * Saves library entry `id`'s transcript as edited (`text`, the whole of it):
+ * `dictation_act` with `editEntry` and an EntryEdit as JSON. The core writes
+ * it atomically, keeps the text before the first edit in transcript.raw.txt,
+ * learns from the edit like Copy, and says so in the snapshot's entryStatus.
+ */
+export async function libraryEdit(id: string, text: string): Promise<Snapshot> {
+  return act('editEntry', editRequest(id, text));
+}
+
+/** Clean up again with local AI: `dictation_act` with `cleanEntry` and the id; the snapshot's entryStatus follows the background job. */
+export async function libraryCleanAgain(id: string): Promise<Snapshot> {
+  return act('cleanEntry', id);
+}
+
+/** Transcribe again: `dictation_act` with `transcribeEntry` and the id; Whisper hears the entry's kept audio again (then cleanup, when on). */
+export async function libraryTranscribeAgain(id: string): Promise<Snapshot> {
+  return act('transcribeEntry', id);
+}
+
+/** Show changes: `dictation_act` with `showChanges` and an entry's id, `session` (SESSION_CHANGES) or '' for none; the snapshot's changes then follow the texts. */
+export async function showChanges(target: string): Promise<Snapshot> {
+  return act('showChanges', target);
+}
+
+/** Manage vocabulary…: `dictation_act` with `openVocabulary`; the snapshot's vocabularyView then carries both lists, read again after every action, until vocabularyHide. */
+export async function vocabularyShow(): Promise<Snapshot> {
+  return act('openVocabulary');
+}
+
+/** The vocabulary editor closed: `dictation_act` with `closeVocabulary`; the snapshot's vocabularyView is null again. */
+export async function vocabularyHide(): Promise<Snapshot> {
+  return act('closeVocabulary');
+}
+
+/** Add term: `dictation_act` with `addTerm` and a TermAdd as JSON; the core checks it, appends the line (or puts a learned term first) and writes the file atomically. */
+export async function termAdd(list: TermList, term: string, spoken: string): Promise<Snapshot> {
+  return act('addTerm', termAddRequest(list, term, spoken));
+}
+
+/** Remove: `dictation_act` with `removeTerm` and a TermRemove as JSON; only that term's line leaves the file. */
+export async function termRemove(list: TermList, term: string): Promise<Snapshot> {
+  return act('removeTerm', termRemoveRequest(list, term));
+}
+
+/** Move to vocabulary: `dictation_act` with `promoteTerm` and the learned term; it joins the glossary and leaves the learned list. */
+export async function termPromote(term: string): Promise<Snapshot> {
+  return act('promoteTerm', term);
+}
+
+/** Open System Settings…: `dictation_act` with `openAccessibility`, so System Settings shows its Accessibility pane, where the user lets Scriber paste. Not offered in the web build (the server refuses it). */
+export async function accessibilityOpen(): Promise<Snapshot> {
+  return act('openAccessibility');
+}
+
+/** Record meeting: `dictation_act` with `recordMeeting`, Record from ready with the Mac's system audio (the others on a call) as a second track. Not offered in the web build (the server refuses it). */
+export async function meetingRecord(): Promise<Snapshot> {
+  return act('recordMeeting');
+}
+
+/** Write notes again: `dictation_act` with `writeNotes` and a meeting entry's id; the notes are written as a job, and the snapshot's entryStatus says how it went. */
+export async function notesWrite(id: string): Promise<Snapshot> {
+  return act('writeNotes', id);
+}
+
+/** Copy notes: `dictation_act` with `copyNotes` and a meeting entry's id, so its notes land on the clipboard. Not offered in the web build (the server refuses it). */
+export async function notesCopy(id: string): Promise<Snapshot> {
+  return act('copyNotes', id);
+}
+
+/** `dictation_act` with `openAudioCapture`, so System Settings shows Privacy & Security, Screen & System Audio Recording, where the user lets Scriber hear other apps. Not offered in the web build (the server refuses it). */
+export async function audioCaptureOpen(): Promise<Snapshot> {
+  return act('openAudioCapture');
+}
+
+/** Reveal in Finder: `dictation_act` with `revealEntry` and the id as text, so the Finder shows the entry's folder. Not offered in the web build (the server refuses it). */
+export async function libraryReveal(id: string): Promise<Snapshot> {
+  return act('revealEntry', id);
+}
+
+/**
+ * Where the webview reads library entry `entry`'s audio: its file
+ * (`entry.audio`, from the core's list) in `library/<id>/` of the app data
+ * folder, through Tauri's asset protocol. tauri.conf.json scopes that
+ * protocol to `$APPDATA/library/<id>/audio.wav` and `audio.m4a`, and the
+ * CSP's `media-src` allows nothing else. Null when the entry keeps no audio.
+ * The web build shows no player and never asks (docs/design-web.md).
+ */
+export async function libraryAudio(entry: LibraryEntry): Promise<string | null> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web' || entry.audio === null) return null;
+  if (!underTauri()) return mock().libraryAudio(entry.id);
+  return convertFileSrc(await join(await appDataDir(), 'library', entry.id, entry.audio));
+}
+
+/** The recording library, newest first: only the entries whose summary or transcript contains `query` (any case) unless it is blank. */
+export async function libraryList(query = ''): Promise<LibraryEntry[]> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().libraryList(query);
+  if (!underTauri()) return mock().libraryList(query);
+  return invoke<LibraryEntry[]>('library_list', { query });
 }
 
 /** One library entry's transcript. */
@@ -289,6 +449,20 @@ export async function onLevel(cb: (level: number) => void): Promise<() => void> 
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return Promise.resolve(web().onLevel(cb));
   if (!underTauri()) return mock().onLevel(cb);
   return listen<number>(LEVEL_EVENT, (e) => {
+    cb(e.payload);
+  });
+}
+
+/**
+ * Subscribes to the system audio's level (0 to 1, about 20 a second) while a
+ * meeting records and the system audio captures: the others on the call.
+ * Never called back in the web build (the server has no system audio and
+ * never sends the event). Resolves to the unsubscribe function.
+ */
+export async function onOthersLevel(cb: (level: number) => void): Promise<() => void> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return Promise.resolve(() => undefined);
+  if (!underTauri()) return mock().onOthersLevel(cb);
+  return listen<number>(OTHERS_LEVEL_EVENT, (e) => {
     cb(e.payload);
   });
 }

@@ -6,5 +6,7 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Scriber records your voice while you dictate and transcribes it on this Mac.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Scriber records the other people on a call, as your Mac plays them, when you record a meeting, and transcribes them on this Mac.</string>
 </dict>
 </plist>

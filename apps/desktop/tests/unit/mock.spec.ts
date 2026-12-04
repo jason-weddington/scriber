@@ -5,6 +5,13 @@ import { expect, test } from '@playwright/test';
 
 import { DEFAULT_PAUSE_SHORTCUT, DEFAULT_TOGGLE_SHORTCUT, LEGAL } from '../../src/lib/format';
 import {
+  ACCESSIBILITY_PANE,
+  AUDIO_CAPTURE_PANE,
+  MEETING_SPLIT_MS,
+  meetingTranscript,
+  MOCK_NOTES,
+  notesFailed,
+  othersNotCaptured,
   COPIED,
   DEFAULT_LEARNED_VOCABULARY,
   DEFAULT_MODEL_FOLDER,
@@ -40,6 +47,18 @@ import {
   NO_INPUT,
   NOT_IN_LIBRARY,
   NOTHING_HEARD,
+  BROKEN_AUDIO,
+  MOCK_AUDIO_MS,
+  EMPTY_NAME,
+  EXPORT_PATH,
+  badRequest,
+  expiredIds,
+  MOVE_REFUSED,
+  NOTHING_TO_UNDO,
+  partlyTrashedText,
+  storedTrashAfter,
+  titleSeconds,
+  trashFailed,
   partFailed,
   storedPauseShortcut,
   storedShortcut,
@@ -49,6 +68,7 @@ import {
   refusal,
   rememberTerms,
   syntheticLevel,
+  syntheticOthersLevel,
   title,
   wordList,
 } from '../../src/lib/mock';
@@ -106,6 +126,28 @@ const CORE_ACTION_NAMES: Record<Action, string> = {
   accept: 'accept',
   downloadModel: 'download the speech model',
   undoLearn: 'undo learning',
+  deleteEntry: 'delete the recording',
+  deleteEntries: 'delete the recordings',
+  undoDelete: 'undo the move to the Trash',
+  finishDelete: 'finish the move to the Trash',
+  showEntry: 'show the recording',
+  renameEntry: 'rename the recording',
+  exportEntry: 'export the recording',
+  revealEntry: 'show the recording in the Finder',
+  editEntry: 'edit the recording',
+  cleanEntry: 'clean up the recording again',
+  transcribeEntry: 'transcribe the recording again',
+  showChanges: 'show the changes',
+  openVocabulary: 'open the vocabulary',
+  closeVocabulary: 'close the vocabulary',
+  addTerm: 'add the term',
+  removeTerm: 'remove the term',
+  promoteTerm: 'move the term to the vocabulary',
+  openAccessibility: 'open System Settings',
+  recordMeeting: 'record a meeting',
+  writeNotes: 'write the notes',
+  copyNotes: 'copy the notes',
+  openAudioCapture: 'open System Settings',
 };
 
 /** A mock driven to `phase` (transcriptions held at 'transcribing'). */
@@ -154,6 +196,148 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
     }
   });
 
+  test('deleteEntry, legal in every phase, moves one entry and bumps the library like the core', async () => {
+    const mock = new Mock('?library=2');
+    const [first, second] = await mock.libraryList();
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('deleteEntry', first?.id ?? '');
+    expect(after.phase, 'still recording').toBe('recording');
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'the core bumps twice').toBe(before.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.id), 'the other stays').toEqual([second?.id]);
+    await expect(mock.act('deleteEntry', first?.id ?? ''), 'gone').rejects.toThrow(NOT_IN_LIBRARY);
+    await expect(mock.act('deleteEntry', '../segments'), 'not an id').rejects.toThrow(NOT_IN_LIBRARY);
+  });
+
+  test('renameEntry, legal in every phase, names an entry for good and bumps the library like the core', async () => {
+    const mock = new Mock('?library=2');
+    const [first, second] = await mock.libraryList();
+    const id = first?.id ?? '';
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('renameEntry', JSON.stringify({ id, name: '  Board\n notes ' }));
+    expect(after.phase, 'still recording').toBe('recording');
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'the core bumps twice').toBe(before.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.summary), 'one line').toEqual(['Board notes', second?.summary]);
+    for (const [text, sentence] of [
+      ['not json', badRequest('renameEntry')],
+      ['5', badRequest('renameEntry')],
+      ['[]', badRequest('renameEntry')],
+      [JSON.stringify({ id }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: 'x', extra: 1 }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: 3 }), badRequest('renameEntry')],
+      [JSON.stringify({ id, name: ' \n ' }), EMPTY_NAME],
+      [JSON.stringify({ id: '../segments', name: 'x' }), NOT_IN_LIBRARY],
+    ] as const) {
+      await expect(mock.act('renameEntry', text), text).rejects.toThrow(sentence);
+    }
+    expect(badRequest('renameEntry')).toBe('That request to rename the recording is not valid.');
+    expect(EMPTY_NAME).toBe('A recording needs a name.');
+  });
+
+  test('a renamed entry keeps its name when the summary lands later', async () => {
+    const mock = new Mock('');
+    mock.handle.hold('summarize');
+    for (const step of ['new', 'record', 'done'] as const) await mock.act(step, '');
+    await settled();
+    const [entry] = await mock.libraryList();
+    await mock.act('renameEntry', JSON.stringify({ id: entry?.id ?? '', name: 'Mine' }));
+    const before = await mock.state();
+    mock.handle.release('summarize');
+    await settled();
+    expect((await mock.libraryList())[0]?.summary, 'the name stays').toBe('Mine');
+    expect((await mock.state()).libraryRevision, 'not bumped').toBe(before.libraryRevision);
+  });
+
+  test('exportEntry writes the core markdown to an absolute .md path, legal in every phase', async () => {
+    const mock = new Mock('?library=1');
+    const [entry] = await mock.libraryList();
+    const id = entry?.id ?? '';
+    await mock.act('new', '');
+    const before = await mock.state();
+    const after = await mock.act('exportEntry', JSON.stringify({ id, path: '/Users/me/A.MD' }));
+    expect(after.revision, 'one bump').toBe(before.revision + 1);
+    expect(after.libraryRevision, 'the library is untouched').toBe(before.libraryRevision);
+    expect(mock.handle.exported).toEqual([{ path: '/Users/me/A.MD', markdown: '# Preloaded recording number 1.\n\nThis is preloaded recording number 1.\n' }]);
+    for (const [text, sentence] of [
+      ['{}', badRequest('exportEntry')],
+      [JSON.stringify({ id, path: 'A.md' }), EXPORT_PATH],
+      [JSON.stringify({ id, path: '/A.txt' }), EXPORT_PATH],
+      [JSON.stringify({ id: 'nope', path: '/A.md' }), NOT_IN_LIBRARY],
+    ] as const) {
+      await expect(mock.act('exportEntry', text), text).rejects.toThrow(sentence);
+    }
+    expect(mock.handle.exported).toHaveLength(1);
+    expect(EXPORT_PATH).toBe('A recording is exported to a Markdown file (.md).');
+  });
+
+  test('revealEntry shows the entry folder, legal in every phase', async () => {
+    const mock = new Mock('?library=1');
+    const [entry] = await mock.libraryList();
+    await mock.act('new', '');
+    await mock.act('record', '');
+    const before = await mock.state();
+    const after = await mock.act('revealEntry', entry?.id ?? '');
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.phase).toBe('recording');
+    expect(mock.handle.revealed).toEqual([`library/${entry?.id ?? ''}`]);
+    await expect(mock.act('revealEntry', '../segments')).rejects.toThrow(NOT_IN_LIBRARY);
+  });
+
+  test('openAccessibility opens the pane, legal in every phase, one bump', async () => {
+    expect(ACCESSIBILITY_PANE).toBe('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+    const mock = new Mock('');
+    const idle = await mock.state();
+    const opened = await mock.act('openAccessibility', '');
+    expect(opened.revision).toBe(idle.revision + 1);
+    expect({ ...opened, revision: idle.revision }).toEqual(idle);
+    await mock.act('new', '');
+    await mock.act('record', '');
+    expect((await mock.act('openAccessibility', '')).phase).toBe('recording');
+    expect(mock.handle.panes).toEqual([ACCESSIBILITY_PANE, ACCESSIBILITY_PANE]);
+  });
+
+  test('the paste setting is off by default and the permission is answered, never stored', async () => {
+    const fresh = await new Mock('').settingsGet();
+    expect([fresh.pasteIntoApp, fresh.pastePermission], 'off, not granted').toEqual([false, false]);
+    const granted = new Mock('?pasteIntoApp=on&pastePermission=granted');
+    expect(await granted.settingsGet()).toMatchObject({ pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama', meetingConsent: false });
+    const mock = new Mock('');
+    const on = await mock.settingsSet({ ...(await mock.settingsGet()), pasteIntoApp: true, pastePermission: true, cleanupBackend: 'ollama', meetingConsent: false });
+    expect([on.pasteIntoApp, on.pastePermission], 'saved; the client cannot grant it').toEqual([true, false]);
+    expect(mock.handle.pasteRequests, 'turning it on asks macOS').toBe(1);
+    await mock.settingsSet({ ...on, summaries: false });
+    await mock.settingsSet({ ...on, pasteIntoApp: false });
+    expect(mock.handle.pasteRequests, 'only off -> on asks').toBe(1);
+    mock.handle.setPastePermission(true);
+    expect((await mock.settingsGet()).pastePermission, 'read again').toBe(true);
+    await mock.settingsSet({ ...on, pasteIntoApp: true });
+    expect(mock.handle.pasteRequests, 'granted: not asked').toBe(1);
+  });
+
+  test('the save panel suggests the name and answers ?save=, a default, or a cancel', async () => {
+    const mock = new Mock('');
+    expect(await mock.pickExportFile('A.md')).toBe('/mock/Documents/A.md');
+    expect(await new Mock('?save=/x/B.md').pickExportFile('A.md')).toBe('/x/B.md');
+    expect(await new Mock('?save=cancel').pickExportFile('A.md')).toBeNull();
+    expect(mock.handle.exportPanels).toEqual(['A.md']);
+  });
+
+  test('library_list with a query matches summaries and transcripts like library::search', async () => {
+    const mock = new Mock('?library=12');
+    const ids = async (q: string): Promise<string[]> => (await mock.libraryList(q)).map((e) => e.id);
+    const all = await ids('');
+    expect(await ids('   '), 'blank is all').toEqual(all);
+    expect(await ids('NUMBER 12.'), 'summary, any case').toEqual([all[11]]);
+    expect(await ids('this  is\tpreloaded recording number 3.'), 'transcript, whitespace runs').toEqual([all[2]]);
+    expect(await ids('number 1'), 'every match, newest first').toEqual([all[0], all[9], all[10], all[11]]);
+    expect(await ids('nowhere')).toEqual([]);
+  });
+
   test('a library entry and the settings have the fixture keys and types', async () => {
     const mock = new Mock('?library=2');
     const [entry] = await mock.libraryList();
@@ -162,10 +346,10 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
       ['libraryEntry', entry],
       ['settings', settings],
     ] as const) {
-      const allowedTypes = types([shapes[name] ?? {}]);
+      const allowedTypes = types(name === 'libraryEntry' ? [shapes.libraryEntry ?? {}, shapes.libraryEntryDictation ?? {}] : [shapes[name] ?? {}]);
       expect(Object.keys(value ?? {}).sort(), `${name} keys`).toEqual([...allowedTypes.keys()].sort());
       for (const [k, v] of Object.entries(value ?? {})) {
-        expect(allowedTypes.get(k)?.has(typeof v), `${name} ${k}`).toBe(true);
+        expect(allowedTypes.get(k)?.has(v === null ? 'null' : typeof v), `${name} ${k}`).toBe(true);
       }
     }
   });
@@ -358,6 +542,73 @@ test('while recording the mock microphone sends a level every LEVEL_MS, and stop
   expect(levels.length, 'silent once discarded or done').toBe(heardWhileRecording);
 });
 
+test('while a meeting records the mock system audio sends its level on the same beat, like Event::OthersLevel', async () => {
+  const wait = (n: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, LEVEL_MS * n));
+  const mock = new Mock('');
+  const mine: number[] = [];
+  const others: number[] = [];
+  mock.onLevel((l) => mine.push(l));
+  mock.onOthersLevel((l) => others.push(l));
+  await mock.act('new', '');
+  await mock.act('record', '');
+  await wait(3);
+  await mock.act('discard', '');
+  expect(mine.length).toBeGreaterThan(0);
+  expect(others, 'a dictation has no system audio').toEqual([]);
+  await mock.act('recordMeeting', '');
+  await wait(5);
+  await mock.act('pause', '');
+  const heard = others.length;
+  expect(heard).toBeGreaterThan(0);
+  expect(others, 'the same windows as the microphone, its own swells').toEqual(mine.slice(-heard).map((_, i) => syntheticOthersLevel(mine.length - heard + i)));
+  expect(new Set(others).size, 'it moves').toBeGreaterThan(1);
+  for (const l of others) expect(l >= 0 && l <= 1, String(l)).toBe(true);
+  await wait(3);
+  expect(others.length, 'silent while paused').toBe(heard);
+  await mock.act('resume', '');
+  await wait(3);
+  expect(others.length, 'Resume restarts it').toBeGreaterThan(heard);
+  await mock.act('done', '');
+  const done = others.length;
+  await wait(3);
+  expect(others.length, 'silent once done').toBe(done);
+  // A long run of windows stays on the 0..1 scale.
+  for (let n = 0; n < 500; n++) expect(syntheticOthersLevel(n) >= 0 && syntheticOthersLevel(n) <= 1).toBe(true);
+});
+
+test('under ?others=silent the system audio sends only zeros, and under ?others=fail nothing', async () => {
+  const wait = (n: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, LEVEL_MS * n));
+  const silent = new Mock('?others=silent');
+  const zeros: number[] = [];
+  silent.onOthersLevel((l) => zeros.push(l));
+  await silent.act('new', '');
+  await silent.act('recordMeeting', '');
+  await wait(4);
+  await silent.act('discard', '');
+  expect(zeros.length).toBeGreaterThan(0);
+  expect(new Set(zeros)).toEqual(new Set([0]));
+  const failing = new Mock('?others=fail');
+  const none: number[] = [];
+  const mine: number[] = [];
+  failing.onOthersLevel((l) => none.push(l));
+  failing.onLevel((l) => mine.push(l));
+  await failing.act('new', '');
+  await failing.act('recordMeeting', '');
+  await wait(4);
+  await failing.act('discard', '');
+  expect(mine.length, 'the microphone still records').toBeGreaterThan(0);
+  expect(none, 'the system audio never started').toEqual([]);
+  // Unsubscribed, a listener hears no more.
+  const later: number[] = [];
+  const unsubscribe = silent.onOthersLevel((l) => later.push(l));
+  unsubscribe();
+  await silent.act('recordMeeting', '');
+  await wait(3);
+  await silent.act('discard', '');
+  expect(later).toEqual([]);
+  expect(zeros.length, 'still subscribed').toBeGreaterThan(4);
+});
+
 test('the mock logs every action asked for, allowed or not', async () => {
   const mock = new Mock('');
   await mock.act('new', '');
@@ -394,6 +645,10 @@ test('titles are local time, zero-padded', () => {
     id: '20261026-085900',
     title: '2026-10-26 08:59:00',
     summary: 'Preloaded recording number 2.',
+    audio: 'audio.wav',
+    raw: false,
+    kind: 'dictation',
+    notes: null,
     transcript: 'This is preloaded recording number 2.',
   });
 });
@@ -415,11 +670,53 @@ test('a finished session is archived with its excerpt, then summarized', async (
   expect(mock.snapshot().libraryRevision).toBe(1);
   const [entry] = await mock.libraryList();
   expect(entry?.summary).toBe('This is part 1 of the...');
+  // Its audio.wav, for good: the mock's encoder fails like afconvert off a Mac, so no encode bumps the revision.
+  expect(entry?.audio).toBe('audio.wav');
   expect(await mock.libraryGet(entry?.id ?? '')).toBe(heard(0, false));
   mock.handle.release('summarize');
   await settled();
   expect((await mock.libraryList())[0]?.summary).toBe(MOCK_SUMMARY);
   expect(events.at(-1)?.libraryRevision).toBe(2);
+});
+
+test('each entry names its audio file, and the mock answers it as a playable WAV', async () => {
+  const mock = new Mock('?library=2');
+  const [first, second] = await mock.libraryList();
+  expect([first?.audio, second?.audio]).toEqual(['audio.wav', 'audio.wav']);
+  expect((await new Mock('?library=2&audio=none').libraryList()).map((e) => e.audio), 'none kept').toEqual([null, null]);
+  const url = await mock.libraryAudio(first?.id ?? '');
+  expect(url.startsWith('data:audio/wav;base64,')).toBe(true);
+  expect(await mock.libraryAudio(second?.id ?? ''), 'made once').toBe(url);
+  const wav = Buffer.from(url.slice('data:audio/wav;base64,'.length), 'base64');
+  expect(wav.toString('latin1', 0, 4)).toBe('RIFF');
+  expect(wav.toString('latin1', 8, 16)).toBe('WAVEfmt ');
+  expect(wav.readUInt16LE(20), 'PCM').toBe(1);
+  expect(wav.readUInt16LE(22), 'mono').toBe(1);
+  const rate = wav.readUInt32LE(24);
+  expect(wav.readUInt16LE(34), '8-bit').toBe(8);
+  expect(wav.toString('latin1', 36, 40)).toBe('data');
+  expect((wav.readUInt32LE(40) * 1000) / rate, 'its length').toBe(MOCK_AUDIO_MS);
+  expect(wav.length).toBe(44 + wav.readUInt32LE(40));
+  expect(Math.max(...wav.subarray(44)) - 128, 'a quiet tone, not silence').toBe(8);
+  await expect(mock.libraryAudio('20200101-000000'), 'not listed').rejects.toThrow(NOT_IN_LIBRARY);
+  await expect(new Mock('?library=1&fail=library_audio').libraryAudio(first?.id ?? '')).rejects.toThrow('Mock failure: library_audio');
+  expect(await new Mock('?library=1&audio=broken').libraryAudio(first?.id ?? '')).toBe(BROKEN_AUDIO);
+});
+
+test("the menu bar's Record starts a session from idle, like Engine::record, and the window hears it", async () => {
+  const mock = new Mock('');
+  const events: Snapshot[] = [];
+  mock.onChange((s) => events.push(s));
+  await mock.handle.menuRecord();
+  expect(mock.snapshot().phase).toBe('recording');
+  expect(mock.handle.acts).toEqual(['new', 'record']);
+  expect(events.at(-1)?.phase).toBe('recording');
+  await mock.act('done', '');
+  await settled();
+  expect(mock.snapshot().phase).toBe('finished');
+  await mock.handle.menuRecord();
+  expect(mock.snapshot().phase, 'from finished, a new session').toBe('recording');
+  expect(mock.handle.acts).toEqual(['new', 'record', 'done', 'new', 'record']);
 });
 
 test('colliding ids take a suffix and list newest first', async () => {
@@ -446,8 +743,8 @@ test('summaries off, or Ollama down, keep the excerpt; nothing is archived from 
 
 test('settings round-trip, and the library calls fail on request', async () => {
   const mock = new Mock('?libraryOpen=0&summaries=off');
-  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).toEqual({
+  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: '/x/terms.txt',
@@ -459,9 +756,9 @@ test('settings round-trip, and the library calls fail on request', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false
   });
-  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
+  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
   await expect(mock.libraryGet('../segments')).rejects.toThrow(NOT_IN_LIBRARY);
   for (const call of ['library_list', 'library_get', 'library_copy', 'settings_get', 'settings_set'] as const) {
     const failing = new Mock(`?fail=${call}&library=1`);
@@ -470,7 +767,7 @@ test('settings round-trip, and the library calls fail on request', async () => {
       library_get: () => failing.libraryGet('20261026-090000'),
       library_copy: () => failing.libraryCopy('20261026-090000'),
       settings_get: () => failing.settingsGet(),
-      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true }),
+      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false }),
     }[call];
     await expect(attempt(), call).rejects.toThrow(`Mock failure: ${call}`);
   }
@@ -487,16 +784,16 @@ test('the copy sound starts on, and ?copySound=off turns it off', async () => {
   expect((await new Mock('?copySound=off').settingsGet()).copySound, '?copySound=off').toBe(false);
   // A plain bool, like cleanup: settings_set carries it through as sent.
   const mock = new Mock('');
-  expect((await mock.settingsSet({ ...(await mock.settingsGet()), copySound: false })).copySound).toBe(false);
+  expect((await mock.settingsSet({ ...(await mock.settingsGet()), copySound: false, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).copySound).toBe(false);
   expect(mock.handle.saved.map((s) => s.copySound), 'saved as sent').toEqual([false]);
 });
 
 test('the vocabulary file is kept like the engine keeps it', async () => {
   const mock = new Mock('');
   expect((await mock.settingsGet()).vocabulary, 'the default, as a path').toBe(MOCK_VOCABULARY);
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
-  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).toEqual({
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
+  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: MOCK_VOCABULARY,
@@ -508,10 +805,10 @@ test('the vocabulary file is kept like the engine keeps it', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false
   });
   // Stored as '': a later '' keeps the default rather than an old path.
-  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).vocabulary).toBe(MOCK_VOCABULARY);
+  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false })).vocabulary).toBe(MOCK_VOCABULARY);
   expect(mock.handle.saved.map((s) => s.vocabulary), 'saved as sent').toEqual(['/x/terms.txt', '', MOCK_VOCABULARY, '']);
 });
 
@@ -646,7 +943,7 @@ test('the model folder panel picks ?picked=, a default, or nothing, and fails on
 test('opening the vocabulary file records the resolved path, or fails like the engine', async () => {
   const mock = new Mock('');
   await mock.vocabularyOpen();
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama', meetingConsent: false });
   await mock.vocabularyOpen();
   expect(mock.handle.opened).toEqual([MOCK_VOCABULARY, '/x/terms.txt']);
   const failing = new Mock('?fail=vocabulary_open');
@@ -660,7 +957,7 @@ test('the models are kept like the engine keeps them', async () => {
   expect([got.summaryModel, got.cleanupModel], 'the defaults, by name').toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
   expect((await new Mock('?summaryModel=llama3:70b').settingsGet()).summaryModel).toBe('llama3:70b');
   expect((await new Mock('?cleanupModel=llama3:70b').settingsGet()).cleanupModel).toBe('llama3:70b');
-  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true };
+  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, trashAfterDays: 0, pasteIntoApp: false, pastePermission: false, cleanupBackend: 'ollama' as const, meetingConsent: false };
   await mock.settingsSet({ ...base, summaryModel: 'gemma3:4b', cleanupModel: 'llama3:8b' });
   const kept = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
   expect([kept.summaryModel, kept.cleanupModel], "'' keeps them").toEqual(['gemma3:4b', 'llama3:8b']);
@@ -1286,4 +1583,234 @@ test('a saved pause shortcut comes back and is saved verbatim', async () => {
 test('a toggle on the pause chord leaves the mock with no pause shortcut', async () => {
   expect((await new Mock('?toggleShortcut=Opt+Cmd+P').settingsGet()).pauseShortcut).toBe('');
   expect((await new Mock('?toggleShortcut=Opt+Cmd+P&pauseShortcut=Cmd+Opt+P').settingsGet()).pauseShortcut).toBe('');
+});
+
+
+// ---- deleting, Undo and the automatic clearing (dictation.rs, library.rs) ----
+
+/** Runs `f` with Date.now() answering `ms`. */
+async function at_time<T>(ms: number, f: () => T | Promise<T>): Promise<T> {
+  const real = Date.now;
+  Date.now = () => ms;
+  try {
+    return await f();
+  } finally {
+    Date.now = real;
+  }
+}
+
+/** Local midnight-relative time on 2026-10-26 (preloaded entry 0 is 09:00:00 that day). */
+function oct26(hours: number, minutes: number, seconds = 0, dayOffset = 0): number {
+  return new Date(2026, 9, 26 + dayOffset, hours, minutes, seconds).getTime();
+}
+
+test.describe('deleting holds entries for Undo like the core', () => {
+  test('deleteEntries checks every id first, then holds each once, bumping like the core', async () => {
+    const mock = new Mock('?library=3');
+    const [a, b, c] = (await mock.libraryList()).map((e) => e.id);
+    const before = await mock.state();
+    for (const text of [JSON.stringify([a, '../segments']), JSON.stringify(['20261026-120000', a])]) {
+      await expect(mock.act('deleteEntries', text), text).rejects.toThrow(NOT_IN_LIBRARY);
+    }
+    for (const text of ['', 'x', '[]', '{}', '[1]', '"a"', 'null']) {
+      await expect(mock.act('deleteEntries', text), text).rejects.toThrow(badRequest('deleteEntries'));
+    }
+    expect(await mock.state(), 'nothing moved, nothing bumped').toEqual(before);
+    const after = await mock.act('deleteEntries', JSON.stringify([c, a, c]));
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'the core bumps twice').toBe(before.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.id), 'b stays').toEqual([b]);
+    expect(mock.handle.trashed, 'held, not yet in the Trash').toEqual([]);
+  });
+
+  test('undoDelete puts them back once; finishDelete sends them on', async () => {
+    const mock = new Mock('?library=3');
+    const ids = (await mock.libraryList()).map((e) => e.id);
+    await expect(mock.act('undoDelete', ''), 'nothing yet').rejects.toThrow(NOTHING_TO_UNDO);
+    const deleted = await mock.act('deleteEntries', JSON.stringify([ids[0], ids[2]]));
+    const undone = await mock.act('undoDelete', '');
+    expect(undone.libraryRevision, 'relisted').toBe(deleted.libraryRevision + 1);
+    expect(undone.revision, 'twice').toBe(deleted.revision + 2);
+    expect((await mock.libraryList()).map((e) => e.id), 'back, newest first').toEqual(ids);
+    await expect(mock.act('undoDelete', ''), 'once').rejects.toThrow(NOTHING_TO_UNDO);
+    const held = await mock.act('deleteEntry', ids[1] ?? '');
+    const finished = await mock.act('finishDelete', '');
+    expect(finished.libraryRevision, 'the library is unchanged').toBe(held.libraryRevision);
+    expect(finished.revision, 'the action').toBe(held.revision + 1);
+    expect(mock.handle.trashed).toEqual([`library-trash/${String(ids[1])}`]);
+    await expect(mock.act('undoDelete', ''), 'too late').rejects.toThrow(NOTHING_TO_UNDO);
+  });
+
+  test('the next delete sends the last one on to the Trash, and a new entry never takes a held id', async () => {
+    const mock = new Mock('?library=2');
+    const [a, b] = (await mock.libraryList()).map((e) => e.id);
+    await mock.act('deleteEntry', a ?? '');
+    await mock.act('deleteEntry', b ?? '');
+    expect(mock.handle.trashed, 'the first goes on').toEqual([`library-trash/${String(a)}`]);
+    await at_time(oct26(9, 0), async () => {
+      await mock.act('new', '');
+      await mock.act('record', '');
+      await mock.act('done', '');
+      await settled();
+    });
+    expect((await mock.libraryList()).map((e) => e.id), 'an id gone to the Trash is free again').toContain('20261026-090000');
+    await mock.act('undoDelete', '');
+    expect((await mock.libraryList()).map((e) => e.id), 'b back').toContain(b);
+  });
+
+  test('a held id is skipped by a new entry', async () => {
+    const mock = new Mock('?library=1');
+    const [a] = (await mock.libraryList()).map((e) => e.id);
+    await mock.act('deleteEntry', a ?? '');
+    await at_time(oct26(9, 0), async () => {
+      await mock.act('new', '');
+      await mock.act('record', '');
+      await mock.act('done', '');
+      await settled();
+    });
+    expect((await mock.libraryList()).map((e) => e.id), 'the next id').toEqual(['20261026-090000-2']);
+    await mock.act('undoDelete', '');
+    expect((await mock.libraryList()).map((e) => e.id), 'so Undo still works').toEqual(['20261026-090000-2', '20261026-090000']);
+  });
+
+  test('?refuseMove= makes a delete partial, or refused with nothing moved', async () => {
+    const mock = new Mock('?library=3&refuseMove=20261026-085900');
+    const ids = (await mock.libraryList()).map((e) => e.id);
+    const before = await mock.state();
+    await expect(mock.act('deleteEntry', '20261026-085900')).rejects.toThrow(trashFailed(MOVE_REFUSED));
+    expect(await mock.state(), 'nothing bumped').toEqual(before);
+    await expect(mock.act('deleteEntries', JSON.stringify(ids))).rejects.toThrow(partlyTrashedText(2, 3, MOVE_REFUSED));
+    const after = await mock.state();
+    expect(after.libraryRevision, 'relisted').toBe(before.libraryRevision + 1);
+    expect(after.revision, 'once, for the library').toBe(before.revision + 1);
+    expect((await mock.libraryList()).map((e) => e.id)).toEqual(['20261026-085900']);
+    await mock.act('undoDelete', '');
+    expect((await mock.libraryList()).map((e) => e.id), 'the two come back').toEqual(ids);
+    expect(trashFailed('x'), 'the sentence').toBe('Could not move the recording to the Trash: x');
+    expect(partlyTrashedText(2, 3, 'x'), 'the sentence').toBe('Moved 2 of 3 to the Trash: x.');
+  });
+
+  test('showEntry keeps the shown id and bumps only the revision', async () => {
+    const mock = new Mock('?library=1');
+    const before = await mock.state();
+    const shown = await mock.act('showEntry', '20261026-090000');
+    expect(shown.revision).toBe(before.revision + 1);
+    expect(shown.libraryRevision).toBe(before.libraryRevision);
+    expect((await mock.act('showEntry', '')).revision).toBe(before.revision + 2);
+  });
+});
+
+test.describe('the automatic clearing like the core', () => {
+  test('titleSeconds reads only the exact shape, counting calendar seconds', () => {
+    const gap = (later: string, earlier: string): number => (titleSeconds(later) ?? NaN) - (titleSeconds(earlier) ?? NaN);
+    expect(gap('2026-10-26 14:03:10', '2026-10-26 14:03:09')).toBe(1);
+    expect(gap('2024-03-01 00:00:00', '2024-02-28 00:00:00')).toBe(2 * 86_400);
+    expect(gap('1900-03-01 00:00:00', '1900-02-28 00:00:00')).toBe(86_400);
+    expect(gap('0001-01-02 00:00:00', '0001-01-01 00:00:00')).toBe(86_400);
+    expect(titleSeconds('9999-12-31 23:59:59')).not.toBeNull();
+    for (const bad of [
+      '2026-10-26',
+      '2026-10-26 14:03:9',
+      '2026-00-26 14:03:09',
+      '2026-13-26 14:03:09',
+      '2026-10-00 14:03:09',
+      '2026-10-32 14:03:09',
+      '2026-10-26 24:00:00',
+      '2026-10-26 14:60:00',
+      '2026-10-26 14:03:60',
+    ]) {
+      expect(titleSeconds(bad), bad).toBeNull();
+    }
+  });
+
+  test('expiredIds: a second past the cutoff goes; exactly at it, and a bad title, stay', () => {
+    const now = new Date(2026, 9, 26, 14, 3, 9);
+    const entries = [
+      { id: 'a', title: '2026-09-26 14:03:09', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
+      { id: 'b', title: '2026-09-26 14:03:08', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
+      { id: 'c', title: 'not a moment', summary: '', audio: null, raw: false, kind: 'dictation' as const, notes: null },
+    ];
+    expect(expiredIds(entries, now, 30)).toEqual(['b']);
+    expect(expiredIds(entries, now, 90)).toEqual([]);
+  });
+
+  test('the setting keeps only the offered ages, like the read rule', async () => {
+    for (const [days, want] of [[30, 30], [90, 90], [365, 365], [0, 0], [45, 0], [-30, 0]] as const) {
+      expect(storedTrashAfter(days), String(days)).toBe(want);
+    }
+    expect((await new Mock('').settingsGet()).trashAfterDays, 'off by default').toBe(0);
+    expect((await new Mock('?trashAfterDays=90').settingsGet()).trashAfterDays).toBe(90);
+    expect((await new Mock('?trashAfterDays=45').settingsGet()).trashAfterDays, 'answered by the read rule').toBe(0);
+    const mock = new Mock('');
+    expect((await mock.settingsSet({ ...(await mock.settingsGet()), trashAfterDays: 365 })).trashAfterDays).toBe(365);
+    expect((await mock.settingsSet({ ...(await mock.settingsGet()), trashAfterDays: 7 })).trashAfterDays, 'stored, read back off').toBe(0);
+  });
+
+  test('launch clears what is older than the setting, without a bump', async () => {
+    // Preloaded entries are 09:00, 08:59 and 08:58 on 2026-10-26; 30 days on from 08:59.
+    const mock = await at_time(oct26(8, 59, 0, 30), () => new Mock('?library=3&trashAfterDays=30'));
+    expect((await mock.libraryList()).map((e) => e.id), 'exactly 30 days stays').toEqual(['20261026-090000', '20261026-085900']);
+    expect(mock.handle.trashed).toEqual(['library/20261026-085800']);
+    const s = await mock.state();
+    expect([s.revision, s.libraryRevision], 'nothing bumped').toEqual([0, 0]);
+    const off = await at_time(oct26(8, 59, 0, 300), () => new Mock('?library=3'));
+    expect(await off.libraryList(), 'off: kept').toHaveLength(3);
+  });
+
+  test('each new entry clears the old ones but never the one shown', async () => {
+    const mock = await at_time(oct26(9, 0), () => new Mock('?library=3&trashAfterDays=30'));
+    await mock.act('showEntry', '20261026-085900');
+    const before = await mock.state();
+    await at_time(oct26(9, 0, 0, 31), async () => {
+      await mock.act('new', '');
+      await mock.act('record', '');
+      await mock.act('done', '');
+      await settled();
+    });
+    expect((await mock.libraryList()).map((e) => e.id), 'the new one and the one shown').toEqual(['20261126-090000', '20261026-085900']);
+    const s = await mock.state();
+    expect(s.libraryRevision, 'the entry, the clearing, then the summary').toBe(before.libraryRevision + 3);
+    const quiet = await at_time(oct26(9, 0), () => new Mock('?trashAfterDays=30'));
+    await at_time(oct26(9, 0, 0, 1), async () => {
+      quiet.handle.hold('summarize');
+      await quiet.act('new', '');
+      await quiet.act('record', '');
+      await quiet.act('done', '');
+      await settled();
+    });
+    expect((await quiet.state()).libraryRevision, 'nothing to clear: only the new entry').toBe(1);
+  });
+});
+
+test('the cleanup backend is the local model unless Claude is chosen, and round-trips', async () => {
+  expect((await new Mock('').settingsGet()).cleanupBackend, 'never Claude by default').toBe('ollama');
+  expect((await new Mock('?cleanupBackend=claude').settingsGet()).cleanupBackend).toBe('claude');
+  expect((await new Mock('?cleanupBackend=Claude').settingsGet()).cleanupBackend, 'only "claude" is Claude').toBe('ollama');
+  const mock = new Mock('');
+  expect((await mock.settingsSet({ ...(await mock.settingsGet()), cleanupBackend: 'claude' })).cleanupBackend).toBe('claude');
+  expect((await mock.settingsGet()).cleanupBackend, 'saved').toBe('claude');
+  expect((await mock.settingsSet({ ...(await mock.settingsGet()), cleanupBackend: 'ollama', meetingConsent: false })).cleanupBackend).toBe('ollama');
+});
+
+test('a meeting merges its tracks into turns and speaks the core sentences', () => {
+  expect(
+    meetingTranscript([
+      { track: 'Others', startMs: 3000, text: ' see you ' },
+      { track: 'You', startMs: 0, text: 'hello' },
+      { track: 'Others', startMs: 0, text: 'hi' },
+      { track: 'Others', startMs: 1000, text: '  ' },
+      { track: 'Others', startMs: 2000, text: 'there' },
+      { track: 'You', startMs: 4000, text: 'bye' },
+      { track: 'You', startMs: 5000, text: null },
+    ]),
+    'the core test: a tie goes to you, empty parts dropped, a track joined',
+  ).toBe('You: hello\n\nOthers: hi there see you\n\nYou: bye');
+  expect(meetingTranscript([])).toBe('');
+  expect(othersNotCaptured('no output device')).toBe("Others' voices are not being captured: no output device. Only your microphone is recording.");
+  expect(notesFailed('timed out')).toBe('Could not write the notes: timed out. Notes need the local AI (Ollama) or Claude; the transcript is saved.');
+  expect(AUDIO_CAPTURE_PANE).toBe('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  expect(MEETING_SPLIT_MS).toBe(1000);
+  expect(MOCK_NOTES.startsWith('## Summary\n'), 'notes the core accepts').toBe(true);
+  expect(MOCK_NOTES.endsWith('\n') && !MOCK_NOTES.endsWith('\n\n'), 'as meeting::accept leaves them: one final newline').toBe(true);
+  expect(MOCK_NOTES.match(/^## .+$/gm), "the prompt's four sections").toEqual(['## Summary', '## Decisions', '## Action items', '## Open questions']);
 });

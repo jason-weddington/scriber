@@ -1,7 +1,7 @@
 // Display rules for the dictation screen. Pure functions, unit-tested in
 // tests/unit/format.spec.ts.
 
-import type { Action, Download, InputDevices, LibraryEntry, Phase, Snapshot } from './types';
+import type { Action, CleanupBackend, Download, EntryEdit, EntryExport, EntryRename, EntryStatus, InputDevices, LibraryEntry, Phase, Snapshot, TermAdd, TermList, TermRemove } from './types';
 
 /**
  * The actions the core accepts in each phase (crates/scriber-core/src/dictation.rs).
@@ -43,12 +43,103 @@ export const CONTROLS: Readonly<Record<Phase, readonly Control[]>> = {
   failed: [{ action: 'retry', label: 'Retry', rank: 'primary' }, DISCARD],
 };
 
-export function controlsFor(phase: Phase): readonly Control[] {
-  return CONTROLS[phase];
+/**
+ * Record meeting: a secondary button beside Record in ready (Record keeps the
+ * primary rank and Space; a meeting has no shortcut, so a stray Space never
+ * records other people). Offered only where meetings can be recorded (the Mac
+ * app, not the web build).
+ */
+export const MEETING_CONTROL: Control = { action: 'recordMeeting', label: 'Record meeting', rank: 'secondary' };
+
+/** The buttons the recorder row offers in `phase`, with Record meeting after Record in ready when `meetings` can be recorded. */
+export function controlsFor(phase: Phase, meetings = false): readonly Control[] {
+  const row = CONTROLS[phase];
+  return meetings && phase === 'ready' ? [row[0] as Control, MEETING_CONTROL, ...row.slice(1)] : row;
 }
 
+/** Whether the core accepts `action` in `phase`: the LEGAL table, plus Record meeting, which the core takes only in ready (outside its table). */
 export function allowed(phase: Phase, action: Action): boolean {
-  return LEGAL[phase].includes(action);
+  return action === 'recordMeeting' ? phase === 'ready' : LEGAL[phase].includes(action);
+}
+
+// ---- meetings ------------------------------------------------------------------
+
+/** The line under the ready row's Record meeting. */
+export const MEETING_HINT = "Works best with earphones: Scriber hears your microphone and the other apps' sound.";
+
+/** The first-use consent notice before a meeting records (Settings.meetingConsent). */
+export const MEETING_CONSENT = 'Recording others may require their consent. Let everyone in the meeting know you are recording.';
+
+/** The meeting entry's notes pane while it has none and nothing says why. */
+export const NO_NOTES_YET = 'This meeting has no notes yet.';
+
+/**
+ * Why meeting `id` has no notes: the core's entryStatus for it while the notes
+ * are being written or after they failed (its sentence names the reason),
+ * else NO_NOTES_YET.
+ */
+export function notesReason(status: EntryStatus | null, id: string): string {
+  return status !== null && status.id === id && status.state !== 'done' ? status.text : NO_NOTES_YET;
+}
+
+/** A run of a notes line: its text, and whether it was between `**` marks. */
+export interface NotesRun {
+  text: string;
+  bold: boolean;
+}
+
+/** One block of a meeting's notes, as the note view draws it. */
+export type NotesBlock =
+  | { kind: 'heading'; level: 4 | 5 | 6; runs: NotesRun[] }
+  | { kind: 'list'; items: NotesRun[][] }
+  | { kind: 'paragraph'; runs: NotesRun[] };
+
+/** `text` split into runs at `**bold**` pairs; an unpaired `**` stays as it is. */
+export function notesRuns(text: string): NotesRun[] {
+  return text
+    .split(/\*\*(.+?)\*\*/)
+    .map((part, i) => ({ text: part, bold: i % 2 === 1 }))
+    .filter((run) => run.text !== '');
+}
+
+const HEADING = /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+const BULLET = /^\s*[-*+]\s+(.*)$/;
+
+/**
+ * A meeting's notes (Markdown, as the core accepts them) as blocks to draw:
+ * `#` to `######` headings (shown as h4 to h6, under the pane's own h3: `#`
+ * and `##` are h4), `-`, `*` or `+` bullets (consecutive ones one list),
+ * `**bold**` runs, and every other non-blank line a paragraph (consecutive
+ * lines joined by a space). It returns plain text only, which Svelte escapes
+ * when it draws it: nothing in the notes is ever read as HTML.
+ */
+export function notesBlocks(markdown: string): NotesBlock[] {
+  const blocks: NotesBlock[] = [];
+  let open: NotesBlock | null = null;
+  for (const line of markdown.replace(/\r\n?/g, '\n').split('\n')) {
+    const heading = HEADING.exec(line);
+    const bullet = BULLET.exec(line);
+    if (line.trim() === '') {
+      open = null;
+    } else if (heading !== null) {
+      const level = Math.min(6, Math.max(4, String(heading[1]).length + 2)) as 4 | 5 | 6;
+      blocks.push({ kind: 'heading', level, runs: notesRuns(String(heading[2])) });
+      open = null;
+    } else if (bullet !== null) {
+      const runs = notesRuns(String(bullet[1]).trim());
+      if (open?.kind === 'list') open.items.push(runs);
+      else {
+        open = { kind: 'list', items: [runs] };
+        blocks.push(open);
+      }
+    } else if (open?.kind === 'paragraph') {
+      open.runs.push(...notesRuns(` ${line.trim()}`));
+    } else {
+      open = { kind: 'paragraph', runs: notesRuns(line.trim()) };
+      blocks.push(open);
+    }
+  }
+  return blocks;
 }
 
 /** Recorded time as m:ss (h:mm:ss from an hour), rounded down to the second. */
@@ -60,13 +151,24 @@ export function formatElapsed(ms: number): string {
   return h > 0 ? `${String(h)}:${String(m).padStart(2, '0')}:${s}` : `${String(m)}:${s}`;
 }
 
+/** The player's tooltip when an entry keeps no audio file (its controls are disabled). */
+export const NO_AUDIO_TITLE = 'No audio was kept for this recording';
+
+/** Shown in the entry's status row when its audio cannot be played. */
+export const AUDIO_FAILED = "Could not play this recording's audio.";
+
+/** The player's time: elapsed / total, each as formatElapsed shows it. */
+export function playbackTime(elapsedMs: number, totalMs: number): string {
+  return `${formatElapsed(elapsedMs)} / ${formatElapsed(totalMs)}`;
+}
+
 /** "1 part", "2 parts". */
 export function parts(n: number): string {
   return `${String(n)} ${n === 1 ? 'part' : 'parts'}`;
 }
 
-/** The status line for a snapshot. */
-export function statusText(s: Snapshot): string {
+/** The status line for a snapshot, with post-processing named by the cleanup `backend` (Claude sends the text off the Mac, so it says so). */
+export function statusText(s: Snapshot, backend: CleanupBackend = 'ollama'): string {
   switch (s.phase) {
     case 'idle':
       return 'Click New to start a dictation.';
@@ -79,7 +181,7 @@ export function statusText(s: Snapshot): string {
         ? `Paused. Transcribing ${parts(s.pending)} while you think.`
         : `Paused after ${parts(s.segments)}. Resume when you are ready.`;
     case 'transcribing':
-      if (s.postProcessing) return 'Post-processing with local AI…';
+      if (s.postProcessing) return backend === 'claude' ? 'Post-processing with Claude…' : 'Post-processing with local AI…';
       return s.pending > 0 ? `Transcribing the last ${parts(s.pending)}…` : 'Transcribing…';
     case 'finished':
       return s.notice ?? 'The transcript is ready.';
@@ -88,18 +190,83 @@ export function statusText(s: Snapshot): string {
   }
 }
 
-/** The status row's text: the status, plus what a Copy learned. No layout shift: see AGENTS.md. */
-export function statusLine(s: Snapshot): string {
-  return s.phase === 'finished' && s.learned.length > 0
-    ? `${statusText(s)} Learned: ${s.learned.join(', ')}.`
-    : statusText(s);
+/** The New button's tooltip: it is an icon, so its name and shortcut live here. */
+export const NEW_TITLE = 'New (⌘N)';
+
+/** The shown entry's trash button's tooltip, with its shortcut. */
+export const DELETE_TITLE = 'Move to Trash (⌘⌫)';
+
+/** The core's notice after a successful copy (`dictation::COPIED`). */
+export const COPIED_NOTICE = 'Copied to the clipboard.';
+
+/** How long "Copied to the clipboard." stays in a status row, in ms. */
+export const COPIED_MS = 2500;
+
+/** The status row's message after a delete, beside its Undo button. */
+export const TRASHED_NOTICE = 'Moved to the Trash.';
+
+/** How long a delete's Undo is offered, in ms; then the entries go on to the Trash. */
+export const UNDO_MS = 8000;
+
+/** Whether `message` is the core's "Moved N of M to the Trash: …" (`DictationError::PartlyTrashed`): some moved, so Undo is offered. */
+export function partlyTrashed(message: string): boolean {
+  return /^Moved \d+ of \d+ to the Trash: /.test(message);
 }
 
-/** The alert the status row shows instead of the status text, if any. */
+/** The confirmation's question for `count` recordings. */
+export function deleteQuestion(count: number): string {
+  return count === 1 ? 'Move this recording to the Trash?' : `Move ${String(count)} recordings to the Trash?`;
+}
+
+/** Settings' line under the paste switch while macOS lets Scriber paste (Accessibility). */
+export const PASTE_ALLOWED = 'Scriber has Accessibility permission to paste.';
+
+/** Settings' line under the paste switch while it does not; Open System Settings… follows it. */
+export const PASTE_NEEDS_PERMISSION = 'Scriber needs Accessibility permission to paste.';
+
+/** The cleanup backends Settings offers, as [value, text]; the local one first, the default. */
+export const CLEANUP_BACKENDS: readonly (readonly [CleanupBackend, string])[] = [
+  ['ollama', 'Local AI (Ollama)'],
+  ['claude', 'Claude (Sonnet, via the claude CLI)'],
+];
+
+/** Settings' line under the backend choice with the local backend. */
+export const CLEANUP_LOCAL = 'Transcripts stay on this Mac.';
+
+/** Settings' line under the backend choice with Claude: the one feature that sends text off the Mac. */
+export const CLEANUP_CLAUDE = 'Transcripts are sent to Anthropic through your claude CLI. About $0.0025 per cleanup.';
+
+/** The post-processing switch's label for `backend`. */
+export function cleanupSwitch(backend: CleanupBackend): string {
+  return backend === 'claude' ? 'Enable post-processing with Claude' : 'Enable post-processing with local AI (Ollama)';
+}
+
+/** The ages Settings offers for moving recordings to the Trash automatically, as [days, text]; 0 is off. */
+export const TRASH_AFTER: readonly (readonly [number, string])[] = [
+  [0, 'Off'],
+  [30, '30 days'],
+  [90, '90 days'],
+  [365, '1 year'],
+];
+
+/**
+ * The status row's text: the status, plus what a Copy learned. With
+ * `copiedShown` false the bare copied notice has had its moment, so the row
+ * says what it would without it (a notice with more to say, such as a keep
+ * failure, stays). No layout shift: see AGENTS.md.
+ */
+export function statusLine(s: Snapshot, copiedShown = true, backend: CleanupBackend = 'ollama'): string {
+  const shown = !copiedShown && s.notice === COPIED_NOTICE ? { ...s, notice: null } : s;
+  return shown.phase === 'finished' && shown.learned.length > 0
+    ? `${statusText(shown)} Learned: ${shown.learned.join(', ')}.`
+    : statusText(shown, backend);
+}
+
+/** The alert the status row shows instead of the status text, if any: an action's error, a failed session's, why a meeting does not hear the others, the speech model's. */
 export function statusAlert(s: Snapshot, actionError: string | null): string | null {
   if (actionError !== null) return actionError;
   if (s.phase === 'failed' && s.error !== null) return s.error;
-  return s.modelError;
+  return s.othersError ?? s.modelError;
 }
 
 // ---- the microphone ------------------------------------------------------------------
@@ -165,6 +332,32 @@ export const SHORTCUTS: Readonly<Partial<Record<Action, { aria: string; hint: st
 
 /** The Settings shortcut, as `aria-keyshortcuts` names it and as the gear's tooltip shows it. */
 export const SETTINGS_SHORTCUT = { aria: 'Meta+Comma', hint: '⌘,' };
+
+/** The shown entry's Move to Trash shortcut, as `aria-keyshortcuts` names it and as its tooltip shows it. */
+export const DELETE_SHORTCUT = { aria: 'Meta+Backspace', hint: '⌘⌫' };
+
+/** Whether a key press is ⌘⌫ (and nothing else held): it asks to move the shown entry to the Trash. */
+export function deletesEntry(press: KeyPress): boolean {
+  return press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey && press.key === 'Backspace';
+}
+
+/** Save's shortcut while a saved transcript is edited (⌘↩ saves too). */
+export const SAVE_SHORTCUT = { aria: 'Meta+S', hint: '⌘S' } as const;
+
+/** Cancel's shortcut while a saved transcript is edited. */
+export const CANCEL_SHORTCUT = { aria: 'Escape', hint: 'esc' } as const;
+
+/**
+ * What a key press does while a saved transcript is edited: ⌘S or ⌘↩ (and
+ * nothing else held) save, Escape (with nothing held) cancels, anything else
+ * types or does what it does elsewhere.
+ */
+export function editKey(press: KeyPress): 'save' | 'cancel' | null {
+  const onlyMeta = press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  if (onlyMeta && (press.key === 's' || press.key === 'S' || press.key === 'Enter')) return 'save';
+  const nothing = !press.metaKey && !press.ctrlKey && !press.altKey && !press.shiftKey;
+  return nothing && press.key === 'Escape' ? 'cancel' : null;
+}
 
 /** Whether a key press is ⌘, (and nothing else held): it opens Settings in every phase. */
 export function opensSettings(press: KeyPress): boolean {
@@ -400,6 +593,53 @@ export function timeLabel(title: string): string {
 /** A row's text: its summary, or `Untitled recording` when that is blank. */
 export function rowSummary(summary: string): string {
   return summary.trim() === '' ? 'Untitled recording' : summary;
+}
+
+/** Rust's `char::is_whitespace` (Unicode White_Space), for trimming like the core. */
+const TRAILING_SPACE = /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/u;
+
+/** The core's Markdown for an entry (`library::markdown`): its name as a `#` heading, a blank line, the transcript without trailing whitespace, one final newline. */
+export function entryMarkdown(name: string, transcript: string): string {
+  return `# ${name}\n\n${transcript.replace(TRAILING_SPACE, '')}\n`;
+}
+
+/** The file name Export… suggests for an entry named `name`: the name without `/` or `:` (each a `-`), at most 100 characters, without trailing dots or spaces, then `.md`; `Recording.md` when nothing is left. */
+export function exportFileName(name: string): string {
+  const base = Array.from(name.replace(/[/:]/g, '-').trim()).slice(0, 100).join('').replace(/[.\s]+$/u, '');
+  return `${base === '' ? 'Recording' : base}.md`;
+}
+
+/** The shown entry's status after Export…: the file's name, from the path written (or the web build's file name). */
+export function exportedNotice(path: string): string {
+  return `Exported to ${path.slice(path.lastIndexOf('/') + 1)}.`;
+}
+
+/** `renameEntry`'s text: an EntryRename as JSON. */
+export function renameRequest(id: string, name: string): string {
+  return JSON.stringify({ id, name } satisfies EntryRename);
+}
+
+/** `editEntry`'s text: an EntryEdit as JSON. */
+export function editRequest(id: string, text: string): string {
+  return JSON.stringify({ id, text } satisfies EntryEdit);
+}
+
+/** `addTerm`'s text: a TermAdd as JSON. */
+export function termAddRequest(list: TermList, term: string, spoken: string): string {
+  return JSON.stringify({ list, term, spoken } satisfies TermAdd);
+}
+
+/** `removeTerm`'s text: a TermRemove as JSON. */
+export function termRemoveRequest(list: TermList, term: string): string {
+  return JSON.stringify({ list, term } satisfies TermRemove);
+}
+
+/** `showChanges`'s text for the finished session's changes (an entry's are asked for by its id). */
+export const SESSION_CHANGES = 'session';
+
+/** `exportEntry`'s text: an EntryExport as JSON. */
+export function exportRequest(id: string, path: string): string {
+  return JSON.stringify({ id, path } satisfies EntryExport);
 }
 
 /** `entries` grouped by day label, in list order, the groups in order of first appearance. */

@@ -1,15 +1,19 @@
 //! Keeping the cleanup model loaded while the cleanup setting is on: a
 //! [`Warmer`] port and the `scriber-warm` thread that loads the wanted model,
 //! renews its keep-alive every `keep_warm_every`, and releases a model that is
-//! no longer wanted. Every failure is silent: the next tick retries.
+//! no longer wanted. Every failure is silent: the next tick retries. With
+//! the Claude backend the wanted "model" is the Claude session
+//! (`claude::CLAUDE_WARM`), which [`Route`] sends to the Claude backend:
+//! warming starts the session and releasing kills it.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use scriber_core::model::Settings;
+use scriber_core::model::{CleanupBackend, Settings};
 use scriber_core::ports::PortError;
 use scriber_core::sync::lock;
 
+use crate::claude::CLAUDE_WARM;
 use crate::ollama::OLLAMA_CLOUD_PREFIX;
 
 /// Loads a model and keeps it loaded, or unloads it (the Ollama adapter).
@@ -28,6 +32,34 @@ pub trait Warmer {
     ///
     /// The server cannot be reached, refuses, or is too slow.
     fn release(&self, model: &str) -> Result<(), PortError>;
+}
+
+/// The keep-warm thread's warmer: the Claude session to `claude`, every
+/// Ollama model to `ollama`.
+pub(crate) struct Route {
+    pub(crate) ollama: Arc<dyn Warmer + Send + Sync>,
+    pub(crate) claude: Arc<dyn Warmer + Send + Sync>,
+}
+
+impl Route {
+    /// The warmer for `model`.
+    fn pick(&self, model: &str) -> &dyn Warmer {
+        if model == CLAUDE_WARM {
+            &*self.claude
+        } else {
+            &*self.ollama
+        }
+    }
+}
+
+impl Warmer for Route {
+    fn warm(&self, model: &str) -> Result<(), PortError> {
+        self.pick(model).warm(model)
+    }
+
+    fn release(&self, model: &str) -> Result<(), PortError> {
+        self.pick(model).release(model)
+    }
 }
 
 /// What the keep-warm thread works towards.
@@ -65,9 +97,12 @@ impl KeepWarm {
 
     /// Computes the local model to keep warm from effective `settings`: `None`
     /// when cleanup is off, the effective model is empty, or the model targets
-    /// Ollama Cloud (`OLLAMA_CLOUD_PREFIX`).
+    /// Ollama Cloud (`OLLAMA_CLOUD_PREFIX`); the Claude session
+    /// ([`CLAUDE_WARM`]) when cleanup is on with the Claude backend.
     fn wanted_model(settings: Settings) -> Option<String> {
-        if !settings.cleanup
+        if settings.cleanup && settings.cleanup_backend == CleanupBackend::Claude {
+            Some(CLAUDE_WARM.to_string())
+        } else if !settings.cleanup
             || settings.cleanup_model.is_empty()
             || settings.cleanup_model.starts_with(OLLAMA_CLOUD_PREFIX)
         {
