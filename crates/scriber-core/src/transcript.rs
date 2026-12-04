@@ -9,8 +9,10 @@
 //! tone), and the short-segment test runs on the trimmed length. The last
 //! phrase is dropped only when its whole text is on [`HALLUCINATIONS`] or the
 //! trailing-only acknowledgement list (`"Okay."`, `"Okay"`, `"OK."`, `"OK"`)
-//! and its own span is silent at [`SILENCE_RMS`], before the short-segment
-//! rule runs.
+//! and its own span is silent at [`SILENCE_RMS`] — or silent after
+//! [`PHANTOM_BLEED`] when active speech reaches [`SILENCE_RMS`] in the
+//! immediately preceding [`SILENCE_WINDOW`] — before the short-segment rule
+//! runs.
 
 use crate::ports::Phrase;
 
@@ -21,6 +23,11 @@ pub const SILENCE_WINDOW: usize = 1_600;
 /// (-40 dBFS). Speech at a normal distance from a laptop microphone sits
 /// well above it; a quiet room sits well below.
 pub const SILENCE_RMS: f32 = 0.01;
+
+/// Leading boundary bleed (100 ms at 16 kHz) tolerated at the start of a
+/// [`phantom`] phrase when active speech reaches [`SILENCE_RMS`] in the
+/// [`SILENCE_WINDOW`] immediately before the phrase starts.
+pub const PHANTOM_BLEED: usize = SILENCE_WINDOW;
 
 /// The level [`trim_trailing_silence`] judges its windows at (-54 dBFS), so
 /// only true silence is trimmed: quiet lav-mic speech (median window RMS
@@ -63,7 +70,8 @@ pub const HALLUCINATIONS: [&str; 12] = [
 /// Standalone acknowledgements Whisper appends to trailing silence or room
 /// tone. Unlike [`HALLUCINATIONS`], these are never dropped by [`keep`] (so a
 /// short spoken reply is kept) and qualify only as a final [`phantom`] phrase
-/// over phrase-local silence.
+/// over phrase-local silence (including up to [`PHANTOM_BLEED`] of speech
+/// bleed from the preceding [`SILENCE_WINDOW`]).
 const TRAILING_PHANTOMS: [&str; 4] = ["Okay.", "Okay", "OK.", "OK"];
 
 /// What separates two segments' text in the transcript: a pause is usually
@@ -156,14 +164,33 @@ fn trailing_phantom(text: &str) -> bool {
         .any(|h| h.eq_ignore_ascii_case(text.trim()))
 }
 
+/// True when active speech reaches [`SILENCE_RMS`] in the [`SILENCE_WINDOW`]
+/// (or nonempty partial window) immediately before `start` and the remainder
+/// of `audio` after [`PHANTOM_BLEED`] is silent at [`SILENCE_RMS`].
+fn boundary_bleed(samples: &[f32], start: usize, audio: &[f32]) -> bool {
+    let prev = samples
+        .get(start.saturating_sub(SILENCE_WINDOW)..start)
+        .unwrap_or_default();
+    !prev.is_empty()
+        && loud(prev, SILENCE_RMS)
+        && is_silent(audio.get(PHANTOM_BLEED..).unwrap_or_default())
+}
+
 /// True when `phrase` is a phantom over silence: its whole text (trimmed,
 /// ignoring ASCII case) is on [`HALLUCINATIONS`] or the trailing-only
-/// acknowledgement list (`"Okay."`, `"Okay"`, `"OK."`, `"OK"`), and its own
-/// span of `samples` is silent at [`SILENCE_RMS`] (see [`is_silent`]).
+/// acknowledgement list (`"Okay."`, `"Okay"`, `"OK."`, `"OK"`), and either its
+/// own clamped span of `samples` is silent at [`SILENCE_RMS`] (see
+/// [`is_silent`]) or the immediately preceding [`SILENCE_WINDOW`] (or nonempty
+/// partial window before `phrase.start`) reaches [`SILENCE_RMS`] and the
+/// remainder of the clamped span after skipping the first [`PHANTOM_BLEED`]
+/// samples is silent at [`SILENCE_RMS`].
 #[must_use]
 pub fn phantom(samples: &[f32], phrase: &Phrase) -> bool {
-    (invented(&phrase.text) || trailing_phantom(&phrase.text))
-        && is_silent(phrase_audio(samples, phrase))
+    if !(invented(&phrase.text) || trailing_phantom(&phrase.text)) {
+        return false;
+    }
+    let audio = phrase_audio(samples, phrase);
+    is_silent(audio) || boundary_bleed(samples, phrase.start, audio)
 }
 
 /// The text worth keeping from `phrases`, the transcriber's reply to

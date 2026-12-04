@@ -1167,4 +1167,72 @@ mod tests {
             );
         }
     }
+
+    /// Binds an ephemeral loopback TCP listener for `https://127.0.0.1:<port>`,
+    /// accepts one connection and closes it during the TLS handshake. Exits
+    /// after 5 s if no client connects so a failing test never hangs.
+    fn aborting_https_peer() -> (String, Receiver<()>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(5) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        let _sent = tx.send(());
+                        return;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (base, rx, handle)
+    }
+
+    #[test]
+    fn cloud_cleaner_returns_safe_error_when_https_peer_aborts_handshake() {
+        let (base, accepted, server) = aborting_https_peer();
+        let err =
+            Ollama::cloud_with_url(&base, "gemma4:31b", Duration::from_secs(5), "dummy-token")
+                .clean("", "S", "R")
+                .unwrap_err();
+        assert_eq!(
+            err,
+            scriber_engine::PortError("the request failed".to_string()),
+            "cloud cleaner maps aborted HTTPS handshake to safe PortError"
+        );
+        accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn installed_models_with_auth_returns_safe_error_when_https_peer_aborts_handshake() {
+        let (base, accepted, server) = aborting_https_peer();
+        let err = installed_models_with_auth(&base, Some("dummy-token")).unwrap_err();
+        assert_eq!(
+            err,
+            scriber_engine::PortError("the request failed".to_string()),
+            "authenticated tags listing maps aborted HTTPS handshake to safe PortError"
+        );
+        accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn warmer_warm_returns_error_when_https_peer_aborts_handshake() {
+        let (base, accepted, server) = aborting_https_peer();
+        let result = Ollama::with_timeout(&base, "m", Duration::from_secs(5)).warm("m");
+        assert!(
+            result.is_err(),
+            "Warmer::warm returns Err(PortError) on aborted HTTPS handshake"
+        );
+        accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+    }
 }

@@ -5573,4 +5573,127 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn job_failed_preserves_mark_and_identifiers_for_download_warm_and_segments() {
+        // Download: clears download and surfaces download_failed(reason).
+        let w = World::default();
+        *w.transcriber.missing.borrow_mut() = Some("/m.bin".to_string());
+        let p = w.ports();
+        let mut dl = Dictation::launch_from(scriber_core::download::Source::default(), &p);
+        let download_job = w.queue.jobs.borrow_mut().remove(0);
+        let dl_snap = dl.complete(download_job.failed("the worker panicked"), &p);
+        assert_eq!(dl_snap.download, None, "download cleared");
+        assert_eq!(
+            dl_snap.model_error.as_deref(),
+            Some("Could not download the speech model: the worker panicked."),
+            "download failure reason preserved"
+        );
+
+        // Warm: ignored with no phase or error change.
+        let w_warm = World::default();
+        let p_warm = w_warm.ports();
+        let mut warm = Dictation::launch_local(&p_warm);
+        let warm_job = w_warm.queue.jobs.borrow_mut().remove(0);
+        let warm_before = warm.snapshot(&p_warm);
+        let warm_after = warm.complete(warm_job.failed("the worker panicked"), &p_warm);
+        assert_eq!(warm_after, warm_before, "failed warm changes nothing");
+
+        // Segment: preserves segment index and session identity.
+        let w_seg = World::default();
+        let p_seg = w_seg.ports();
+        let mut seg = Dictation::default();
+        seg.new_session(&p_seg).unwrap();
+        seg.record(&p_seg).unwrap();
+        let seg0 = seg.pause(&p_seg).unwrap().unwrap();
+        seg.resume(&p_seg).unwrap();
+        let seg1 = seg.done(&p_seg).unwrap().unwrap();
+        let _part0 = seg.complete(w_seg.run(&seg0), &p_seg);
+        let failed = seg.complete(seg1.failed("the worker panicked"), &p_seg);
+        assert_eq!(failed.phase, Phase::Failed, "segment panic fails session");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Part 2 of 2 could not be transcribed: the worker panicked. Retry to try again."),
+            "segment index and reason preserved"
+        );
+
+        // Stale segment job from a discarded session is ignored.
+        let mut seg_stale = Dictation::default();
+        seg_stale.new_session(&p_seg).unwrap();
+        seg_stale.record(&p_seg).unwrap();
+        let stale_seg = seg_stale.pause(&p_seg).unwrap().unwrap();
+        seg_stale.discard(&p_seg).unwrap();
+        seg_stale.record(&p_seg).unwrap();
+        let _fresh_seg = seg_stale.done(&p_seg).unwrap().unwrap();
+        let stale_snap = seg_stale.complete(stale_seg.failed("stale panic"), &p_seg);
+        assert_eq!(
+            stale_snap.phase,
+            Phase::Transcribing,
+            "stale segment failure ignored"
+        );
+        assert_eq!(stale_snap.pending, 1, "fresh segment stays pending");
+    }
+
+    #[test]
+    fn job_failed_preserves_mark_and_identifiers_for_cleanup_encode_and_summary() {
+        // Cleanup, Encode, and Summary: cleanup falls back to raw transcript
+        // and records cleanup_error; stale cleanup is ignored; failed encode
+        // and summary do not bump library_revision.
+        let w_clean = World::default();
+        w_clean
+            .files
+            .write(SETTINGS, br#"{"cleanup":true,"summaries":true}"#)
+            .unwrap();
+        let p_clean = w_clean.library_cleaner_ports();
+        let mut d_clean = Dictation::default();
+        d_clean.new_session(&p_clean).unwrap();
+        d_clean.record(&p_clean).unwrap();
+        let s_job = d_clean.done(&p_clean).unwrap().unwrap();
+        let waiting_clean = d_clean.complete(w_clean.run(&s_job), &p_clean);
+        assert!(waiting_clean.post_processing, "waiting for cleanup");
+        let cleanup_job = w_clean.queue.jobs.borrow_mut().remove(0);
+        let finished = d_clean.complete(cleanup_job.failed("the worker panicked"), &p_clean);
+        assert_eq!(finished.phase, Phase::Finished, "cleanup fallback finishes");
+        assert_eq!(finished.text, "segment 0", "raw transcript kept");
+        let entry: serde_json::Value = serde_json::from_slice(
+            &w_clean
+                .files
+                .read("library/20261026-140309/entry.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry["cleanup"], "failed", "entry marks cleanup failed");
+        assert_eq!(
+            entry["cleanup_error"], "the worker panicked",
+            "entry preserves cleanup failure reason"
+        );
+
+        let library_jobs: Vec<_> = w_clean.queue.jobs.borrow_mut().drain(..).collect();
+        assert_eq!(library_jobs.len(), 2, "encode and summary queued");
+        let rev_before = finished.library_revision;
+        for job in library_jobs {
+            let snap = d_clean.complete(job.failed("the worker panicked"), &p_clean);
+            assert_eq!(
+                snap.library_revision, rev_before,
+                "failed encode/summary leaves library_revision unchanged"
+            );
+        }
+
+        // Stale cleanup job from an earlier session does not finish a new one.
+        d_clean.new_session(&p_clean).unwrap();
+        d_clean.record(&p_clean).unwrap();
+        let s_job2 = d_clean.done(&p_clean).unwrap().unwrap();
+        let waiting2 = d_clean.complete(w_clean.run(&s_job2), &p_clean);
+        assert!(
+            waiting2.post_processing,
+            "second session waiting for cleanup"
+        );
+        let ignored = d_clean.complete(cleanup_job.failed("stale cleanup panic"), &p_clean);
+        assert_eq!(
+            ignored.phase,
+            Phase::Transcribing,
+            "stale cleanup failure ignored"
+        );
+        assert!(ignored.post_processing, "second cleanup still outstanding");
+    }
 }
