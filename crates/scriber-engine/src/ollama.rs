@@ -24,6 +24,7 @@ use std::time::Duration;
 use scriber_core::cleanup;
 use scriber_core::ports::{Cleaner, PortError, Summarizer, fail};
 use serde_json::{Value, json};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::warm::Warmer;
 
@@ -154,6 +155,20 @@ impl Ollama {
     }
 }
 
+/// Builds an HTTP(S) agent configured with native TLS (platform roots) and
+/// `timeout` as its global timeout.
+fn agent(timeout: Duration) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent()
+}
+
 /// Maps a transport or HTTP status error, using a safe category without raw
 /// transport text or response payloads when `authenticated` is true.
 fn map_http<T>(authenticated: bool, result: Result<T, ureq::Error>) -> Result<T, PortError> {
@@ -228,8 +243,7 @@ impl Ollama {
             let _previous = body.insert(key.to_string(), value.clone());
         }
         let body = Value::Object(body);
-        let config = ureq::Agent::config_builder().timeout_global(Some(timeout));
-        let agent = config.build().new_agent();
+        let agent = agent(timeout);
         let mut request = agent.post(&url).header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
             request = request.header("Authorization", &format!("Bearer {}", key.as_str()));
@@ -253,8 +267,7 @@ impl Ollama {
     /// is success, and the reply is read and ignored.
     fn generate(&self, body: &Value, timeout: Duration) -> Result<(), PortError> {
         let url = format!("{}/api/generate", self.url.trim_end_matches('/'));
-        let config = ureq::Agent::config_builder().timeout_global(Some(timeout));
-        let agent = config.build().new_agent();
+        let agent = agent(timeout);
         let mut response = agent
             .post(&url)
             .header("Content-Type", "application/json")
@@ -468,8 +481,7 @@ pub fn installed_models_with_auth(
     let url = format!("{}/api/tags", url.trim_end_matches('/'));
     let key = api_key.and_then(ApiKey::new);
     let authenticated = key.is_some();
-    let config = ureq::Agent::config_builder().timeout_global(Some(TAGS_TIMEOUT));
-    let agent = config.build().new_agent();
+    let agent = agent(TAGS_TIMEOUT);
     let mut request = agent.get(&url);
     if let Some(key) = &key {
         request = request.header("Authorization", &format!("Bearer {}", key.as_str()));
@@ -494,7 +506,29 @@ pub fn installed_models_with_auth(
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiKey, CLEANUP_TIMEOUT, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama};
+    use std::time::Duration;
+
+    use ureq::tls::{RootCerts, TlsProvider};
+
+    use super::{ApiKey, CLEANUP_TIMEOUT, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL, Ollama, agent};
+
+    #[test]
+    fn agent_configures_native_tls_platform_roots_and_global_timeout() {
+        let timeout = Duration::from_secs(17);
+        let built = agent(timeout);
+        let config = built.config();
+        assert_eq!(
+            config.tls_config().provider(),
+            TlsProvider::NativeTls,
+            "native TLS provider"
+        );
+        let roots = config.tls_config().root_certs();
+        assert!(
+            matches!(roots, RootCerts::PlatformVerifier),
+            "platform root certificates"
+        );
+        assert_eq!(config.timeouts().global, Some(timeout), "global timeout");
+    }
 
     #[test]
     fn api_key_redacts_in_debug_and_rejects_blank() {

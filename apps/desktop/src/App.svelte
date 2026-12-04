@@ -125,6 +125,7 @@
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import NotesView from './lib/NotesView.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
+  import { isIPad, isStandalone } from './lib/standalone';
   import TrashIcon from './lib/TrashIcon.svelte';
   import VocabularyEditor from './lib/VocabularyEditor.svelte';
   import type { Action, CleanupBackend, DeleteTarget, EntryKind, EntryStatus, InputDevices, LibraryEntry, Settings, Snapshot, TermList } from './lib/types';
@@ -266,7 +267,21 @@
   let copiedShown = $state(true);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
+  function detectIpadStandalone(): boolean {
+    const nav = navigator as {
+      userAgent: string;
+      platform: string;
+      maxTouchPoints: number;
+      standalone?: unknown;
+    };
+    return (
+      isStandalone(window.matchMedia('(display-mode: standalone)').matches, nav.standalone) &&
+      isIPad(nav.userAgent, nav.platform, nav.maxTouchPoints)
+    );
+  }
+
   const webBackend = isWebBackend();
+  const ipadStandalone = webBackend && detectIpadStandalone();
   let webUi = $state<WebUiState>(INITIAL_WEB_UI_STATE);
   let sessionGeneration = 0;
   let entryRequest = 0;
@@ -2178,7 +2193,7 @@
     onresizeend={saveLibraryWidth}
   />
 
-  <header class="band" class:fullscreen data-tauri-drag-region>
+  <header class="band" class:fullscreen={fullscreen && !ipadStandalone} data-tauri-drag-region>
     <button
       type="button"
       class="icon"

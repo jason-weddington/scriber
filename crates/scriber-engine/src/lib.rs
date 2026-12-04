@@ -540,7 +540,10 @@ impl Jobs {
                     (inner.events)(Event::State(snapshot));
                     inner.condvar.notify_all();
                 };
-                let outcome = job.run(&ports, &progress);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.run(&ports, &progress)
+                }))
+                .unwrap_or_else(|_| job.failed("the worker panicked"));
                 if let Some(guard) = speech.as_mut() {
                     guard.finish();
                 }
