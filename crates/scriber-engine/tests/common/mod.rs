@@ -444,6 +444,7 @@ pub(crate) struct FakeDownloader {
     pub(crate) body: Vec<u8>,
     pub(crate) opens: Arc<AtomicU32>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
+    pub(crate) panic_on_open: Arc<AtomicBool>,
 }
 
 impl FakeDownloader {
@@ -465,6 +466,10 @@ impl Downloader for FakeDownloader {
             // A closed gate (the test ended) lets the answer through.
             let _opened = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
         }
+        assert!(
+            !self.panic_on_open.swap(false, Ordering::SeqCst),
+            "test-local download unwind"
+        );
         Ok(Box::new(Cursor::new(self.body.clone())))
     }
 }
@@ -551,6 +556,7 @@ pub(crate) struct FakeCleaner {
     pub(crate) models: Arc<Mutex<Vec<String>>>,
     /// The request of each call, in order.
     pub(crate) requests: Arc<Mutex<Vec<String>>>,
+    pub(crate) panic_on_clean: Arc<AtomicBool>,
 }
 
 impl Default for FakeCleaner {
@@ -560,6 +566,7 @@ impl Default for FakeCleaner {
             calls: Arc::default(),
             models: Arc::default(),
             requests: Arc::default(),
+            panic_on_clean: Arc::default(),
         }
     }
 }
@@ -580,6 +587,10 @@ impl Cleaner for FakeCleaner {
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.to_string());
         let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.panic_on_clean.swap(false, Ordering::SeqCst),
+            "test-local cleaner unwind"
+        );
         self.reply
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

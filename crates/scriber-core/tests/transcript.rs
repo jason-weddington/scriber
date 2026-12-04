@@ -4,15 +4,16 @@
 mod tests {
     use scriber_core::ports::Phrase;
     use scriber_core::transcript::{
-        HALLUCINATIONS, SAMPLES_PER_CENTISECOND, SEGMENT_SEPARATOR, SHORT_SEGMENT, SILENCE_RMS,
-        SILENCE_WINDOW, TRAILING_PADDING, TRAILING_SILENCE_RMS, is_silent, join, keep, kept_text,
-        phantom, phrase_audio, samples_at, trim_trailing_silence,
+        HALLUCINATIONS, PHANTOM_BLEED, SAMPLES_PER_CENTISECOND, SEGMENT_SEPARATOR, SHORT_SEGMENT,
+        SILENCE_RMS, SILENCE_WINDOW, TRAILING_PADDING, TRAILING_SILENCE_RMS, is_silent, join, keep,
+        kept_text, phantom, phrase_audio, samples_at, trim_trailing_silence,
     };
 
     #[test]
     fn the_constants_are_pinned() {
         assert_eq!(SILENCE_WINDOW, 1_600, "100 ms at 16 kHz");
         assert!((SILENCE_RMS - 0.01).abs() < f32::EPSILON, "-40 dBFS");
+        assert_eq!(PHANTOM_BLEED, 1_600, "100 ms at 16 kHz");
         assert_eq!(TRAILING_PADDING, 8_000, "500 ms at 16 kHz");
         assert!(
             (TRAILING_SILENCE_RMS - 0.002).abs() < f32::EPSILON,
@@ -359,11 +360,12 @@ mod tests {
     fn the_last_phrase_is_judged_on_its_own_span() {
         let a = audio_a();
         assert_eq!(
-            kept_text(&a, &[hello(), p(" Thank you.", 318_400, 352_000)]),
+            kept_text(&a, &[hello(), p(" Thank you.", 318_399, 352_000)]),
             Some("Hello there. Thank you.".to_string()),
-            "g: start is honoured"
+            "g: voice past one bleed window is kept"
         );
         for (start, end) in [
+            (318_400, 352_000),
             (320_000, 352_000),
             (320_000, 400_000),
             (400_000, 410_000),
@@ -599,5 +601,232 @@ mod tests {
                 "{label}: empty clamped span counts as silent"
             );
         }
+    }
+
+    fn tone(n: usize, amplitude: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| if i % 2 == 0 { amplitude } else { -amplitude })
+            .collect()
+    }
+
+    /// Synthetic 485,376-sample (30.336 s) recording modelling active speech
+    /// (~0.06 RMS in `[478_400, 480_000)`) bleeding across the 30 s boundary
+    /// for exactly 1,600 samples (~0.026 RMS in `[480_000, 481_600)`) into room
+    /// tone (~0.003 RMS in `[481_600, 485_376)`).
+    fn boundary_bleed_recording() -> Vec<f32> {
+        let samples = [
+            tone(478_400, 0.06),
+            tone(1_600, 0.06),
+            tone(1_600, 0.026),
+            tone(3_776, 0.003),
+        ]
+        .concat();
+        assert_eq!(samples.len(), 485_376, "30.336 s at 16 kHz");
+        samples
+    }
+
+    #[test]
+    fn a_trailing_phantom_with_one_window_of_boundary_bleed_is_dropped() {
+        let samples = boundary_bleed_recording();
+        let lead = p(" What is the REST SDK for?", 0, 479_680);
+        let thanks = p(" Thank you.", 480_000, 484_480);
+        assert!(
+            !is_silent(phrase_audio(&samples, &thanks)),
+            "the full phrase span is not silent because of leading bleed"
+        );
+        assert_eq!(
+            kept_text(&samples, &[lead, thanks]),
+            Some("What is the REST SDK for?".to_string()),
+            "trailing Thank you. with 100 ms boundary bleed is dropped"
+        );
+    }
+
+    #[test]
+    fn a_short_voiced_candidate_after_loud_partial_preceding_window_is_a_phantom() {
+        let at_level = [vec![SILENCE_RMS], loud(800)].concat();
+        let phrase = p(" Thank you.", 1, 801);
+        assert!(
+            phrase_audio(&at_level, &phrase).len() < PHANTOM_BLEED,
+            "candidate span is shorter than PHANTOM_BLEED"
+        );
+        assert!(
+            !is_silent(phrase_audio(&at_level, &phrase)),
+            "candidate span is voiced"
+        );
+        assert!(
+            phantom(&at_level, &phrase),
+            "1-sample partial preceding window at SILENCE_RMS triggers bleed allowance"
+        );
+
+        let below_level = [vec![SILENCE_RMS * 0.99], loud(800)].concat();
+        assert!(
+            !phantom(&below_level, &phrase),
+            "1-sample partial preceding window below SILENCE_RMS does not trigger allowance"
+        );
+
+        // 400 samples at 0.015 have RMS 0.015 (>= 0.01) on their own length,
+        // whereas dividing by SILENCE_WINDOW would give 0.0075 (< 0.01).
+        let multi_partial = [tone(400, 0.015), loud(800)].concat();
+        assert!(
+            phantom(&multi_partial, &p(" Thank you.", 400, 1_200)),
+            "multi-sample partial preceding window uses its actual sample count"
+        );
+    }
+
+    #[test]
+    fn a_voiced_candidate_preceded_by_quiet_audio_is_retained() {
+        // Earlier audio outside the immediately preceding SILENCE_WINDOW is loud,
+        // but the immediately preceding window itself is below SILENCE_RMS.
+        let samples = [
+            loud(SILENCE_WINDOW),
+            vec![SILENCE_RMS * 0.99; SILENCE_WINDOW],
+            loud(PHANTOM_BLEED),
+            vec![0.0; 3_200],
+        ]
+        .concat();
+        let start = SILENCE_WINDOW * 2;
+        let end = samples.len();
+        assert!(
+            !phantom(&samples, &p(" Thank you.", start, end)),
+            "loud audio earlier than the immediately preceding window does not qualify"
+        );
+        assert!(
+            !phantom(&samples, &p(" Okay.", start, end)),
+            "acknowledgement preceded by quiet window is also retained"
+        );
+
+        let all_quiet_before = [
+            vec![0.0; SILENCE_WINDOW],
+            loud(PHANTOM_BLEED),
+            vec![0.0; 3_200],
+        ]
+        .concat();
+        assert!(
+            !phantom(
+                &all_quiet_before,
+                &p(" Thank you.", SILENCE_WINDOW, all_quiet_before.len())
+            ),
+            "digital silence immediately before phrase does not trigger allowance"
+        );
+    }
+
+    #[test]
+    fn a_voiced_candidate_starting_at_sample_zero_is_retained() {
+        let with_tail = [loud(PHANTOM_BLEED), vec![0.0; 3_200]].concat();
+        assert!(
+            !phantom(&with_tail, &p(" Thank you.", 0, with_tail.len())),
+            "empty preceding window at sample zero never triggers bleed allowance"
+        );
+        assert!(
+            !phantom(&with_tail, &p(" Okay.", 0, with_tail.len())),
+            "acknowledgement starting at sample zero is retained"
+        );
+        let shorter = loud(800);
+        assert!(
+            !phantom(&shorter, &p(" Thank you.", 0, shorter.len())),
+            "candidate shorter than PHANTOM_BLEED starting at sample zero is retained"
+        );
+    }
+
+    #[test]
+    fn a_candidate_with_voice_at_silence_rms_in_the_remainder_is_retained() {
+        // Preceding loud window + PHANTOM_BLEED loud + 1 silent full window + 1-sample partial window.
+        let base = [
+            loud(SILENCE_WINDOW),
+            loud(PHANTOM_BLEED),
+            vec![0.0; SILENCE_WINDOW],
+            vec![0.0],
+        ]
+        .concat();
+        let start = SILENCE_WINDOW;
+        let end = base.len();
+        let phrase = p(" Thank you.", start, end);
+
+        let mut at = base.clone();
+        if let Some(last) = at.last_mut() {
+            *last = SILENCE_RMS;
+        }
+        assert!(
+            !phantom(&at, &phrase),
+            "remainder partial window at SILENCE_RMS retains the candidate"
+        );
+
+        let mut below = base;
+        if let Some(last) = below.last_mut() {
+            *last = SILENCE_RMS * 0.99;
+        }
+        assert!(
+            phantom(&below, &phrase),
+            "remainder partial window below SILENCE_RMS drops the candidate"
+        );
+
+        // Boundary right after PHANTOM_BLEED: 1 sample at SILENCE_RMS is retained.
+        let at_edge = [loud(SILENCE_WINDOW), loud(PHANTOM_BLEED), vec![SILENCE_RMS]].concat();
+        assert!(
+            !phantom(&at_edge, &p(" Thank you.", SILENCE_WINDOW, at_edge.len())),
+            "single sample at SILENCE_RMS immediately after PHANTOM_BLEED is retained"
+        );
+    }
+
+    #[test]
+    fn trailing_acknowledgements_with_boundary_bleed_are_dropped() {
+        let samples = boundary_bleed_recording();
+        let lead = p(" What is the REST SDK for?", 0, 479_680);
+        for ack in TRAILING_ACKS {
+            let tail = p(&format!(" {ack}"), 480_000, 484_480);
+            assert_eq!(
+                kept_text(&samples, &[lead.clone(), tail]),
+                Some("What is the REST SDK for?".to_string()),
+                "{ack} with boundary bleed is dropped"
+            );
+        }
+        for variant in ["  oKaY.  ", "  ok. "] {
+            let tail = p(variant, 480_000, 484_480);
+            assert_eq!(
+                kept_text(&samples, &[lead.clone(), tail]),
+                Some("What is the REST SDK for?".to_string()),
+                "{variant:?} with boundary bleed is dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_final_phrase_meeting_the_bleed_condition_is_retained() {
+        let samples = [
+            tone(318_400, 0.06),
+            tone(1_600, 0.06),
+            tone(1_600, 0.026),
+            tone(2_880, 0.003),
+            loud(16_000),
+        ]
+        .concat();
+        let first = p(" Hello there.", 0, 319_680);
+        let mid = p(" Thank you.", 320_000, 324_480);
+        let last = p(" Next item.", 324_480, samples.len());
+        assert!(
+            phantom(&samples, &mid),
+            "earlier phrase itself meets the bleed condition"
+        );
+        assert_eq!(
+            kept_text(&samples, &[first, mid, last]),
+            Some("Hello there. Thank you. Next item.".to_string()),
+            "only the final phrase may be dropped"
+        );
+    }
+
+    #[test]
+    fn a_compound_final_phrase_meeting_the_bleed_condition_is_retained() {
+        let samples = boundary_bleed_recording();
+        let lead = p(" What is the REST SDK for?", 0, 479_680);
+        let compound = p(" Thank you. Okay.", 480_000, 484_480);
+        assert!(
+            !phantom(&samples, &compound),
+            "compound text does not match a single phantom candidate"
+        );
+        assert_eq!(
+            kept_text(&samples, &[lead, compound]),
+            Some("What is the REST SDK for? Thank you. Okay.".to_string()),
+            "compound final phrase is retained despite boundary bleed"
+        );
     }
 }
