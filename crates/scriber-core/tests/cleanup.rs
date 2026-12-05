@@ -47,7 +47,7 @@ mod tests {
     fn the_constants_are_pinned() {
         const S1: &str = "You correct a dictated transcript. Make only four kinds of change.";
         const S2: &str = "First, where a word or phrase was misheard and sounds closely like one of the glossary terms (and fits the sentence), replace it with that term spelled exactly as in the glossary; never replace an unrelated name or foreign word just because it starts with a similar sound.";
-        const S_APP: &str = "A glossary line of the form \"TERM (spoken: WORDS)\" means the speaker says WORDS aloud for TERM, so where the transcript has WORDS, or something that sounds closely like them, write TERM spelled exactly as it appears before the parenthesis; never write \"(spoken:\" or the parenthesis in the transcript.";
+        const S_APP: &str = "A glossary line of the form \"TERM (spoken: WORDS)\" means the speaker says WORDS aloud for TERM (multiple alternatives are separated by \" or \"), so where the transcript has any of those spoken forms, or something that sounds closely like them, write TERM spelled exactly as it appears before the parenthesis; never write \"(spoken:\" or the parenthesis in the transcript.";
         const S3: &str = "Second, where the speaker explicitly spells out a word or name inside the transcript (for example, \"X is spelled A-B-C\"), use that spelling in normal title case (not all-caps unless it is an acronym) everywhere that word or name appears in the transcript (fixing any phonetic mishearing, including when joined to another word), while keeping the speaker's spelling sentence intact unless they were correcting a false start.";
         const S4: &str = "Third, where the speaker corrected themselves while speaking (a false start, a repeated phrase, or words such as \"I mean\" or \"what I actually meant was\"), work out what they were trying to say. If their final restatement says it cleanly, keep that restatement exactly as spoken. If it does not, write what they were trying to say in words that match the rest of the transcript, its vocabulary and its tone, adding as few words they did not say as you can. Either way, delete the abandoned words.";
         const S5: &str = "Fourth, where a clock time followed by a.m. or p.m. has a dot between the hour and the minutes, change the dot to a colon: 9.43 a.m. becomes 9:43 a.m. Leave every other number unchanged, including version numbers and decimals.";
@@ -1079,6 +1079,219 @@ mod tests {
             ),
             Err(Reject::CutOff),
             "cut off"
+        );
+    }
+
+    #[test]
+    fn symbol_request_renders_aliases_and_preserves_explicit_app_spoken() {
+        use scriber_core::app_terms::AppTerm;
+
+        let glossary = terms(&[
+            "/56",
+            "/model",
+            "--no-verify",
+            ".env",
+            ".env.local",
+            "$HOME",
+            "@vortac-lead",
+            "StreamRecorder",
+        ]);
+        assert_eq!(
+            request("check it", &glossary, &[]),
+            concat!(
+                "Glossary:\n",
+                "/56 (spoken: slash 56 or forward slash 56)\n",
+                "/model (spoken: slash model or forward slash model)\n",
+                "--no-verify (spoken: dash dash no verify or double dash no verify)\n",
+                ".env (spoken: dot env)\n",
+                ".env.local (spoken: dot env dot local)\n",
+                "$HOME (spoken: dollar home or dollar sign home)\n",
+                "@vortac-lead (spoken: at vortac lead)\n",
+                "StreamRecorder\n\n",
+                "Transcript:\ncheck it",
+            ),
+            "all six shapes render deterministic aliases"
+        );
+
+        let override_app = [
+            AppTerm {
+                term: "--RELEASE".into(),
+                spoken: Some("release flag".into()),
+            },
+            AppTerm {
+                term: ".env".into(),
+                spoken: None,
+            },
+        ];
+        assert_eq!(
+            request("run", &terms(&["--release", ".env"]), &override_app),
+            concat!(
+                "Glossary:\n",
+                "--release (spoken: release flag)\n",
+                ".env (spoken: dot env)\n\n",
+                "Transcript:\nrun",
+            ),
+            "case-insensitive explicit AppTerm::spoken keeps precedence; None falls back to symbol aliases"
+        );
+    }
+
+    #[test]
+    fn filter_exempts_matching_spoken_symbol_replacements_only() {
+        for (from, to) in [
+            ("dash dash no verify", "--no-verify"),
+            ("dash dash no-verify", "--no-verify"),
+            ("double dash no-verify", "--no-verify"),
+            ("dot env", ".env"),
+            ("slash model", "/model"),
+            ("forward slash model", "/model"),
+            ("dollar home", "$HOME"),
+            ("dollar sign home", "$HOME"),
+            ("at me", "@me"),
+            ("dash dash no-verify.", "--no-verify."),
+        ] {
+            let raw = format!("Use {from} now.");
+            let reply = reply_with(vec![replacement(from, to)], &format!("Use {to} now."));
+            assert_eq!(
+                filter(&raw, &reply, &[]),
+                reply,
+                "qualifying spoken symbol replacement {from:?} -> {to:?} survives"
+            );
+        }
+
+        for (from, to) in [
+            ("unrelated", "--no-verify"),
+            ("foo", ".env"),
+            ("dot env", "env"),
+            ("slash model", "--model"),
+            ("dash dash release", "--no-verify"),
+        ] {
+            let raw = format!("Use {from} now.");
+            let reply = reply_with(vec![replacement(from, to)], &format!("Use {to} now."));
+            assert_eq!(
+                filter(&raw, &reply, &[]),
+                Reply::new(raw),
+                "non-qualifying short replacement {from:?} -> {to:?} is reverted"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_keeps_glossary_backed_terminal_symbol_conversions() {
+        for (raw_text, reply_text, term) in [
+            (
+                "Run git commit dash dash no verify.",
+                "Run git commit --no-verify.",
+                "--no-verify",
+            ),
+            (
+                "Run git commit double dash no verify.",
+                "Run git commit --no-verify.",
+                "--NO-VERIFY",
+            ),
+            (
+                "Run git commit dash dash no verify .",
+                "Run git commit --no-verify .",
+                "--no-verify",
+            ),
+            (
+                "Start forward slash grill me.",
+                "Start /grill-me.",
+                "/grill-me",
+            ),
+            ("Start slash grill me.", "Start /grill-me.", "/grill-me"),
+            ("Ask at vortac lead.", "Ask @vortac-lead.", "@vortac-lead"),
+            ("Edit dot env dot local.", "Edit .env.local.", ".env.local"),
+        ] {
+            assert_eq!(
+                accept(raw_text, reply_text, &[term.to_string()]),
+                Ok(reply_text.to_string()),
+                "terminal conversion to {term} is accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_still_rejects_ungrounded_or_mismatched_terminal_tails() {
+        // Mismatched spoken suffix
+        assert_eq!(
+            accept(
+                "Run git commit dash dash release.",
+                "Run git commit --no-verify.",
+                &terms(&["--no-verify"])
+            ),
+            Err(Reject::CutOff),
+            "mismatched spoken suffix"
+        );
+        // Truncated words after the spoken form
+        assert_eq!(
+            accept(
+                "Run git commit dash dash no verify later.",
+                "Run git commit --no-verify.",
+                &terms(&["--no-verify"])
+            ),
+            Err(Reject::CutOff),
+            "trailing word dropped after spoken symbol"
+        );
+        // Missing glossary grounding
+        assert_eq!(
+            accept(
+                "Run git commit dash dash no verify.",
+                "Run git commit --no-verify.",
+                &[]
+            ),
+            Err(Reject::CutOff),
+            "missing glossary grounding"
+        );
+        // Different glossary term does not ground another symbol
+        assert_eq!(
+            accept(
+                "Run git commit dash dash no verify.",
+                "Run git commit --no-verify.",
+                &terms(&["--release"])
+            ),
+            Err(Reject::CutOff),
+            "unrelated glossary term"
+        );
+        // Plain terminal lookalike without symbol prefix
+        assert_eq!(
+            accept(
+                "Run git commit dash dash no verify.",
+                "Run git commit no-verify.",
+                &terms(&["--no-verify"])
+            ),
+            Err(Reject::CutOff),
+            "plain terminal lookalike with symbol glossary entry"
+        );
+        assert_eq!(
+            accept(
+                "Run git commit dash dash no verify.",
+                "Run git commit no-verify.",
+                &terms(&["no-verify"])
+            ),
+            Err(Reject::CutOff),
+            "plain terminal lookalike with plain glossary entry"
+        );
+    }
+
+    #[test]
+    fn learned_terms_excludes_glossary_symbol_spellings_before_prefix_stripping() {
+        // Without pre-normalization exclusion, stripping `@` from `@Aiju` would
+        // match the inline spelling `A-I-J-U` and learn `Aiju`.
+        let raw = "Ping A-I-J-U at aiju.";
+        let reply = Reply {
+            replacements: vec![replacement("at aiju", "@Aiju")],
+            learned: strings(&["@Aiju"]),
+            transcript: "Ping A-I-J-U @Aiju.".to_string(),
+        };
+        assert_eq!(
+            learned_terms(raw, &reply, &terms(&["@aiju"])),
+            Vec::<String>::new(),
+            "glossary symbol spelling is excluded before prefix stripping"
+        );
+        assert_eq!(
+            learned_terms(raw, &reply, &terms(&["--other"])),
+            ["Aiju"],
+            "when the symbol spelling is not in the glossary, spelling still qualifies"
         );
     }
 }

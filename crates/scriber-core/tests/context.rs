@@ -5,7 +5,7 @@
 mod tests {
     use std::cell::RefCell;
 
-    use scriber_core::context::{MAX_TERMS, terms};
+    use scriber_core::context::{MAX_TERMS, spoken_forms, terms};
 
     fn strings(turns: &[&str]) -> Vec<String> {
         turns.iter().map(|s| (*s).to_string()).collect()
@@ -31,8 +31,8 @@ mod tests {
                 Some(&|word: &str| ["run", "and"].contains(&word)),
                 MAX_TERMS
             ),
-            ["kb_search", "tightbeam"],
-            "the pieces keep `kb_search` (rule c) and `tightbeam` (rule e)"
+            ["kb_search", "@tightbeam"],
+            "the pieces keep `kb_search` (rule c) and `@tightbeam` (symbol mention)"
         );
     }
 
@@ -292,5 +292,312 @@ mod tests {
             Vec::<String>::new(),
             "one word"
         );
+    }
+
+    #[test]
+    fn all_six_symbol_shapes_are_retained_verbatim_with_or_without_lexicon() {
+        let turn = "route (/56), run `/model` and “/grill-me”? pass \"--release\" and '--no-verify'; edit .env, [.toml], and (.env.local)! check {$HOME} and <$XDG_CONFIG_HOME> then ping @vortac-lead: and ‘@tightbeam’.";
+        let expected = [
+            "/56",
+            "/model",
+            "/grill-me",
+            "--release",
+            "--no-verify",
+            ".env",
+            ".toml",
+            ".env.local",
+            "$HOME",
+            "$XDG_CONFIG_HOME",
+            "@vortac-lead",
+            "@tightbeam",
+        ];
+        assert_eq!(
+            terms(&strings(&[turn]), None, MAX_TERMS),
+            expected,
+            "retained verbatim with no lexicon"
+        );
+        assert_eq!(
+            terms(&strings(&[turn]), Some(&|_: &str| true), MAX_TERMS),
+            expected,
+            "retained verbatim even when lexicon knows every body"
+        );
+        let asked = RefCell::new(Vec::new());
+        let ask = |word: &str| {
+            asked.borrow_mut().push(word.to_string());
+            true
+        };
+        assert_eq!(
+            terms(
+                &strings(&["/0 /128 /ws --all .rs $PWD @n5"]),
+                Some(&ask),
+                MAX_TERMS
+            ),
+            ["/0", "/128", "/ws", "--all", ".rs", "$PWD", "@n5"],
+            "boundary lengths and CIDR endpoints"
+        );
+        assert_eq!(
+            *asked.borrow(),
+            Vec::<String>::new(),
+            "symbol tokens never query the lexicon"
+        );
+    }
+
+    #[test]
+    fn non_symbol_forms_never_yield_symbol_prefixed_terms() {
+        let cases = [
+            "/etc/hosts",
+            "/usr/local/bin",
+            "src/lib/bridge.ts",
+            "~/notes.md",
+            "~/.env",
+            "(~/notes.md)",
+            "https://example.com",
+            "http://localhost:8080/api",
+            "www.example.com",
+            "2026-11-08",
+            "12/05/2026",
+            "foo/bar",
+            "--",
+            "---flag",
+            "-p",
+            "-rf",
+            "-6",
+            ".5",
+            "...and",
+            "$50",
+            "$12.99",
+            "user@example.com",
+            "#42",
+            "#general",
+            ":8080",
+            "/129",
+            "/2026",
+            "/08",
+            "/+56",
+            "/a",
+            "//model",
+            "/model/",
+            "--a",
+            "--foo-",
+            "--foo--bar",
+            ".a",
+            ".env..local",
+            ".env-",
+            "*.toml",
+            "$a",
+            "$HOME_",
+            "$foo-bar",
+            "@a",
+            "@10",
+            "@@user",
+            "@user-",
+            "@example.com",
+        ];
+        let is_symbol_prefixed = |term: &String| {
+            term.starts_with('/')
+                || term.starts_with('-')
+                || term.starts_with('.')
+                || term.starts_with('$')
+                || term.starts_with('@')
+                || term.starts_with('#')
+                || term.starts_with(':')
+        };
+        for case in cases {
+            for found in [terms(&strings(&[case]), None, MAX_TERMS), kept(&[case])] {
+                assert!(
+                    !found.iter().any(is_symbol_prefixed),
+                    "unexpected symbol term from {case:?}: {found:?}"
+                );
+            }
+        }
+        for empty_case in [
+            "/etc/hosts",
+            "~/notes.md",
+            "~/.env",
+            "(~/notes.md)",
+            "https://example.com",
+            "2026-11-08",
+            "foo/bar",
+            "--",
+            "-p",
+            "-rf",
+            "-6",
+            ".5",
+            "$50",
+            "$12.99",
+            "#42",
+            ":8080",
+        ] {
+            assert_eq!(
+                kept(&[empty_case]),
+                Vec::<String>::new(),
+                "completely dropped: {empty_case}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_terms_share_length_hex_dedupe_ranking_and_cap_with_ordinary_terms() {
+        let forty = format!("--{}", "g".repeat(38));
+        let forty_one = format!("--{}", "g".repeat(39));
+        assert_eq!(forty.len(), 40, "40 chars");
+        assert_eq!(forty_one.len(), 41, "41 chars");
+        assert_eq!(
+            terms(
+                &strings(&[&format!("{forty} {forty_one} /f82e306 /f82e306a @deadbeef")]),
+                None,
+                MAX_TERMS
+            ),
+            [forty.as_str(), "/f82e306"],
+            "40-char and 7-hex symbol terms kept; 41-char and 8-hex discarded"
+        );
+
+        assert_eq!(
+            terms(
+                &strings(&[
+                    "$HOME and StreamRecorder",
+                    "$home and --release",
+                    "--RELEASE"
+                ]),
+                None,
+                MAX_TERMS
+            ),
+            ["--release", "$HOME", "StreamRecorder"],
+            "case-insensitive dedupe keeps first spelling and ranks by frequency then recency"
+        );
+
+        assert_eq!(
+            terms(
+                &strings(&["StreamRecorder /56 kb_search --release .env"]),
+                None,
+                3
+            ),
+            ["StreamRecorder", "/56", "kb_search"],
+            "ordinary and symbol terms share one max cap"
+        );
+    }
+
+    #[test]
+    fn spoken_forms_returns_ordered_aliases_for_all_six_shapes() {
+        assert_eq!(
+            spoken_forms("/56"),
+            ["slash 56", "forward slash 56"],
+            "cidr"
+        );
+        assert_eq!(
+            spoken_forms("/0"),
+            ["slash 0", "forward slash 0"],
+            "cidr zero"
+        );
+        assert_eq!(
+            spoken_forms("/128"),
+            ["slash 128", "forward slash 128"],
+            "cidr 128"
+        );
+        assert_eq!(
+            spoken_forms("/model"),
+            ["slash model", "forward slash model"],
+            "slash command"
+        );
+        assert_eq!(
+            spoken_forms("/grill-me"),
+            ["slash grill me", "forward slash grill me"],
+            "hyphenated slash command"
+        );
+        assert_eq!(
+            spoken_forms("/kb_search"),
+            ["slash kb search", "forward slash kb search"],
+            "underscored slash command"
+        );
+        assert_eq!(
+            spoken_forms("--release"),
+            ["dash dash release", "double dash release"],
+            "long flag"
+        );
+        assert_eq!(
+            spoken_forms("--no-verify"),
+            ["dash dash no verify", "double dash no verify"],
+            "hyphenated long flag"
+        );
+        assert_eq!(spoken_forms(".env"), ["dot env"], "dotfile");
+        assert_eq!(spoken_forms(".toml"), ["dot toml"], "extension");
+        assert_eq!(
+            spoken_forms(".env.local"),
+            ["dot env dot local"],
+            "multi-dot dotfile"
+        );
+        assert_eq!(
+            spoken_forms(".pre-commit"),
+            ["dot pre commit"],
+            "hyphenated dotfile"
+        );
+        assert_eq!(
+            spoken_forms("$HOME"),
+            ["dollar home", "dollar sign home"],
+            "env var"
+        );
+        assert_eq!(
+            spoken_forms("$XDG_CONFIG_HOME"),
+            ["dollar xdg config home", "dollar sign xdg config home"],
+            "underscored env var"
+        );
+        assert_eq!(
+            spoken_forms("@vortac-lead"),
+            ["at vortac lead"],
+            "hyphenated mention"
+        );
+        assert_eq!(spoken_forms("@tightbeam"), ["at tightbeam"], "mention");
+    }
+
+    #[test]
+    fn spoken_forms_is_empty_for_unrecognized_spellings() {
+        for invalid in [
+            "",
+            "model",
+            "StreamRecorder",
+            "/",
+            "/129",
+            "/08",
+            "/+56",
+            "/a",
+            "/etc/hosts",
+            "//model",
+            "/model/",
+            "--",
+            "---flag",
+            "--a",
+            "--foo-",
+            "--foo--bar",
+            "-p",
+            "-rf",
+            "-6",
+            ".",
+            ".5",
+            ".a",
+            "...and",
+            ".env.",
+            ".env..local",
+            "$",
+            "$50",
+            "$12.99",
+            "$a",
+            "$HOME_",
+            "$foo-bar",
+            "@",
+            "@a",
+            "@10",
+            "user@example.com",
+            "@example.com",
+            "#42",
+            "#general",
+            ":8080",
+            "(--release)",
+        ] {
+            assert_eq!(
+                spoken_forms(invalid),
+                Vec::<String>::new(),
+                "unrecognized spelling {invalid:?}"
+            );
+        }
     }
 }

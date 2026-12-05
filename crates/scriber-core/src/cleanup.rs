@@ -86,7 +86,7 @@ pub const PROMPT: &str = concat!(
     " ",
     "First, where a word or phrase was misheard and sounds closely like one of the glossary terms (and fits the sentence), replace it with that term spelled exactly as in the glossary; never replace an unrelated name or foreign word just because it starts with a similar sound.",
     " ",
-    "A glossary line of the form \"TERM (spoken: WORDS)\" means the speaker says WORDS aloud for TERM, so where the transcript has WORDS, or something that sounds closely like them, write TERM spelled exactly as it appears before the parenthesis; never write \"(spoken:\" or the parenthesis in the transcript.",
+    "A glossary line of the form \"TERM (spoken: WORDS)\" means the speaker says WORDS aloud for TERM (multiple alternatives are separated by \" or \"), so where the transcript has any of those spoken forms, or something that sounds closely like them, write TERM spelled exactly as it appears before the parenthesis; never write \"(spoken:\" or the parenthesis in the transcript.",
     " ",
     "Second, where the speaker explicitly spells out a word or name inside the transcript (for example, \"X is spelled A-B-C\"), use that spelling in normal title case (not all-caps unless it is an acronym) everywhere that word or name appears in the transcript (fixing any phonetic mishearing, including when joined to another word), while keeping the speaker's spelling sentence intact unless they were correcting a false start.",
     " ",
@@ -102,8 +102,11 @@ pub const PROMPT: &str = concat!(
 /// The user message for transcript `text` with glossary `terms`: the terms
 /// one per line (or `none`), then the transcript. The caller passes at most
 /// [`MAX_TERMS`] user terms, then 50 app terms, then at most
-/// [`crate::context::MAX_TERMS`] context terms. App terms with spoken forms
-/// render as `TERM (spoken: WORDS)`; written terms are otherwise used as given.
+/// [`crate::context::MAX_TERMS`] context terms. A case-insensitively matched
+/// app term with an explicit spoken form renders as `TERM (spoken: WORDS)`;
+/// otherwise any canonical symbol-prefixed term renders with its ordered
+/// [`crate::context::spoken_forms`] joined by ` or `; written terms are
+/// otherwise used as given.
 #[must_use]
 pub fn request(text: &str, terms: &[String], app_terms: &[AppTerm]) -> String {
     if terms.is_empty() {
@@ -114,11 +117,20 @@ pub fn request(text: &str, terms: &[String], app_terms: &[AppTerm]) -> String {
             terms
                 .iter()
                 .map(|term| {
-                    app_terms
+                    if let Some(spoken) = app_terms
                         .iter()
                         .find(|a| a.term.to_lowercase() == term.to_lowercase())
                         .and_then(|a| a.spoken.as_ref())
-                        .map_or_else(|| term.clone(), |s| format!("{term} (spoken: {s})"))
+                    {
+                        format!("{term} (spoken: {spoken})")
+                    } else {
+                        let aliases = crate::context::spoken_forms(term);
+                        if aliases.is_empty() {
+                            term.clone()
+                        } else {
+                            format!("{term} (spoken: {})", aliases.join(" or "))
+                        }
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -190,6 +202,42 @@ fn new_words(kept: &[&String], r: &[String]) -> usize {
     kept.len().saturating_sub(prev.last().copied().unwrap_or(0))
 }
 
+/// The alphanumeric words of `s` for spoken-form comparison, splitting on
+/// whitespace and punctuation (including `-` and `_`) and lowercasing.
+fn spoken_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|piece| !piece.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether `from` matches one of `to`'s deterministic spoken aliases after
+/// spoken-token normalization (requiring `to` to carry a canonical symbol
+/// spelling).
+fn symbol_spoken_match(from: &str, to: &str) -> bool {
+    let from_words = spoken_tokens(from);
+    crate::context::spoken_forms(crate::context::trim_symbol_wrappers(to))
+        .iter()
+        .any(|alias| spoken_tokens(alias) == from_words)
+}
+
+/// Whether `text` ends with a glossary-backed canonical symbol term whose
+/// spoken alias matches the end of `raw`.
+fn terminal_symbol_tail_matches(raw: &str, text: &str, terms: &[String]) -> bool {
+    let last = text
+        .split_whitespace()
+        .rev()
+        .map(crate::context::trim_symbol_wrappers)
+        .find(|piece| !piece.is_empty())
+        .unwrap_or_default();
+    let lowered = last.to_lowercase();
+    let raw_words = spoken_tokens(raw);
+    terms.iter().any(|t| t.to_lowercase() == lowered)
+        && crate::context::spoken_forms(last)
+            .iter()
+            .any(|alias| raw_words.ends_with(&spoken_tokens(alias)))
+}
+
 /// The last (up to) three of `words`.
 fn tail(words: &[String]) -> &[String] {
     words
@@ -205,7 +253,8 @@ fn tail(words: &[String]) -> &[String] {
 /// has no word; the transcript has at least [`MIN_WORDS_FOR_RATIO`] words
 /// and the reply fewer than a third as many; the reply's words, less any
 /// glossary term's words, include more new words (see [`Reject::NewWords`]) than the larger of [`NEW_WORDS_MIN`] and the transcript's word count divided by [`NEW_WORDS_PER`]; the
-/// last three words of each share none.
+/// last three words of each share none and `text` does not end with a
+/// glossary-backed canonical symbol term matching `raw`'s spoken suffix.
 ///
 /// # Errors
 ///
@@ -234,7 +283,9 @@ pub fn accept(raw: &str, reply: &str, terms: &[String]) -> Result<String, Reject
     if new_words(&kept, &r) > budget {
         return Err(Reject::NewWords);
     }
-    if !tail(&r).iter().any(|t| tail(&y).contains(t)) {
+    if !tail(&r).iter().any(|t| tail(&y).contains(t))
+        && !terminal_symbol_tail_matches(raw, text, terms)
+    {
         return Err(Reject::CutOff);
     }
     Ok(text.to_string())
@@ -278,11 +329,14 @@ fn titled(word: &str) -> String {
 }
 
 /// The reply with every bogus replacement reverted in its transcript and left
-/// out, and its learned words passed through. Only a short substitution (1 to
-/// 3 tokens a side, no ASCII digit) is judged: a replacement whose keys match
-/// is bogus when it capitalises a word the speaker spelled out, and one whose
-/// keys differ is bogus when its source is a spelled word or its target is
-/// neither grounded in a spelled word nor within 40% of its source.
+/// out, and its learned words passed through. Exact token matches from an
+/// app term's spoken form to its written form and normalized spoken-alias
+/// matches to canonical symbol-prefixed terms are exempt. Otherwise only a
+/// short substitution (1 to 3 tokens a side, no ASCII digit) is judged: a
+/// replacement whose keys match is bogus when it capitalises a word the
+/// speaker spelled out, and one whose keys differ is bogus when its source is
+/// a spelled word or its target is neither grounded in a spelled word nor
+/// within 40% of its source.
 #[must_use]
 pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
     let spelled = spelled(raw);
@@ -299,7 +353,7 @@ pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
             a.spoken
                 .as_ref()
                 .is_some_and(|s| tokens(&r.from) == tokens(s) && tokens(&r.to) == tokens(&a.term))
-        });
+        }) || symbol_spoken_match(&r.from, &r.to);
         let bogus = !spoken && short && {
             let fk = fw.join("");
             let tk = tw.join("");
@@ -439,6 +493,14 @@ pub fn learned_terms_with_lexicon(
     candidates.extend(reply.replacements.iter().map(|r| r.to.clone()));
     let mut kept: Vec<String> = Vec::new();
     for candidate in candidates {
+        let symbol = crate::context::trim_symbol_wrappers(candidate.trim());
+        if crate::context::is_symbol_term(symbol)
+            && terms
+                .iter()
+                .any(|t| t.to_lowercase() == symbol.to_lowercase())
+        {
+            continue;
+        }
         let words: Vec<String> = candidate
             .split_whitespace()
             .map(|word| {

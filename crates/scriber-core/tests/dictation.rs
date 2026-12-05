@@ -2710,6 +2710,94 @@ mod tests {
     }
 
     #[test]
+    fn context_symbol_terms_clean_up_and_are_never_learned() {
+        let cases = [
+            (
+                "Assign a /56 prefix.",
+                "Assign a slash 56 prefix.",
+                "/56 (spoken: slash 56 or forward slash 56)",
+                "slash 56",
+                "/56",
+                "Assign a /56 prefix.",
+            ),
+            (
+                "Assign a /56 prefix.",
+                "Assign a forward slash 56 prefix.",
+                "/56 (spoken: slash 56 or forward slash 56)",
+                "forward slash 56",
+                "/56",
+                "Assign a /56 prefix.",
+            ),
+            (
+                "Run `/model` now.",
+                "Run slash model now.",
+                "/model (spoken: slash model or forward slash model)",
+                "slash model",
+                "/model",
+                "Run /model now.",
+            ),
+            (
+                "Never commit with --no-verify.",
+                "Never commit with dash dash no verify.",
+                "--no-verify (spoken: dash dash no verify or double dash no verify)",
+                "dash dash no verify",
+                "--no-verify",
+                "Never commit with --no-verify.",
+            ),
+            (
+                "Check `.env` first.",
+                "Check dot env first.",
+                ".env (spoken: dot env)",
+                "dot env",
+                ".env",
+                "Check .env first.",
+            ),
+            (
+                "Expand $HOME in the script.",
+                "Expand dollar home in the script.",
+                "$HOME (spoken: dollar home or dollar sign home)",
+                "dollar home",
+                "$HOME",
+                "Expand $HOME in the script.",
+            ),
+            (
+                "Ask @vortac-lead.",
+                "Ask at vortac lead.",
+                "@vortac-lead (spoken: at vortac lead)",
+                "at vortac lead",
+                "@vortac-lead",
+                "Ask @vortac-lead.",
+            ),
+        ];
+
+        for (turn, heard, hint_line, from, to, expected) in cases {
+            let w = World::default();
+            w.lexicon.set(&[
+                "assign", "a", "prefix", "run", "now", "never", "commit", "with", "check", "first",
+                "expand", "in", "the", "script", "ask",
+            ]);
+            let (mut d, job) = to_cleanup_with(&w, &[turn], heard);
+            let reply = format!(
+                r#"{{"replacements":[{{"from":"{from}","to":"{to}"}}],"learned":["{to}"],"transcript":"{expected}"}}"#
+            );
+            let s = cleaned(&w, &mut d, &job, Ok(&reply));
+            assert_eq!(s.phase, Phase::Finished, "finished for {to}");
+            assert_eq!(s.text, expected, "cleaned written transcript for {to}");
+            let requests = w.cleaner.calls.borrow();
+            let (_, request) = requests.first().unwrap();
+            assert!(
+                glossary_block(request)
+                    .lines()
+                    .any(|line| line == hint_line),
+                "expected {hint_line:?} in {request:?}"
+            );
+            drop(requests);
+            assert_eq!(learned_file(&w), None, "nothing learned for {to}");
+            assert!(learning_log(&w).is_empty(), "no learning log line for {to}");
+        }
+    }
+
+    #[test]
     fn one_context_turn_is_written_to_context_json() {
         let w = World::default();
         w.lexicon.set(&["use"]);
