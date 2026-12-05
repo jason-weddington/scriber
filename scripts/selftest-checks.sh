@@ -49,11 +49,13 @@ engine=crates/scriber-engine
 app=apps/desktop/src-tauri
 
 # Plant a real banned dependency already locked in the workspace Cargo.lock
-# (via scriber-server) so `cargo update --offline` works without network access.
+# (via scriber-server) and refresh the lockfile minimally with `cargo metadata
+# --offline` so it reuses the already-locked server dependencies without
+# network access or re-resolving unrelated crates.
 plant_dep() {
   local crate=$1 dep=$2 spec=$3
   DEP_LINE="$dep = $spec" perl -pi -e 's/^thiserror = .*$/$&\n$ENV{DEP_LINE}/' "$crate/Cargo.toml" &&
-    cargo update --offline -q
+    cargo metadata --offline --format-version 1 >/dev/null
 }
 export -f plant_dep
 expect_fail "the core depends on tokio" "$arch" \
