@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.19.0 - 2026-12-05
+#### Features
+- Extract and clean up core symbol-prefixed tokens from conversation context - (683b27b) - vortac-dispatch
+#### Miscellaneous Chores
+- Refresh Cargo.lock minimally in selftest-checks.sh and update yanked pin-project-lite - (67f5c15) - vortac-dispatch
+
+- - -
+
 ## v0.18.3 - 2026-12-05
 #### Bug Fixes
 - Drop any trailing phrase over silence or 200 ms boundary bleed regardless of text - (433c2ab) - vortac-dispatch
