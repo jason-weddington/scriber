@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.18.3 - 2026-12-05
+#### Bug Fixes
+- Drop any trailing phrase over silence or 200 ms boundary bleed regardless of text - (433c2ab) - vortac-dispatch
+
+- - -
+
 ## v0.18.2 - 2026-12-03
 #### Bug Fixes
 - Drop trailing phantom phrases whose only loud audio is 100 ms boundary bleed from preceding speech - (5e4743b) - vortac-dispatch
