@@ -66,10 +66,32 @@ test('an unreadable full-screen state keeps the windowed inset, silently', async
   expect(errors).toEqual([]);
 });
 
-test('Settings is a gear: one filled path, no circle', async ({ page }) => {
+test('chrome controls render decorative local Font Awesome Solid icons', async ({ page }) => {
   await open(page);
-  const settings = button(page, 'Settings');
-  await expect(settings.locator('svg circle')).toHaveCount(0);
-  await expect(settings.locator('svg path')).toHaveCount(1);
-  await expect(settings.locator('svg path')).toHaveAttribute('fill-rule', 'evenodd');
+  const library = button(page, 'Library').locator('svg');
+  await expect(library).toHaveAttribute('data-icon', 'table-columns');
+  await expect(library).toHaveAttribute('aria-hidden', 'true');
+  await expect(library).toHaveAttribute('fill', 'currentColor');
+  await expect(library.locator('path')).toHaveCount(1);
+
+  const settings = button(page, 'Settings').locator('svg');
+  await expect(settings).toHaveAttribute('data-icon', 'gear');
+  await expect(settings).toHaveAttribute('aria-hidden', 'true');
+  await expect(settings).toHaveAttribute('fill', 'currentColor');
+  await expect(settings.locator('circle')).toHaveCount(0);
+  await expect(settings.locator('path')).toHaveCount(1);
+
+  await button(page, 'Settings').click();
+  await expect(button(page, 'Close').locator('svg')).toHaveAttribute('data-icon', 'xmark');
+  await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Notices', exact: true }).click();
+  await expect(button(page, 'Back to settings').locator('svg')).toHaveAttribute('data-icon', 'arrow-left');
+  await page.keyboard.press('Escape');
+
+  await button(page, 'New').click();
+  await expect(page.getByRole('button', { name: /^Microphone/ }).locator('svg')).toHaveAttribute('data-icon', 'microphone');
+  await button(page, 'Record').click();
+  await button(page, 'Done').click();
+  await expect(button(page, 'Copy').locator('svg')).toHaveAttribute('data-icon', 'copy');
+  await button(page, 'Copy').click();
+  await expect(button(page, 'Copy').locator('svg')).toHaveAttribute('data-icon', 'check');
 });

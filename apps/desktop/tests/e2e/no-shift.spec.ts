@@ -190,10 +190,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await page.setViewportSize(size);
           await open(page, { ollama: 'down', hold: 'ollama_models' });
           await button(page, 'Settings').click();
+          const about = page.locator('#settings .about');
+          await about.scrollIntoViewIfNeeded();
+          await nextFrame(page);
           await expectNoShift(page, page.getByRole('dialog'), async () => {
             await expectNoShift(page, page.locator('#summary-model'), async () => {
-              await release(page, 'ollama_models');
-              await expect(page.getByText('Local AI needs Ollama. Start Ollama, then reopen Settings.')).toBeVisible();
+              await expectNoShift(page, about, async () => {
+                await release(page, 'ollama_models');
+                await expect(page.getByText('Local AI needs Ollama. Start Ollama, then reopen Settings.')).toBeVisible();
+              });
             });
           });
           expect(await page.locator('.settings .note').evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
@@ -205,9 +210,18 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await open(page, { fail: 'settings_set' });
           await button(page, 'Settings').click();
           const dialog = page.getByRole('dialog');
+          const toggle = dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' });
+          const about = dialog.locator('.about');
+          // Bring the toggle into view first so clicking it does not scroll the modal body.
+          await toggle.scrollIntoViewIfNeeded();
+          await nextFrame(page);
           await expectNoShift(page, dialog, async () => {
-            await dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' }).click();
-            await expect(dialog.getByRole('alert')).toHaveText('Mock failure: settings_set');
+            await expectNoShift(page, page.locator('#summary-model'), async () => {
+              await expectNoShift(page, about, async () => {
+                await toggle.click();
+                await expect(dialog.getByRole('alert')).toHaveText('Mock failure: settings_set');
+              });
+            });
           });
           await rowHeight(page);
         });

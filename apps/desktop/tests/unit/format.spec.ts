@@ -258,7 +258,7 @@ test('the download shows whole percent and bytes, and why Record waits', () => {
   expect(percent({ receivedBytes: 2000, totalBytes: 1000 })).toBe(100);
   expect(percent({ receivedBytes: 5, totalBytes: 0 })).toBe(0);
   expect(downloadText({ receivedBytes: 680_000_000, totalBytes: 1_624_555_275 })).toBe(
-    'Downloading the speech model, needed once: 41% (680 MB of 1.6 GB). Record works when it is done.',
+    'Downloading the speech model: 41% (680 MB of 1.6 GB).',
   );
 });
 

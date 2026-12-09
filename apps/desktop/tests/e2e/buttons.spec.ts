@@ -86,7 +86,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await press(page, 'New', 'Record', 'Done', 'Copy');
       await expect(page.locator('button.copy.copied')).toHaveCSS(
         'color',
-        colorScheme === 'light' ? 'rgb(26, 127, 55)' : 'rgb(63, 185, 80)',
+        colorScheme === 'light' ? 'rgb(7, 113, 51)' : 'rgb(79, 168, 102)',
       );
     });
   });

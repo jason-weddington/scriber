@@ -107,9 +107,9 @@ test('the bars take the recording colour while recording and grey while paused',
   await page.clock.pauseAt(60_000);
   await press(page, 'New', 'Record');
   await page.clock.runFor(LEVEL_MS * 3);
-  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(208, 16, 58)');
+  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(196, 47, 58)');
   await press(page, 'Pause');
-  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(92, 87, 82)');
+  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(73, 73, 72)');
 });
 
 test('Pause freezes the waveform, Resume carries on, Discard and New clear it', async ({ page }) => {
@@ -173,26 +173,26 @@ test('the bars take the dark recording colour in dark mode', async ({ page }) =>
   await page.emulateMedia({ colorScheme: 'dark' });
   await record(page);
   await page.clock.runFor(LEVEL_MS * 3);
-  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(255, 77, 109)');
+  await expect(page.locator('.wave .bar').last()).toHaveCSS('background-color', 'rgb(168, 50, 58)');
 });
 
-test('the live time takes the recording colour, grey when paused', async ({ page }) => {
+test('the live time takes the recording-ink colour, grey when paused', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' });
   await record(page);
-  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(208, 16, 58)');
+  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(172, 58, 56)');
   await press(page, 'Pause');
-  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(92, 87, 82)');
+  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(73, 73, 72)');
   await press(page, 'Resume');
   await page.emulateMedia({ colorScheme: 'dark' });
-  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(255, 77, 109)');
+  await expect(page.locator('.time')).toHaveCSS('color', 'rgb(234, 114, 107)');
 });
 
-test('an error stays its own colour, apart from the recording colour', async ({ page }) => {
+test('an error stays its own colour, apart from the waveform recording colour', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' });
   await open(page, { libraryOpen: '0', transcribe: 'fail' });
   await press(page, 'New', 'Record', 'Done');
   await expect(page.getByRole('button', { name: /Retry/ })).toBeVisible();
-  await expect(page.locator('main .error')).toHaveCSS('color', 'rgb(163, 38, 27)');
+  await expect(page.locator('main .error')).toHaveCSS('color', 'rgb(172, 58, 56)');
 });
 
 test('the controls stay put when recording starts', async ({ page }) => {
@@ -281,7 +281,7 @@ test('with reduced motion the level bar is 48 px, centred and in the recording c
   expect(Math.abs(level.height - 48)).toBeLessThanOrEqual(1);
   expect(Math.abs(level.width - meter.width)).toBeLessThanOrEqual(1);
   expect(Math.abs(level.y + level.height / 2 - (meter.y + meter.height / 2))).toBeLessThanOrEqual(2);
-  await expect(page.locator('.level-fill')).toHaveCSS('background-color', 'rgb(208, 16, 58)');
+  await expect(page.locator('.level-fill')).toHaveCSS('background-color', 'rgb(196, 47, 58)');
   await press(page, 'Pause');
-  await expect(page.locator('.level-fill')).toHaveCSS('background-color', 'rgb(92, 87, 82)');
+  await expect(page.locator('.level-fill')).toHaveCSS('background-color', 'rgb(73, 73, 72)');
 });

@@ -14,7 +14,7 @@ test('the download shows its progress, keeps Record off, then gets out of the wa
   const progress = page.getByRole('progressbar');
   await expect(progress).toHaveAttribute('value', '0');
   await expect(page.locator('.download-text')).toHaveText(
-    'Downloading the speech model, needed once: 0% (0 B of 1.6 GB). Record works when it is done.',
+    'Downloading the speech model: 0% (0 B of 1.6 GB).',
   );
   await expect(button(page, 'Record')).toBeDisabled();
   await expect(page.getByRole('alert')).toHaveCount(0);

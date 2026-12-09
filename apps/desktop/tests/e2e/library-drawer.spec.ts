@@ -96,9 +96,15 @@ test.describe('rows', () => {
       await expect(r).toHaveCSS('border-top-width', '0px');
     }
     await page.emulateMedia({ colorScheme: 'light' });
-    await expect(rows(page).last()).toHaveCSS('border-bottom-color', 'rgb(222, 218, 213)');
+    await expect(nav(page)).toHaveCSS('background-color', 'rgb(238, 238, 236)');
+    await expect(rows(page).last()).toHaveCSS('border-bottom-color', 'rgb(224, 224, 221)');
+    await rows(page).first().getByRole('button').click();
+    await expect(rows(page).first().getByRole('button')).toHaveCSS('background-color', 'rgb(227, 227, 225)');
+    await expect(rows(page).first().locator('.entry-summary')).toHaveCSS('font-weight', '600');
     await page.emulateMedia({ colorScheme: 'dark' });
-    await expect(rows(page).last()).toHaveCSS('border-bottom-color', 'rgb(58, 54, 51)');
+    await expect(nav(page)).toHaveCSS('background-color', 'rgb(16, 18, 20)');
+    await expect(rows(page).last()).toHaveCSS('border-bottom-color', 'rgb(36, 39, 41)');
+    await expect(rows(page).first().getByRole('button')).toHaveCSS('background-color', 'rgb(33, 35, 38)');
     const r = await page.locator('#library ul').nth(0).locator('li').last().boundingBox();
     const l = await second.boundingBox();
     if (!r || !l) throw new Error('no box');
@@ -151,12 +157,12 @@ test.describe('resize', () => {
     test('hover and focus show the accent', async ({ page }) => {
       await open(page, { library: '3' });
       await handle(page).hover();
-      await expect(handle(page)).toHaveCSS('background-color', 'rgb(180, 68, 27)');
+      await expect(handle(page)).toHaveCSS('background-color', 'rgb(91, 169, 184)');
       await page.mouse.move(500, 300);
       await handle(page).focus();
       await page.keyboard.press('Tab');
       await handle(page).focus();
-      await expect(handle(page)).toHaveCSS('background-color', 'rgb(180, 68, 27)');
+      await expect(handle(page)).toHaveCSS('background-color', 'rgb(91, 169, 184)');
     });
 
     test('a mouse drag leaves no focus and shows the accent only while dragging', async ({ page }) => {
@@ -166,7 +172,7 @@ test.describe('resize', () => {
       await page.mouse.down();
       await page.mouse.move(900, y);
       await expect(handle(page)).toHaveClass(/\bdragging\b/);
-      await expect(handle(page)).toHaveCSS('background-color', 'rgb(180, 68, 27)');
+      await expect(handle(page)).toHaveCSS('background-color', 'rgb(91, 169, 184)');
       await page.mouse.up();
       await page.mouse.move(500, 300);
       await expect(handle(page)).not.toHaveClass(/\bdragging\b/);

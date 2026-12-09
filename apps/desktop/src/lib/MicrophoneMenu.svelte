@@ -7,6 +7,7 @@
   import { tick } from 'svelte';
 
   import { defaultMicrophoneLabel } from './format';
+  import Icon from './Icon.svelte';
   import type { InputDevices } from './types';
 
   interface Props {
@@ -165,11 +166,7 @@
       show();
     }}
   >
-    <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
-      <rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" fill="none" stroke="currentColor" />
-      <path d="M3 7.5a5 5 0 0 0 10 0" fill="none" stroke="currentColor" />
-      <line x1="8" y1="12.5" x2="8" y2="14.5" stroke="currentColor" />
-    </svg>
+    <Icon name="microphone" />
     <span class="mic-name">{name ?? 'Microphone'}</span>
   </button>
 </div>

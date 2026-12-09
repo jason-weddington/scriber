@@ -1,31 +1,33 @@
 <script lang="ts">
-  // The settings: the vocabulary file (the glossary that steers
-  // transcription), the learned vocabulary file (the terms learning
-  // remembers) and the speech model's folder (where the 1.6 GB model is
-  // downloaded and read, so apps can share one copy), each shown as its name,
-  // the full path as tooltip and accessible description, with
-  // Browse… on all three, Open in Text Editor on the two text files (which
-  // creates it empty when missing); then the
-  // silence split, "Split into parts at a pause" (Off, 1.5 s, 2.5 s or 4 s; a
-  // saved value outside those four is shown first, so it is never lost); then
-  // the "Play a sound when the transcript is copied" switch, which turns the
-  // menu bar's copy sound on and off; then two more switches, each followed by
-  // its model: post-processing of each transcript
-  // by the local model (glossary fixes and spoken self-corrections), and
-  // summaries by the local model. The models are chosen from the ones Ollama
-  // has installed, listed each time the modal opens (`models` is null while
-  // the listing is in flight). While listing, and when Ollama cannot be
-  // reached, each dropdown shows only its saved model and is disabled; once
-  // listed, a saved model that is not installed is still shown, marked
-  // "(not installed)". When Ollama is down one note says so, with the reason
-  // on hover. The switches stay enabled in every state, so local AI can
-  // always be turned off. Nothing else shows status about Ollama: a cleanup
-  // that fails leaves Whisper's text, and a summary simply replaces the
-  // excerpt when it lands. The modal ends with the app's version when it can
-  // be read.
-  import { untrack } from 'svelte';
+  // The settings, grouped into Speech model, Vocabulary, Recording, Local AI
+  // and About (in web mode: Recording, Local AI and About, plus Server).
+  // Speech model holds the speech model folder (where the 1.6 GB model is
+  // downloaded and read, so apps can share one copy); Vocabulary holds the
+  // vocabulary file (the glossary that steers transcription) and the learned
+  // vocabulary file (the terms learning remembers), each shown as its name,
+  // the full path as tooltip and accessible description, with Browse… on all
+  // three and Open in Text Editor on the two text files (which creates it
+  // empty when missing); Recording holds the silence split, "Split into parts
+  // at a pause" (Off, 1.5 s, 2.5 s or 4 s; a saved value outside those four is
+  // shown first, so it is never lost), the global shortcuts and the "Play a
+  // sound when the transcript is copied" switch; Local AI holds the two
+  // switches, each followed by its model (post-processing and library titles).
+  // The models are chosen from the ones Ollama has installed, listed each time
+  // the modal opens (`models` is null while the listing is in flight). While
+  // listing, and when Ollama cannot be reached, each dropdown shows only its
+  // saved model and is disabled; once listed, a saved model that is not
+  // installed is still shown, marked "(not installed)". When Ollama is down
+  // one note says so, with the reason on hover. The switches stay enabled in
+  // every state, so local AI can always be turned off. Nothing else shows
+  // status about Ollama: a cleanup that fails leaves Whisper's text, and a
+  // summary simply replaces the excerpt when it lands. About shows
+  // "Scriber <version>" (or "Scriber" when the version cannot be read) and
+  // opens Notices in the same dialog.
+  import { tick, untrack } from 'svelte';
 
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
+  import Icon from './Icon.svelte';
+  import Notices from './Notices.svelte';
   import type { Settings } from './types';
 
   interface Props {
@@ -90,10 +92,12 @@
   let path = $state<HTMLInputElement>();
   let silenceSplit = $state<HTMLSelectElement>();
   let connectButton = $state<HTMLButtonElement>();
+  let noticesButton = $state<HTMLButtonElement>();
   // Which shortcut button is capturing the next key press, and why the last
   // press was refused.
   let armed = $state<'toggle' | 'pause' | null>(null);
   let refusal = $state<string | null>(null);
+  let showNotices = $state(false);
   // What each button shows: the saved shortcut as glyphs, or the capture's prompt.
   const shown = $derived(armed === 'toggle' ? 'Press a shortcut…' : shortcutGlyphs(settings.toggleShortcut));
   const pauseShown = $derived(armed === 'pause' ? 'Press a shortcut…' : settings.pauseShortcut === '' ? 'None' : shortcutGlyphs(settings.pauseShortcut));
@@ -106,6 +110,7 @@
   /** Synchronously closes the native modal without firing the user-dismissal callback. */
   export function closeDialog(): void {
     wasOpen = false;
+    showNotices = false;
     if (dialog?.open) {
       closingProgrammatically = true;
       dialog.close();
@@ -129,11 +134,18 @@
 
   function handleDialogClose(): void {
     wasOpen = false;
+    showNotices = false;
     if (closingProgrammatically) {
       closingProgrammatically = false;
       return;
     }
     onclose();
+  }
+
+  async function closeNotices(): Promise<void> {
+    showNotices = false;
+    await tick();
+    noticesButton?.focus();
   }
 
   // The installed models, once listed; null while loading or when Ollama is down.
@@ -187,13 +199,23 @@
         dialog?.close();
       }}
     >
-      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14">
-        <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M3 3l10 10M13 3L3 13" />
-      </svg>
+      <Icon name="xmark" />
     </button>
   </div>
   <div class="settings-body">
+  {#if showNotices}
+    <Notices onclose={() => { void closeNotices(); }} />
+  {:else}
   {#if !web}
+    <h3 class="section">Speech model</h3>
+    <div class="vocabulary" role="group" aria-label="Speech model folder">
+      <span class="caption" aria-hidden="true">Speech model folder</span>
+      <div class="row">
+        <input readonly aria-label="Speech model folder" value={fileName(settings.modelFolder)} title={settings.modelFolder} />
+        <button type="button" onclick={onbrowsemodel}>Browse…</button>
+      </div>
+    </div>
+    <h3 class="section">Vocabulary</h3>
     <div class="vocabulary" role="group" aria-label="Vocabulary file">
       <span class="caption" aria-hidden="true">Vocabulary file</span>
       <div class="row">
@@ -210,14 +232,8 @@
         <button type="button" onclick={onopenlearned}>Open in Text Editor</button>
       </div>
     </div>
-    <div class="vocabulary" role="group" aria-label="Speech model folder">
-      <span class="caption" aria-hidden="true">Speech model folder</span>
-      <div class="row">
-        <input readonly aria-label="Speech model folder" value={fileName(settings.modelFolder)} title={settings.modelFolder} />
-        <button type="button" onclick={onbrowsemodel}>Browse…</button>
-      </div>
-    </div>
   {/if}
+  <h3 class="section">Recording</h3>
   <label for="silence-split">Split into parts at a pause</label>
   <select
     id="silence-split"
@@ -320,6 +336,7 @@
       Play a sound when the transcript is copied
     </label>
   {/if}
+  <h3 class="section">Local AI</h3>
   <label class="switch">
     <input
       type="checkbox"
@@ -383,8 +400,19 @@
       <p class="error" role="alert" title={error ?? refusal}>{error ?? refusal}</p>
     {/if}
   </div>
-  {#if version !== ''}
-    <p class="version">Version {version}</p>
+  <h3 class="section">About</h3>
+  <div class="about">
+    <span class="version">{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>
+    <button
+      type="button"
+      bind:this={noticesButton}
+      onclick={() => {
+        showNotices = true;
+      }}
+    >
+      Notices
+    </button>
+  </div>
   {/if}
   </div>
 </dialog>

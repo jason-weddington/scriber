@@ -62,6 +62,7 @@
   } from './lib/format';
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
+  import Icon from './lib/Icon.svelte';
   import LibraryDrawer from './lib/LibraryDrawer.svelte';
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
@@ -598,7 +599,7 @@
       () => undefined,
     );
     void loadSession();
-    // Settings shows no version line when the version cannot be read.
+    // Settings › About falls back to "Scriber" when the version cannot be read.
     appVersion().then(
       (v) => {
         if (gen === sessionGeneration) version = v;
@@ -1046,11 +1047,7 @@
           {@const micName = snapshot.microphone ?? 'Browser microphone'}
           <div class="mic-row">
             <span class="mic-indicator" title={micName}>
-              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
-                <rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" fill="none" stroke="currentColor" />
-                <path d="M3 7.5a5 5 0 0 0 10 0" fill="none" stroke="currentColor" />
-                <line x1="8" y1="12.5" x2="8" y2="14.5" stroke="currentColor" />
-              </svg>
+              <Icon name="microphone" />
               <span class="mic-name">{micName}</span>
             </span>
           </div>
@@ -1148,10 +1145,7 @@
       aria-controls="library"
       onclick={toggleLibrary}
     >
-      <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
-        <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" />
-        <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" />
-      </svg>
+      <Icon name="table-columns" />
     </button>
     <h1 class="visually-hidden">Dictation</h1>
     <div class="band-spacer" data-tauri-drag-region></div>
@@ -1190,9 +1184,7 @@
       title={`Settings (${SETTINGS_SHORTCUT.hint})`}
       onclick={(e) => { openSettings(e.detail > 0); }}
     >
-      <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
-        <path fill="currentColor" fill-rule="evenodd" d="M6.11 3.00 6.81 0.85 9.19 0.85 9.89 3.00 10.20 3.12 12.22 2.10 13.90 3.78 12.88 5.80 13.00 6.11 15.15 6.81 15.15 9.19 13.00 9.89 12.88 10.20 13.90 12.22 12.22 13.90 10.20 12.88 9.89 13.00 9.19 15.15 6.81 15.15 6.11 13.00 5.80 12.88 3.78 13.90 2.10 12.22 3.12 10.20 3.00 9.89 0.85 9.19 0.85 6.81 3.00 6.11 3.12 5.80 2.10 3.78 3.78 2.10 5.80 3.12ZM8 5.65a2.35 2.35 0 1 0 0 4.7a2.35 2.35 0 1 0 0 -4.7Z" />
-      </svg>
+      <Icon name="gear" />
     </button>
   </header>
 

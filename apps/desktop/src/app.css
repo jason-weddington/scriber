@@ -1,39 +1,92 @@
-/* Design tokens and the window layout. Light and dark follow the system. */
+/* Design tokens and the window layout, in the Vortac design language: Paper when the system is light, Carbon when it is
+   dark, Instrument Sans and Commit Mono, square 3-4 px corners and 1 px borders. Values from Vortac's design-system tokens. */
+@font-face {
+  font-family: 'Instrument Sans';
+  font-weight: 400;
+  font-display: swap;
+  src: url('./assets/fonts/InstrumentSans-Regular.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Instrument Sans';
+  font-weight: 500;
+  font-display: swap;
+  src: url('./assets/fonts/InstrumentSans-Medium.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Instrument Sans';
+  font-weight: 600;
+  font-display: swap;
+  src: url('./assets/fonts/InstrumentSans-SemiBold.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  font-weight: 400;
+  font-display: swap;
+  src: url('./assets/fonts/CommitMono-Regular.woff2') format('woff2');
+}
+
 :root {
   color-scheme: light dark;
-  --bg: #f6f5f3;
-  --surface: #ffffff;
-  --text: #1d1b19;
-  --muted: #5c5752;
-  --line: #dedad5;
-  --accent: #b4441b;
-  --accent-text: #ffffff;
-  --error: #a3261b;
-  --recording: #d0103a;
-  --success: #1a7f37;
+  /* Paper */
+  --bg: #f5f4f2;
+  --panel: #eeeeec;
+  --surface: #fefdfb;
+  --sunk: #ebebe9;
+  --raised: #e3e3e1;
+  --text: #1b1b1a;
+  --muted: #494948;
+  --faint: #646462;
+  --line: #e0e0dd;
+  --line-strong: #888785;
+  --accent: #5ba9b8;
+  --accent-hover: #51a0af;
+  --accent-text: #111a1f; /* text on the accent fill */
+  --accent-ink: #036b7b; /* accent-coloured text and focus */
+  --error: #ac3a38;
+  --recording: #c42f3a;
+  --recording-faint: #f7dadd;
+  --success: #077133;
+  --recording-ink: #ac3a38;
   --hover-veil: rgb(0 0 0 / 5%);
   --press-veil: rgb(0 0 0 / 10%);
+  --floating: 0 6px 20px rgb(0 0 0 / 28%);
+  --radius-control: 3px;
+  --radius-card: 4px;
+  --mono: 'Commit Mono', ui-monospace, monospace;
   --band-height: 52px;
   --traffic-lights: 96px;
   --band-inset: 16px;
-  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+  font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 14px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1c1a19;
-    --surface: #262422;
-    --text: #f2efec;
-    --muted: #b3ada7;
-    --line: #3a3633;
-    --accent: #e0703f;
-    --accent-text: #1c1a19;
-    --error: #ff8a7a;
-    --recording: #ff4d6d;
-    --success: #3fb950;
-    --hover-veil: rgb(255 255 255 / 7%);
-    --press-veil: rgb(255 255 255 / 12%);
+    /* Carbon */
+    --bg: #090b0e;
+    --panel: #101214;
+    --surface: #141619;
+    --sunk: #0c0f11;
+    --raised: #212326;
+    --text: #eaebed;
+    --muted: #abaeb1;
+    --faint: #898b8e;
+    --line: #242729;
+    --line-strong: #606367;
+    --accent: #b07e40;
+    --accent-hover: #bd8a4c;
+    --accent-text: #16120b;
+    --accent-ink: #b07e40;
+    --error: #ea726b;
+    --recording: #a8323a;
+    --recording-faint: #4a1f26;
+    --success: #4fa866;
+    --recording-ink: #ea726b;
+    --hover-veil: rgb(255 255 255 / 6%);
+    --press-veil: rgb(255 255 255 / 10%);
   }
 }
 
@@ -123,8 +176,8 @@ button {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
   padding: 6px 14px;
   background: var(--surface);
   color: var(--text);
@@ -156,7 +209,7 @@ button:disabled {
 }
 
 button:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
@@ -179,12 +232,13 @@ main {
 
 /* The recorded time in the band; in the recording colour while the microphone is live. */
 .time {
+  font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 
 .time.live {
-  color: var(--recording);
+  color: var(--recording-ink);
   font-weight: 600;
 }
 
@@ -237,7 +291,7 @@ main {
   display: none;
   height: 48px;
   margin-top: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   background: var(--line);
   overflow: hidden;
 }
@@ -366,8 +420,8 @@ textarea {
   resize: none;
   overflow-y: auto;
   padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-card);
   background: var(--surface);
   color: var(--text);
   font: inherit;
@@ -375,7 +429,7 @@ textarea {
 }
 
 textarea:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 1px;
 }
 
@@ -410,6 +464,7 @@ button.icon {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--line);
+  background: var(--panel);
 }
 
 .library[hidden] {
@@ -463,13 +518,17 @@ button.icon {
   width: 100%;
   padding: 6px 10px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   background: none;
   text-align: left;
 }
 
 .library li button[aria-current='true'] {
-  background: var(--line);
+  background: var(--raised);
+}
+
+.library li button[aria-current='true'] .entry-summary {
+  font-weight: 600;
 }
 
 .entry-summary {
@@ -485,6 +544,7 @@ button.icon {
 
 .entry-time {
   color: var(--muted);
+  font-family: var(--mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
@@ -515,7 +575,7 @@ button.icon {
 }
 
 .library-handle:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: -2px;
 }
 
@@ -538,8 +598,8 @@ button.icon {
   color: var(--text);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 8px 32px rgb(0 0 0 / 30%);
+  border-radius: var(--radius-card);
+  box-shadow: var(--floating);
   user-select: none;
 }
 
@@ -577,7 +637,18 @@ button.icon {
 
 .settings select {
   width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
   font: inherit;
+}
+
+.settings select:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
 }
 
 .settings .note {
@@ -586,9 +657,31 @@ button.icon {
 }
 
 .version {
-  margin: 4px 0 0;
   color: var(--muted);
+  font-family: var(--mono);
   font-size: 12px;
+}
+
+/* Settings sections: a heading in the section weight, then its controls; a rule above every section after the first. */
+.settings h3.section {
+  margin: 14px 0 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings h3.section:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.settings .about {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 /* The vocabulary file: its name, then Browse… and Open in Text Editor. */
@@ -615,8 +708,8 @@ button.icon {
   min-width: 0;
   width: 16em;
   padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
   background: var(--bg);
   color: var(--text);
   font: inherit;
@@ -625,7 +718,7 @@ button.icon {
 }
 
 .vocabulary input:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
@@ -677,9 +770,9 @@ button.mic {
   max-width: min(360px, calc(100vw - 32px));
   padding: 4px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: 0 6px 24px rgb(0 0 0 / 18%);
+  box-shadow: var(--floating);
 }
 
 .mic-popover .error {
@@ -714,7 +807,7 @@ button.mic {
 .mic-popover .check {
   flex: 0 0 1em;
   width: 1em;
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 /* The one-line message slot: fixed height, never wraps, so a message appearing moves nothing; wraps when a finished session heard nothing. */
@@ -753,9 +846,9 @@ button.row-action {
   height: 20px;
   padding: 0 2px;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--radius-control);
   background-color: transparent;
-  color: var(--accent);
+  color: var(--accent-ink);
   font-size: inherit;
   line-height: 20px;
   white-space: nowrap;
@@ -778,13 +871,13 @@ button:active:not(:disabled, [aria-current='true']) {
   white-space: pre-wrap;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   background: var(--surface);
   color: var(--text);
   line-height: 1.5;
 }
 
 .partial:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 1px;
 }

@@ -441,7 +441,7 @@ test('without Ollama the panel fits the minimum size', async ({ page }) => {
   await expect(note).toBeVisible();
   const fits = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
   expect(fits, 'no horizontal scroll').toBe(true);
-  for (const target of [note, summaryModel(page), page.getByText('Version 0.0.0-mock')]) {
+  for (const target of [note, summaryModel(page), page.getByText('Scriber 0.0.0-mock')]) {
     await target.scrollIntoViewIfNeeded();
     await expect(target).toBeInViewport();
   }
@@ -594,20 +594,110 @@ test('a drag from inside the modal released on the overlay leaves it open', asyn
   expect(await saved(page)).toEqual([]);
 });
 
-test('the version moved from the window into Settings', async ({ page }) => {
+test('the version moved from the window into Settings › About', async ({ page }) => {
   await openSettings(page);
-  await expect(page.getByRole('dialog', { name: 'Settings' }).getByText('Version 0.0.0-mock')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Settings' }).getByText('Scriber 0.0.0-mock')).toBeVisible();
   await expect(page.getByRole('contentinfo')).toHaveCount(0);
   await page.keyboard.press('Escape');
-  await expect(page.getByText('Version 0.0.0-mock')).toBeHidden();
+  await expect(page.getByText('Scriber 0.0.0-mock')).toBeHidden();
 });
 
-test('the version is the last thing in Settings, below the status row', async ({ page }) => {
+test('About is the last section in Settings, below the status row', async ({ page }) => {
   await openSettings(page, { ollama: 'down', fail: 'vocabulary_open' });
   await editor(page).click();
   await expect(alert(page)).toBeVisible();
   await expect(page.locator('.settings .note')).toHaveClass(/visually-hidden/);
-  await expect(page.locator('.settings-body > .version:last-child')).toHaveText('Version 0.0.0-mock');
+  await expect(page.locator('.settings-body > .about:last-child .version')).toHaveText('Scriber 0.0.0-mock');
+});
+
+test('Settings renders the five desktop sections in order with section headings and rules', async ({ page }) => {
+  await openSettings(page);
+  const sections = modal(page).locator('h3.section');
+  await expect(sections).toHaveText(['Speech model', 'Vocabulary', 'Recording', 'Local AI', 'About']);
+  await expect(sections.first()).toHaveCSS('border-top-width', '0px');
+  for (let i = 1; i < 5; i++) {
+    await expect(sections.nth(i)).toHaveCSS('border-top-width', '1px');
+    await expect(sections.nth(i)).toHaveCSS('font-size', '13px');
+    await expect(sections.nth(i)).toHaveCSS('font-weight', '600');
+  }
+  await expect(modal(page).locator('.version')).toHaveCSS('font-family', /Commit Mono/);
+  await expect(page.locator('body')).toHaveCSS('font-family', /Instrument Sans/);
+  await expect(browse(page)).toHaveCSS('border-radius', '3px');
+  await expect(browse(page)).toHaveCSS('border-top-width', '1px');
+  await expect(modal(page)).toHaveCSS('border-radius', '4px');
+});
+
+test('Notices opens from About with the four shipped rows and restores focus on Back', async ({ page }) => {
+  await openSettings(page);
+  const noticesBtn = modal(page).getByRole('button', { name: 'Notices', exact: true });
+  await noticesBtn.click();
+  const back = modal(page).getByRole('button', { name: 'Back to settings', exact: true });
+  await expect(back).toBeVisible();
+  await expect(back).toBeFocused();
+  await expect(modal(page).getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
+
+  const rows = modal(page).locator('.notices li');
+  await expect(rows).toHaveCount(4);
+  const expected = [
+    ['Whisper large-v3-turbo', 'OpenAI', 'MIT', 'https://opensource.org/license/mit'],
+    ['whisper.cpp', 'ggml authors', 'MIT', 'https://opensource.org/license/mit'],
+    ['Instrument Sans, Commit Mono', 'Their authors', 'SIL OFL 1.1', 'https://openfontlicense.org'],
+    ['Font Awesome Free icons', 'Fonticons', 'CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/'],
+  ] as const;
+  for (const [i, [what, who, licence, href]] of expected.entries()) {
+    const row = rows.nth(i);
+    await expect(row.locator('.what')).toHaveText(what);
+    await expect(row.locator('.who')).toHaveText(who);
+    const link = row.getByRole('link', { name: licence, exact: true });
+    await expect(link).toHaveAttribute('href', href);
+    await expect(link).toHaveAttribute('target', '_blank');
+    await expect(link).toHaveAttribute('rel', 'noreferrer');
+  }
+
+  await page.keyboard.press('Enter');
+  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(noticesBtn).toBeFocused();
+});
+
+test('closing Notices via Close, Escape or backdrop restores gear focus and reopening starts on Settings', async ({ page }) => {
+  await open(page, { notices: '1' });
+  await button(page, 'Settings').click();
+  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('.notices')).toHaveCount(0);
+
+  // Close button
+  await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
+  await expect(modal(page).locator('.notices')).toBeVisible();
+  await modal(page).getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(modal(page)).toBeHidden();
+  await nextFrame(page);
+  await expect(button(page, 'Settings')).toBeFocused();
+
+  // Reopen starts on Settings; Escape from Notices
+  await button(page, 'Settings').click();
+  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('.notices')).toHaveCount(0);
+  await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
+  await expect(modal(page).locator('.notices')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(modal(page)).toBeHidden();
+  await nextFrame(page);
+  await expect(button(page, 'Settings')).toBeFocused();
+
+  // Reopen starts on Settings; backdrop click from Notices
+  await button(page, 'Settings').click();
+  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
+  await expect(modal(page).locator('.notices')).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(modal(page)).toBeHidden();
+  await nextFrame(page);
+  await expect(button(page, 'Settings')).toBeFocused();
+
+  // Reopen starts on Settings again
+  await button(page, 'Settings').click();
+  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('.notices')).toHaveCount(0);
 });
 
 function splitSelect(page: Page) {

@@ -334,9 +334,9 @@ export function percent(d: Download): number {
   return d.totalBytes > 0 ? Math.min(100, Math.floor((d.receivedBytes * 100) / d.totalBytes)) : 0;
 }
 
-/** The download's line: why Record waits, and how far it has got. */
+/** The download's line: how far the speech model download has got. */
 export function downloadText(d: Download): string {
-  return `Downloading the speech model, needed once: ${String(percent(d))}% (${formatBytes(d.receivedBytes)} of ${formatBytes(d.totalBytes)}). Record works when it is done.`;
+  return `Downloading the speech model: ${String(percent(d))}% (${formatBytes(d.receivedBytes)} of ${formatBytes(d.totalBytes)}).`;
 }
 
 // ---- the library drawer ------------------------------------------------------------

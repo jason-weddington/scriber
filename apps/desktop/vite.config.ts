@@ -29,12 +29,12 @@ function webPwaHtml(): Plugin {
           { tag: 'meta', attrs: { name: 'apple-mobile-web-app-title', content: 'Scriber' }, injectTo: 'head' },
           {
             tag: 'meta',
-            attrs: { name: 'theme-color', content: '#f6f5f3', media: '(prefers-color-scheme: light)' },
+            attrs: { name: 'theme-color', content: '#f5f4f2', media: '(prefers-color-scheme: light)' },
             injectTo: 'head',
           },
           {
             tag: 'meta',
-            attrs: { name: 'theme-color', content: '#1c1a19', media: '(prefers-color-scheme: dark)' },
+            attrs: { name: 'theme-color', content: '#090b0e', media: '(prefers-color-scheme: dark)' },
             injectTo: 'head',
           },
           { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }, injectTo: 'head' },

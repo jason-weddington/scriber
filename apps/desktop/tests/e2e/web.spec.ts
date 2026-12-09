@@ -2459,7 +2459,35 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await button(page, 'Settings').click();
         const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
         await expect(settingsDialog).toBeVisible();
+        await expect(settingsDialog.locator('h3.section')).toHaveText(['Recording', 'Local AI', 'About']);
+        await expect(settingsDialog.getByText('Scriber 0.12.0-web-standin')).toBeVisible();
         await expectNoAxeViolations(page);
+
+        // Open Notices inside Web Settings: focus, 4 rows, both-theme axe, same-origin font decoding, Back focus.
+        const noticesBtn = settingsDialog.getByRole('button', { name: 'Notices', exact: true });
+        await noticesBtn.click();
+        const backBtn = settingsDialog.getByRole('button', { name: 'Back to settings', exact: true });
+        await expect(backBtn).toBeVisible();
+        await expect(backBtn).toBeFocused();
+        await expect(settingsDialog.getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
+        await expect(settingsDialog.locator('.notices li')).toHaveCount(4);
+        await expectNoAxeViolations(page);
+        const loadedFonts = await page.evaluate(async () => {
+          await document.fonts.ready;
+          return [...document.fonts]
+            .filter((f) => f.status === 'loaded')
+            .map((f) => `${f.family.replace(/^['"]|['"]$/g, '')}:${f.weight}`)
+            .sort();
+        });
+        expect(loadedFonts).toEqual([
+          'Commit Mono:400',
+          'Instrument Sans:400',
+          'Instrument Sans:500',
+          'Instrument Sans:600',
+        ]);
+        await backBtn.click();
+        await expect(noticesBtn).toBeFocused();
+
         await expectNoShift(page, settingsDialog, async () => {
           await settingsDialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' }).click();
           await expect(settingsDialog.getByRole('alert')).toHaveText('Disk full.');
@@ -2470,6 +2498,10 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await settingsDialog.getByRole('button', { name: 'Connect', exact: true }).click();
         const connectDialog = page.getByRole('dialog', { name: 'Connect' });
         await expect(connectDialog).toBeVisible();
+        await expect(connectDialog.getByRole('button', { name: 'Close', exact: true }).locator('svg')).toHaveAttribute(
+          'data-icon',
+          'xmark',
+        );
         await expectNoAxeViolations(page);
         await expectNoShift(page, connectDialog, async () => {
           await connectDialog.getByLabel('Server URL').fill('ftp://example.invalid');
@@ -2499,7 +2531,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         for (const locator of [
           settingsDialog.getByLabel('Split into parts at a pause'),
           settingsDialog.getByRole('button', { name: 'Connect', exact: true }),
-          settingsDialog.getByText(/^Version /),
+          settingsDialog.getByText(/^Scriber /),
+          settingsDialog.getByRole('button', { name: 'Notices', exact: true }),
         ]) {
           await locator.scrollIntoViewIfNeeded();
           await expect(locator).toBeInViewport();
@@ -2576,8 +2609,8 @@ test('built web HTML/manifest/icons satisfy PWA contract, desktop/mock HTML stay
         })),
       ),
     ).toEqual([
-      { media: '(prefers-color-scheme: light)', content: '#f6f5f3' },
-      { media: '(prefers-color-scheme: dark)', content: '#1c1a19' },
+      { media: '(prefers-color-scheme: light)', content: '#f5f4f2' },
+      { media: '(prefers-color-scheme: dark)', content: '#090b0e' },
     ]);
     await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute('href', '/apple-touch-icon.png');
     await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
@@ -2605,8 +2638,8 @@ test('built web HTML/manifest/icons satisfy PWA contract, desktop/mock HTML stay
 
     // Both html and body carry the same opaque --bg background in light and dark schemes.
     for (const [scheme, expectedHex, expectedRgb] of [
-      ['light', '#f6f5f3', 'rgb(246, 245, 243)'],
-      ['dark', '#1c1a19', 'rgb(28, 26, 25)'],
+      ['light', '#f5f4f2', 'rgb(245, 244, 242)'],
+      ['dark', '#090b0e', 'rgb(9, 11, 14)'],
     ] as const) {
       await page.emulateMedia({ colorScheme: scheme });
       const bg = await page.evaluate(() => ({
@@ -2861,7 +2894,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('combobox', { name: 'Post-processing model' })).toHaveValue('qwen3.8:27b-mlx');
     await expect(dialog.getByRole('combobox', { name: 'Title model' })).toHaveValue('gemma3:4b');
     await expect(dialog.getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
-    await expect(dialog.getByText('Version 0.12.0-web3')).toBeVisible();
+    await expect(dialog.getByText('Scriber 0.12.0-web3')).toBeVisible();
 
     // Shared setting round-trip preserves full Settings shape including every hidden Mac-only field.
     await dialog.getByLabel('Split into parts at a pause').selectOption('4000');
@@ -3472,7 +3505,7 @@ test('handles post-auth 4401 interrupting Settings, transient reconnect suppress
     const obsAfterLate4401 = (await readObservations(page)).slice(obsCountBeforeLate4401);
     expect(obsAfterLate4401.some((o) => o.reason === 'auth_4401' || o.trigger === 'post_auth_4401')).toBe(false);
     await button(page, 'Settings').click();
-    await expect(page.getByRole('dialog', { name: 'Settings' }).getByText('Version 2.0.0-server-B')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Settings' }).getByText('Scriber 2.0.0-server-B')).toBeVisible();
     await page.keyboard.press('Escape');
     await press(page, 'New');
     await expect(status(page)).toHaveText('Click Record and start talking.');
@@ -3623,7 +3656,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     await expect(settingsDialog.getByLabel('Split into parts at a pause')).toHaveValue('4000');
     await expect(settingsDialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).not.toBeChecked();
     await expect(settingsDialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' })).not.toBeChecked();
-    await expect(settingsDialog.getByText('Version 2.0.0-B')).toBeVisible();
+    await expect(settingsDialog.getByText('Scriber 2.0.0-B')).toBeVisible();
 
     // First save on Server B carries Server B's COMPLETE Settings including every hidden value!
     await settingsDialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' }).click();

@@ -5,6 +5,7 @@
   import { untrack } from 'svelte';
 
   import type { WebConnectionConfig } from './bridge';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -96,9 +97,7 @@
         dialog?.close();
       }}
     >
-      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14">
-        <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M3 3l10 10M13 3L3 13" />
-      </svg>
+      <Icon name="xmark" />
     </button>
   </div>
   <form class="settings-body" novalidate onsubmit={handleSubmit}>
@@ -162,8 +161,8 @@
     width: 100%;
     min-width: 0;
     padding: 6px 8px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
     background: var(--bg);
     color: var(--text);
     font: inherit;
@@ -171,7 +170,7 @@
   }
 
   .connect-field input:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--accent-ink);
     outline-offset: 2px;
   }
 

@@ -1,6 +1,6 @@
 import { expect, test } from './fixtures';
 
-import { button, open, press } from './helpers';
+import { button, expectEveryItemReachable, open, press } from './helpers';
 
 // The one container that holds a variable amount of content is the
 // transcript. Filled far past the window at its minimum size, it scrolls
@@ -64,4 +64,34 @@ test('Copy sits inside the box, clear of the text, and stays put while the text 
   });
   expect(await transcript.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   expect(await button(page, 'Copy').boundingBox()).toEqual(copy);
+});
+
+test('every control in Settings is reachable inside the modal scroll body at a constrained height', async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 260 });
+  await open(page);
+  await button(page, 'Settings').click();
+  const body = page.locator('#settings .settings-body');
+  await expect(body).toBeVisible();
+  await expectEveryItemReachable(body.locator(':scope > *'), { container: body, checkAll: true });
+  const fits = await page.evaluate(
+    () =>
+      document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
+  );
+  expect(fits, 'the window itself never scrolls').toBe(true);
+});
+
+test('all four Notices rows are reachable inside the modal scroll body at a constrained height', async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 240 });
+  await open(page);
+  await button(page, 'Settings').click();
+  await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Notices', exact: true }).click();
+  const body = page.locator('#settings .settings-body');
+  const rows = page.locator('#settings .notices li');
+  await expect(rows).toHaveCount(4);
+  await expectEveryItemReachable(rows, { minItems: 4, container: body, checkAll: true });
+  const fits = await page.evaluate(
+    () =>
+      document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
+  );
+  expect(fits, 'the window itself never scrolls').toBe(true);
 });

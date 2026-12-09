@@ -48,10 +48,19 @@ export async function copied(page: Page): Promise<string[]> {
  * and none is squeezed below its content height (docs/tauri-design-notes.md,
  * "Layout that survives real data"). Use it on every list.
  */
-export async function expectEveryItemReachable(items: Locator): Promise<void> {
+export async function expectEveryItemReachable(
+  items: Locator,
+  options?: { minItems?: number; container?: Locator; checkAll?: boolean },
+): Promise<void> {
   const n = await items.count();
-  expect(n, 'the fixture must overflow the container').toBeGreaterThan(10);
-  for (const i of [0, n - 1]) {
+  const minItems = options?.minItems ?? 11;
+  expect(n, 'the fixture must overflow the container').toBeGreaterThanOrEqual(minItems);
+  if (options?.container !== undefined) {
+    const overflows = await options.container.evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(overflows, 'the container must overflow to test scrolling').toBe(true);
+  }
+  const indices = options?.checkAll ? Array.from({ length: n }, (_, i) => i) : [0, n - 1];
+  for (const i of indices) {
     const item = items.nth(i);
     await item.scrollIntoViewIfNeeded();
     // 0.9, not 1: sub-pixel heights leave a fully scrolled item a fraction short.
