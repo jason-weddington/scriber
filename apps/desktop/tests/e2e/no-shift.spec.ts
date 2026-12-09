@@ -253,6 +253,23 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('settings and notices', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page);
+          await button(page, 'Settings').click();
+          const dialog = page.locator('#settings');
+          const notices = dialog.getByRole('button', { name: 'Notices', exact: true });
+          await expectNoShift(page, dialog, async () => {
+            await notices.click();
+            await expect(dialog.getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
+          });
+          await expectNoShift(page, dialog, async () => {
+            await dialog.getByRole('button', { name: 'Back to settings', exact: true }).click();
+            await expect(notices).toBeVisible();
+          });
+          await rowHeight(page);
+        });
+
         test('failed undo', async ({ page }) => {
           await page.setViewportSize(size);
           await learnOne(page, { fail: 'undoLearn' });

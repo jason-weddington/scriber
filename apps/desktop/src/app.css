@@ -603,6 +603,10 @@ button.icon {
   user-select: none;
 }
 
+#settings {
+  height: calc(100vh - 2 * var(--band-height));
+}
+
 .settings[open] {
   display: flex;
   flex-direction: column;
