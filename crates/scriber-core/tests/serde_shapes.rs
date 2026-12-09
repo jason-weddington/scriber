@@ -15,6 +15,7 @@ mod tests {
     use scriber_core::model::{
         Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
     };
+    use scriber_core::speech::{SpeechModel, SpeechModelsInfo};
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
 
@@ -453,6 +454,124 @@ mod tests {
             serde_json::from_value::<Snapshot>(no_raw).unwrap().raw_text,
             None,
             "a missing rawText reads as none"
+        );
+    }
+
+    #[test]
+    fn speech_models_info_fixture_and_round_trip() {
+        let json = fixture("speechModelsInfo");
+        let models = json.get("models").unwrap().as_array().unwrap();
+        assert_eq!(models.len(), 3, "three catalog entries in fixture");
+        assert_eq!(
+            models[0].get("id"),
+            Some(&json!("parakeet-tdt-0.6b-v3")),
+            "fixture row 0 id"
+        );
+        assert_eq!(
+            models[0].get("filename"),
+            Some(&json!("parakeet-tdt-0.6b-v3-Q8_0.gguf")),
+            "fixture row 0 filename"
+        );
+        assert_eq!(
+            models[0].get("bytes"),
+            Some(&json!(739_508_576_u64)),
+            "fixture row 0 bytes"
+        );
+        assert_eq!(
+            models[0].get("sha256"),
+            Some(&json!(
+                "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
+            )),
+            "fixture row 0 sha256"
+        );
+        assert_eq!(
+            models[1].get("id"),
+            Some(&json!("qwen3-asr-1.7b")),
+            "fixture row 1 id"
+        );
+        assert_eq!(
+            models[1].get("bytes"),
+            Some(&json!(2_185_030_624_u64)),
+            "fixture row 1 bytes"
+        );
+        assert_eq!(
+            models[1].get("timing"),
+            Some(&json!("untimed")),
+            "fixture row 1 timing"
+        );
+        assert_eq!(
+            models[1].get("hints"),
+            Some(&json!("vocabularyAndContext")),
+            "fixture row 1 hints"
+        );
+        assert_eq!(
+            models[2].get("id"),
+            Some(&json!("whisper-large-v3-turbo")),
+            "fixture row 2 id"
+        );
+        assert_eq!(
+            models[2].get("filename"),
+            Some(&json!("whisper-large-v3-turbo-F16.gguf")),
+            "fixture row 2 filename"
+        );
+        assert_eq!(
+            models[2].get("bytes"),
+            Some(&json!(1_625_935_488_u64)),
+            "fixture row 2 bytes"
+        );
+        assert_eq!(
+            models[2].get("languages"),
+            Some(&json!("99 languages")),
+            "fixture row 2 languages"
+        );
+        assert_eq!(
+            json.get("installed"),
+            Some(&json!(["parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"])),
+            "fixture verified subset"
+        );
+
+        round_trip(
+            "speechModelsInfo",
+            &SpeechModelsInfo::new([
+                SpeechModel::ParakeetTdt06bV3,
+                SpeechModel::WhisperLargeV3Turbo,
+            ]),
+        );
+    }
+
+    #[test]
+    fn speech_models_info_strict_fields_and_model_ids() {
+        let (extra, missing) = altered("speechModelsInfo", "installed");
+        assert!(
+            serde_json::from_value::<SpeechModelsInfo>(extra).is_err(),
+            "speechModelsInfo refuses unknown fields"
+        );
+        assert!(
+            serde_json::from_value::<SpeechModelsInfo>(missing).is_err(),
+            "speechModelsInfo refuses missing installed"
+        );
+
+        let (_, no_models) = altered("speechModelsInfo", "models");
+        assert!(
+            serde_json::from_value::<SpeechModelsInfo>(no_models).is_err(),
+            "speechModelsInfo refuses missing models"
+        );
+
+        for (model, id) in [
+            (SpeechModel::ParakeetTdt06bV3, "parakeet-tdt-0.6b-v3"),
+            (SpeechModel::Qwen3Asr17b, "qwen3-asr-1.7b"),
+            (SpeechModel::WhisperLargeV3Turbo, "whisper-large-v3-turbo"),
+        ] {
+            assert_eq!(serde_json::to_value(model).unwrap(), json!(id), "{id}");
+            assert_eq!(
+                serde_json::from_value::<SpeechModel>(json!(id)).unwrap(),
+                model,
+                "{id} reads back"
+            );
+        }
+        assert!(
+            serde_json::from_value::<SpeechModel>(json!("unknown-model")).is_err(),
+            "unknown speech model id is refused"
         );
     }
 }

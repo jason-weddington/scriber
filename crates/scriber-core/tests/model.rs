@@ -15,10 +15,11 @@ mod tests {
         DOWNLOADING, Dictation, DictationError, ModelLifecycle, download_failed, model_missing,
         work,
     };
-    use scriber_core::download::{MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source};
+    use scriber_core::download::{MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source, fetch_to};
     use scriber_core::model::{Action, Download, Phase};
     use scriber_core::ports::Files as _;
-    use scriber_core::store::{MODEL, MODEL_LOG};
+    use scriber_core::speech::SpeechModel;
+    use scriber_core::store::{MODEL, MODEL_LOG, model_path_for};
     use serde_json::{Value, json};
 
     use crate::common::World;
@@ -851,6 +852,259 @@ mod tests {
                 "outcome": "already_installed"
             })],
             "one line, and no download"
+        );
+    }
+
+    #[test]
+    fn fetch_to_promotes_verified_bytes_to_explicit_targets_independently() {
+        let w = World::default();
+        w.files.write(MODEL, b"legacy-bin").unwrap();
+
+        let parakeet_target = model_path_for(&w.files, SpeechModel::ParakeetTdt06bV3);
+        let parakeet_part = format!("{parakeet_target}.part");
+        w.files.write(&parakeet_part, b"stale-partial").unwrap();
+
+        let parakeet_blocks: &[&[u8]] = &[b"para", b"keet"];
+        *w.downloader.blocks.borrow_mut() = parakeet_blocks.iter().map(|b| b.to_vec()).collect();
+        let parakeet_src = Source {
+            url: "https://mirror.example.test/parakeet.gguf".to_string(),
+            ..source(parakeet_blocks)
+        };
+        let seen = RefCell::new(Vec::new());
+        assert_eq!(
+            fetch_to(
+                &parakeet_target,
+                &parakeet_src,
+                &w.files,
+                &w.downloader,
+                &|b| {
+                    seen.borrow_mut().push(b);
+                }
+            ),
+            Ok(()),
+            "verified Parakeet target promoted"
+        );
+        assert_eq!(
+            file(&w, &parakeet_target).as_deref(),
+            Some(b"parakeet".as_slice()),
+            "Parakeet target has exact promoted bytes"
+        );
+        assert_eq!(file(&w, &parakeet_part), None, "Parakeet .part removed");
+        assert_eq!(
+            file(&w, MODEL).as_deref(),
+            Some(b"legacy-bin".as_slice()),
+            "legacy model untouched"
+        );
+        assert_eq!(
+            *w.downloader.urls.borrow(),
+            ["https://mirror.example.test/parakeet.gguf"],
+            "mirror URL used"
+        );
+
+        // A second distinct target downloads independently without disturbing the first.
+        let qwen_target = model_path_for(&w.files, SpeechModel::Qwen3Asr17b);
+        let qwen_part = format!("{qwen_target}.part");
+        let qwen_blocks: &[&[u8]] = &[b"qwen", b"-asr"];
+        *w.downloader.blocks.borrow_mut() = qwen_blocks.iter().map(|b| b.to_vec()).collect();
+        let qwen_src = Source {
+            url: "https://mirror.example.test/qwen.gguf".to_string(),
+            ..source(qwen_blocks)
+        };
+        assert_eq!(
+            fetch_to(&qwen_target, &qwen_src, &w.files, &w.downloader, &|_| {}),
+            Ok(()),
+            "second distinct target promoted"
+        );
+        assert_eq!(
+            file(&w, &qwen_target).as_deref(),
+            Some(b"qwen-asr".as_slice()),
+            "Qwen target promoted"
+        );
+        assert_eq!(file(&w, &qwen_part), None, "Qwen .part removed");
+        assert_eq!(
+            file(&w, &parakeet_target).as_deref(),
+            Some(b"parakeet".as_slice()),
+            "first target remains intact"
+        );
+    }
+
+    #[test]
+    fn fetch_to_preserves_existing_target_and_cleans_up_part_on_every_failure() {
+        let hello: &[&[u8]] = &[b"hello", b" ", b"world"];
+        let wrong_hash = Source {
+            sha256: "0".repeat(64),
+            ..source(hello)
+        };
+        let undersize = Source {
+            bytes: 12,
+            ..source(hello)
+        };
+        let oversize = Source {
+            bytes: 10,
+            ..source(hello)
+        };
+        let cases: [Case; 8] = [
+            ("disk full", source(hello), |w| w.files.fail_write.set(true)),
+            ("http status 404", source(hello), |w| {
+                *w.downloader.refuse.borrow_mut() = Some("http status 404".to_string());
+            }),
+            ("the connection was reset", source(hello), |w| {
+                *w.downloader.error.borrow_mut() = Some("the connection was reset".to_string());
+            }),
+            ("disk full", source(hello), |w| {
+                w.files.fail_append.set(true);
+            }),
+            ("it stopped after 11 of 12 bytes", undersize, |_| {}),
+            ("it is larger than expected", oversize, |_| {}),
+            ("its checksum does not match", wrong_hash.clone(), |_| {}),
+            ("read-only volume", source(hello), |w| {
+                w.files.fail_rename.set(true);
+            }),
+        ];
+
+        for (reason, src, setup) in cases {
+            let w = World::default();
+            *w.downloader.blocks.borrow_mut() = hello.iter().map(|b| b.to_vec()).collect();
+            let target = "/shared/models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+            let partial = format!("{target}.part");
+            w.files.write(target, b"existing-good-model").unwrap();
+            w.files.write(&partial, b"stale-partial").unwrap();
+            setup(&w);
+
+            let err = fetch_to(target, &src, &w.files, &w.downloader, &|_| {}).unwrap_err();
+            assert_eq!(err, reason, "{reason}: exact failure phrase");
+            assert_eq!(
+                file(&w, target).as_deref(),
+                Some(b"existing-good-model".as_slice()),
+                "{reason}: existing target preserved"
+            );
+            assert_eq!(
+                file(&w, &partial),
+                None,
+                "{reason}: partial file cleaned up"
+            );
+        }
+
+        // Best-effort cleanup: if removing .part also fails, the original error is still returned
+        // and the existing target remains untouched.
+        let w = World::default();
+        *w.downloader.blocks.borrow_mut() = hello.iter().map(|b| b.to_vec()).collect();
+        let target = "/shared/models/Qwen3-ASR-1.7B-Q8_0.gguf";
+        w.files.write(target, b"existing-qwen").unwrap();
+        w.files.fail_remove.set(true);
+        let err = fetch_to(target, &wrong_hash, &w.files, &w.downloader, &|_| {}).unwrap_err();
+        assert_eq!(
+            err, "its checksum does not match",
+            "original error preserved even when best-effort .part cleanup fails"
+        );
+        assert_eq!(
+            file(&w, target).as_deref(),
+            Some(b"existing-qwen".as_slice()),
+            "existing target preserved when cleanup fails"
+        );
+    }
+
+    #[test]
+    fn fetch_to_reports_whole_percent_receipt_progress_independently_of_promotion() {
+        // Whole-percent progress on success: 300 bytes in 1-byte blocks emits every 3rd byte.
+        let body = [b'x'; 300];
+        let blocks: Vec<&[u8]> = body.chunks(1).collect();
+        let w = World::default();
+        *w.downloader.blocks.borrow_mut() = blocks.iter().map(|b| b.to_vec()).collect();
+        let target = "models/whisper-large-v3-turbo-F16.gguf";
+        let reported = RefCell::new(Vec::new());
+        assert_eq!(
+            fetch_to(target, &source(&blocks), &w.files, &w.downloader, &|b| {
+                reported.borrow_mut().push(b);
+            }),
+            Ok(()),
+            "verified download promoted"
+        );
+        let want: Vec<u64> = (1..=100).map(|n| n * 3).collect();
+        assert_eq!(
+            *reported.borrow(),
+            want,
+            "progress reports once per whole percent"
+        );
+        assert_eq!(
+            file(&w, target).as_deref(),
+            Some(body.as_slice()),
+            "promoted only with Ok"
+        );
+
+        // Full receipt (100%) may be reported before checksum failure without promoting target.
+        let quarter_body = [b'y'; 200];
+        let quarters: Vec<&[u8]> = quarter_body.chunks(50).collect();
+        let wrong_hash = Source {
+            sha256: "f".repeat(64),
+            ..source(&quarters)
+        };
+        let w_hash = World::default();
+        *w_hash.downloader.blocks.borrow_mut() = quarters.iter().map(|b| b.to_vec()).collect();
+        w_hash.files.write(target, b"prior-verified").unwrap();
+        let hash_progress = RefCell::new(Vec::new());
+        assert_eq!(
+            fetch_to(
+                target,
+                &wrong_hash,
+                &w_hash.files,
+                &w_hash.downloader,
+                &|b| {
+                    hash_progress.borrow_mut().push(b);
+                }
+            ),
+            Err("its checksum does not match".to_string()),
+            "checksum mismatch fails after full receipt"
+        );
+        assert_eq!(
+            *hash_progress.borrow(),
+            [50, 100, 150, 200],
+            "full receipt reported before checksum verification failed"
+        );
+        assert_eq!(
+            file(&w_hash, target).as_deref(),
+            Some(b"prior-verified".as_slice()),
+            "checksum mismatch does not promote target"
+        );
+        assert_eq!(
+            file(&w_hash, &format!("{target}.part")),
+            None,
+            "partial removed after checksum failure"
+        );
+
+        // Full receipt (100%) may be reported before rename failure without promoting target.
+        let w_rename = World::default();
+        *w_rename.downloader.blocks.borrow_mut() = quarters.iter().map(|b| b.to_vec()).collect();
+        w_rename.files.write(target, b"prior-verified").unwrap();
+        w_rename.files.fail_rename.set(true);
+        let rename_progress = RefCell::new(Vec::new());
+        assert_eq!(
+            fetch_to(
+                target,
+                &source(&quarters),
+                &w_rename.files,
+                &w_rename.downloader,
+                &|b| {
+                    rename_progress.borrow_mut().push(b);
+                }
+            ),
+            Err("read-only volume".to_string()),
+            "rename failure fails after full receipt"
+        );
+        assert_eq!(
+            *rename_progress.borrow(),
+            [50, 100, 150, 200],
+            "full receipt reported before rename failed"
+        );
+        assert_eq!(
+            file(&w_rename, target).as_deref(),
+            Some(b"prior-verified".as_slice()),
+            "rename failure does not promote target"
+        );
+        assert_eq!(
+            file(&w_rename, &format!("{target}.part")),
+            None,
+            "partial removed after rename failure"
         );
     }
 }

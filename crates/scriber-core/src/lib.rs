@@ -28,7 +28,8 @@
 //! developer shapes, camel case, digits, inner separators, acronyms and words
 //! no word list knows) and derives spoken aliases for symbol terms, and
 //! [`shortcuts`] writes spoken keyboard shortcuts as Mac glyphs in the finished
-//! transcript.
+//! transcript, and [`speech`] owns the Rust-only speech model catalog, pure
+//! automatic selection, and third-party credits.
 
 pub mod app_terms;
 pub mod audio;
@@ -44,6 +45,7 @@ pub mod model;
 pub mod ports;
 pub mod settings;
 pub mod shortcuts;
+pub mod speech;
 pub mod store;
 pub mod sync;
 pub mod transcript;

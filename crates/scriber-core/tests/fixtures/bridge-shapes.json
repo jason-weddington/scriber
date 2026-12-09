@@ -122,5 +122,67 @@
     "defaultDevice": null,
     "others": []
   },
+  "speechModelsInfo": {
+    "models": [
+      {
+        "id": "parakeet-tdt-0.6b-v3",
+        "name": "Parakeet TDT 0.6B v3",
+        "filename": "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+        "bytes": 739508576,
+        "sha256": "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+        "url": "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+        "languages": "25 European languages",
+        "licence": "CC-BY-4.0",
+        "timing": "timed",
+        "hints": "vocabulary",
+        "tradeoffs": {
+          "accuracy": "High accuracy on everyday and long dictations with timed phrases.",
+          "sizeMemory": "Smallest download and lowest memory footprint.",
+          "speed": "Fastest local decoding on supported GPUs.",
+          "languages": "Covers 25 European languages.",
+          "licence": "CC-BY-4.0 licence with attribution."
+        }
+      },
+      {
+        "id": "qwen3-asr-1.7b",
+        "name": "Qwen3-ASR 1.7B",
+        "filename": "Qwen3-ASR-1.7B-Q8_0.gguf",
+        "bytes": 2185030624,
+        "sha256": "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
+        "url": "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf",
+        "languages": "30 languages",
+        "licence": "Apache-2.0",
+        "timing": "untimed",
+        "hints": "vocabularyAndContext",
+        "tradeoffs": {
+          "accuracy": "Highest recognition accuracy with vocabulary and recent-context hints; returns untimed text.",
+          "sizeMemory": "Largest download and highest memory footprint.",
+          "speed": "Moderate decoding speed; faster than Whisper on GPU.",
+          "languages": "Covers 30 languages.",
+          "licence": "Apache-2.0 permissive licence."
+        }
+      },
+      {
+        "id": "whisper-large-v3-turbo",
+        "name": "Whisper large-v3-turbo",
+        "filename": "whisper-large-v3-turbo-F16.gguf",
+        "bytes": 1625935488,
+        "sha256": "c8506ddfa3d4eb9279170d722a75422db00dbdbd7618531bbb81926e0598eb8f",
+        "url": "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-F16.gguf",
+        "languages": "99 languages",
+        "licence": "MIT",
+        "timing": "timed",
+        "hints": "initialPrompt",
+        "tradeoffs": {
+          "accuracy": "Reliable general-purpose accuracy with timed phrases and initial prompt hints.",
+          "sizeMemory": "Medium download and moderate memory footprint.",
+          "speed": "Baseline decoding speed across GPU and CPU backends.",
+          "languages": "Covers 99 languages.",
+          "licence": "MIT permissive licence."
+        }
+      }
+    ],
+    "installed": ["parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"]
+  },
   "level": 0.5
 }

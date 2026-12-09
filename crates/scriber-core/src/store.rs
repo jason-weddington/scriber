@@ -20,6 +20,7 @@
 //! ```
 
 use crate::ports::{Files, PortError};
+use crate::speech::SpeechModel;
 
 /// The folder that holds the current session's segments.
 pub const SEGMENTS: &str = "segments";
@@ -267,6 +268,16 @@ pub fn model_path(files: &dyn Files) -> String {
     } else {
         format!("{}/{MODEL_FILE}", configured.trim_end_matches('/'))
     }
+}
+
+/// The path for catalog speech model `model`: `models/<filename>` in the data
+/// folder, or `<model_folder>/<filename>` when `settings.json` names another
+/// (absolute) folder.
+#[must_use]
+pub fn model_path_for(files: &dyn Files, model: SpeechModel) -> String {
+    let folder = model_folder(files);
+    let filename = model.filename();
+    format!("{}/{filename}", folder.trim_end_matches('/'))
 }
 
 /// The glossary's text, read from [`vocabulary_path`], or `None` when it is

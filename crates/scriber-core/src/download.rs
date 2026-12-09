@@ -52,13 +52,13 @@ impl Default for Source {
 
 /// Downloads `source` to the model's path ([`store::model_path`]), calling
 /// `progress` with the bytes received each time another whole percent has
-/// arrived. The body streams into `<the model path>.part` beside where it
-/// belongs and is renamed to the model path once it verifies.
+/// arrived. Thin wrapper over [`fetch_to`] for the legacy Whisper `.bin` path;
+/// preserves per-target caller ownership over `<target>.part`.
 ///
 /// # Errors
 ///
 /// Why the model is not in place, as a phrase ("it stopped after 10 of 20
-/// bytes"); the partial file has been deleted.
+/// bytes"); the partial file has been deleted best-effort.
 pub fn fetch(
     source: &Source,
     files: &dyn Files,
@@ -66,6 +66,37 @@ pub fn fetch(
     progress: &dyn Fn(u64),
 ) -> Result<(), String> {
     let target = store::model_path(files);
+    fetch_to(&target, source, files, downloader, progress)
+}
+
+/// Downloads `source` to `target`, calling `progress` with the bytes received
+/// each time another whole percent has arrived.
+///
+/// The body streams into `<target>.part` beside `target` (truncated empty
+/// first so a partial file from an earlier crash starts over) and is renamed
+/// to `target` in one step only once its exact byte length and SHA-256 match
+/// `source`. On any failure, `<target>.part` is deleted best-effort and any
+/// existing file at `target` is preserved untouched.
+///
+/// Progress reports received bytes at whole-percent boundaries as blocks are
+/// appended and may reach `source.bytes` before verification and rename
+/// complete; only `Ok(())` confirms promotion to `target`.
+///
+/// Callers own per-target serialization because `<target>.part` is shared for
+/// a given `target`. Distinct targets use distinct `.part` files and run
+/// independently without a global lock.
+///
+/// # Errors
+///
+/// Why `target` is not in place, as a phrase ("it stopped after 10 of 20
+/// bytes"); `<target>.part` has been removed best-effort.
+pub fn fetch_to(
+    target: &str,
+    source: &Source,
+    files: &dyn Files,
+    downloader: &dyn Downloader,
+    progress: &dyn Fn(u64),
+) -> Result<(), String> {
     let partial = format!("{target}.part");
     // Writing it empty starts over any partial file a crash left.
     let verified = files
@@ -81,7 +112,7 @@ pub fn fetch(
             } else if sha256 != source.sha256 {
                 Err("its checksum does not match".to_string())
             } else {
-                files.rename(&partial, &target).map_err(|e| e.to_string())
+                files.rename(&partial, target).map_err(|e| e.to_string())
             }
         });
     if verified.is_err() {
