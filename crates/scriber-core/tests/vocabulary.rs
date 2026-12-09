@@ -294,4 +294,125 @@ mod app_tests {
             "first overflowing app term stops app prefix and returns unused share to user terms: {overflow_got}"
         );
     }
+
+    #[test]
+    fn terms_with_app_ordered_preserves_overlap_spelling_and_dedup() {
+        use scriber_core::app_terms::AppTerm;
+        use scriber_core::vocabulary::{VocabularyOrder, terms_with_app_ordered};
+        let app = |term: String| AppTerm {
+            term,
+            spoken: Some("never spoken here".into()),
+        };
+
+        let user = vec![
+            "First".to_string(),
+            "Second".to_string(),
+            "first".to_string(),
+            "SECOND".to_string(),
+            "Third".to_string(),
+        ];
+        let apps = vec![
+            app("second".into()),
+            app("AppOnly".into()),
+            app("apponly".into()),
+            app("Second".into()),
+        ];
+
+        assert_eq!(
+            terms_with_app_ordered(VocabularyOrder::LearnedFirst, &apps, &user),
+            vec!["Second", "AppOnly", "First", "Third"],
+            "LearnedFirst promotes first user spelling to app position and keeps first case-insensitive occurrence"
+        );
+        assert_eq!(
+            terms_with_app_ordered(VocabularyOrder::VocabularyFirst, &apps, &user),
+            vec!["AppOnly", "First", "Second", "Third"],
+            "VocabularyFirst puts only absent app terms in prefix and keeps overlaps in user position and spelling"
+        );
+    }
+
+    #[test]
+    fn terms_with_app_ordered_retains_terms_beyond_prompt_budgets() {
+        use scriber_core::app_terms::AppTerm;
+        use scriber_core::vocabulary::{
+            MAX_PROMPT_CHARS, VocabularyOrder, prompt_with_app_ordered, terms_with_app_ordered,
+        };
+        let app = |term: String| AppTerm {
+            term,
+            spoken: Some("never spoken here".into()),
+        };
+
+        let large_apps = vec![
+            app("a".repeat(64)),
+            app("b".repeat(64)),
+            app("c".repeat(64)),
+            app("d".repeat(64)),
+            app("overlap".into()),
+            app("AppTail".into()),
+        ];
+        let large_user = vec![
+            "u".repeat(64),
+            "v".repeat(64),
+            "w".repeat(64),
+            "Overlap".to_string(),
+            "x".repeat(64),
+            "y".repeat(64),
+            "UserTail".to_string(),
+        ];
+        let cases = [
+            (
+                VocabularyOrder::LearnedFirst,
+                vec![
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    "c".repeat(64),
+                    "d".repeat(64),
+                    "Overlap".to_string(),
+                    "AppTail".to_string(),
+                    "u".repeat(64),
+                    "v".repeat(64),
+                    "w".repeat(64),
+                    "x".repeat(64),
+                    "y".repeat(64),
+                    "UserTail".to_string(),
+                ],
+            ),
+            (
+                VocabularyOrder::VocabularyFirst,
+                vec![
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    "c".repeat(64),
+                    "d".repeat(64),
+                    "AppTail".to_string(),
+                    "u".repeat(64),
+                    "v".repeat(64),
+                    "w".repeat(64),
+                    "Overlap".to_string(),
+                    "x".repeat(64),
+                    "y".repeat(64),
+                    "UserTail".to_string(),
+                ],
+            ),
+        ];
+        for (order, expected) in cases {
+            let prompt = prompt_with_app_ordered(order, &large_apps, &large_user);
+            assert!(
+                prompt.chars().count() <= MAX_PROMPT_CHARS,
+                "{order:?}: prompt stays within MAX_PROMPT_CHARS"
+            );
+            assert!(
+                !prompt.contains("AppTail") && !prompt.contains("UserTail"),
+                "{order:?}: prompt truncates terms past PROMPT_SHARE and MAX_PROMPT_CHARS"
+            );
+            let vocab = terms_with_app_ordered(order, &large_apps, &large_user);
+            assert_eq!(
+                vocab, expected,
+                "{order:?}: typed vocabulary keeps every term past prompt budgets with exact overlap spelling"
+            );
+            assert!(
+                !vocab.iter().any(|t| t.contains("never spoken")),
+                "{order:?}: spoken aliases never enter typed vocabulary"
+            );
+        }
+    }
 }

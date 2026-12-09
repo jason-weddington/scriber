@@ -15,8 +15,8 @@ use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine, EngineConfig,
-    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot,
-    StreamRecorder, Summarizer, Transcriber, Warmer,
+    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot, SpeechModel,
+    StreamRecorder, Summarizer, TranscribeHint, Transcriber, Transcription, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -308,7 +308,7 @@ impl FakeTranscriber {
         })
     }
 
-    fn decode(&self, samples: &[f32]) -> Result<Vec<Phrase>, PortError> {
+    fn decode(&self, samples: &[f32]) -> Result<Transcription, PortError> {
         if let Some(entered) = &self.entered {
             let _sent = entered
                 .lock()
@@ -333,17 +333,21 @@ impl FakeTranscriber {
             .pop_front();
         next.unwrap_or_else(|| Ok("hello world".to_string()))
             .map(|text| {
-                vec![Phrase {
+                Transcription::Timed(vec![Phrase {
                     text,
                     start: 0,
                     end: samples.len(),
-                }]
+                }])
             })
             .map_err(PortError)
     }
 }
 
 impl Transcriber for FakeTranscriber {
+    fn active_model(&self) -> SpeechModel {
+        SpeechModel::WhisperLargeV3Turbo
+    }
+
     fn missing_model(&self) -> Option<String> {
         let path = self.model.as_ref()?;
         (!path.is_file()).then(|| path.display().to_string())
@@ -361,13 +365,17 @@ impl Transcriber for FakeTranscriber {
         })
     }
 
-    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
         let _eager = self.eager_decodes.fetch_add(1, Ordering::SeqCst);
         self.prompts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(prompt.map(str::to_string));
+            .push(hint.prompt.clone());
         self.once
             .with(&mut || self.init(), &mut |_| self.decode(samples))
     }
@@ -375,14 +383,14 @@ impl Transcriber for FakeTranscriber {
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        prompt: Option<&str>,
-    ) -> Result<Vec<Phrase>, PortError> {
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         let _asked = self.asks.fetch_add(1, Ordering::SeqCst);
         let _loaded = self.loaded_decodes.fetch_add(1, Ordering::SeqCst);
         self.prompts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(prompt.map(str::to_string));
+            .push(hint.prompt.clone());
         self.once.with_loaded(&mut |_| self.decode(samples))
     }
 

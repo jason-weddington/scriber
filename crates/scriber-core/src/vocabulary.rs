@@ -2,6 +2,8 @@
 //! (`vocabulary.txt` in the app's data folder). Naming the terms up front
 //! makes Whisper spell project names and jargon the way the user does.
 
+use std::collections::HashSet;
+
 /// A punctuated sentence the prompt always starts with, so Whisper writes
 /// periods, commas, a semicolon and contractions.
 pub const STYLE: &str =
@@ -122,18 +124,14 @@ pub fn prompt_with_app(app: &[crate::app_terms::AppTerm], user: &[String]) -> St
     prompt_with_app_ordered(VocabularyOrder::LearnedFirst, app, user)
 }
 
-/// Like [`prompt_with_app`], respecting `order`: under
-/// [`VocabularyOrder::LearnedFirst`], duplicate app terms promote the user's
-/// spelling into the app prefix; under [`VocabularyOrder::VocabularyFirst`],
-/// only app terms absent from `user` enter the app prefix, keeping overlaps in
-/// their user position and spelling while preserving the same character
-/// budgets and first-overflow truncation.
-#[must_use]
-pub fn prompt_with_app_ordered(
+/// Orders `app` and `user` terms under `order`, optionally capping the app
+/// prefix at `app_share` characters (including `, ` separators).
+fn ordered_with_app(
     order: VocabularyOrder,
     app: &[crate::app_terms::AppTerm],
     user: &[String],
-) -> String {
+    app_share: Option<usize>,
+) -> Vec<String> {
     let mut remaining = user.to_vec();
     let mut prefix = Vec::new();
     let mut length: usize = 0;
@@ -148,18 +146,63 @@ pub fn prompt_with_app_ordered(
             .and_then(|i| remaining.get(i))
             .unwrap_or(&a.term)
             .clone();
-        let grown = length
-            .saturating_add(if prefix.is_empty() { 0 } else { 2 })
-            .saturating_add(text.chars().count());
-        if grown > crate::app_terms::PROMPT_SHARE {
-            break;
+        if let Some(share) = app_share {
+            let grown = length
+                .saturating_add(if prefix.is_empty() { 0 } else { 2 })
+                .saturating_add(text.chars().count());
+            if grown > share {
+                break;
+            }
+            length = grown;
         }
         if let Some(i) = found {
             let _removed = remaining.remove(i);
         }
         prefix.push(text);
-        length = grown;
     }
     prefix.extend(remaining);
-    prompt_for(&prefix)
+    prefix
+}
+
+/// Keeps only the first case-insensitive occurrence of each term in `terms`.
+fn dedup_case_insensitive(terms: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .into_iter()
+        .filter(|term| seen.insert(term.to_lowercase()))
+        .collect()
+}
+
+/// The priority-ordered, untruncated vocabulary for typed speech hints,
+/// combining `app` and `user` terms under `order` without Whisper's
+/// [`crate::app_terms::PROMPT_SHARE`] or [`MAX_PROMPT_CHARS`] limits.
+///
+/// Under [`VocabularyOrder::LearnedFirst`], overlapping app terms promote the
+/// first matching user spelling into the app prefix; under
+/// [`VocabularyOrder::VocabularyFirst`], overlapping app terms stay in their
+/// user position and spelling. Keeps only the first case-insensitive
+/// occurrence among the resulting terms.
+#[must_use]
+pub fn terms_with_app_ordered(
+    order: VocabularyOrder,
+    app: &[crate::app_terms::AppTerm],
+    user: &[String],
+) -> Vec<String> {
+    dedup_case_insensitive(ordered_with_app(order, app, user, None))
+}
+
+/// Like [`prompt_with_app`], respecting `order`: under
+/// [`VocabularyOrder::LearnedFirst`], duplicate app terms promote the user's
+/// spelling into the app prefix; under [`VocabularyOrder::VocabularyFirst`],
+/// only app terms absent from `user` enter the app prefix, keeping overlaps in
+/// their user position and spelling while preserving the same character
+/// budgets and first-overflow truncation.
+#[must_use]
+pub fn prompt_with_app_ordered(
+    order: VocabularyOrder,
+    app: &[crate::app_terms::AppTerm],
+    user: &[String],
+) -> String {
+    let ordered = ordered_with_app(order, app, user, Some(crate::app_terms::PROMPT_SHARE));
+    prompt_for(&ordered)
 }

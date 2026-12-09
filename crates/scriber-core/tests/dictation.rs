@@ -11,8 +11,8 @@ mod tests {
         COPIED, Dictation, DictationError, Job, NOTHING_HEARD, input_fallback, model_missing,
     };
     use scriber_core::model::{Action, Phase, Snapshot};
-    use scriber_core::ports::{Captured, Phrase, PortError};
-    use scriber_core::vocabulary::{STYLE, VocabularyOrder};
+    use scriber_core::ports::{Captured, Phrase, PortError, TranscribeHint, Transcription};
+    use scriber_core::vocabulary::{MAX_PROMPT_CHARS, STYLE, VocabularyOrder};
 
     use scriber_core::library::{entry_path, list};
     use scriber_core::ports::Files as _;
@@ -2529,6 +2529,7 @@ mod tests {
     #[test]
     fn the_context_leaves_whispers_prompt_alone() {
         let w = World::default();
+        w.lexicon.set(&["use"]);
         w.files.write(LEARNED, b"tightbeam\n").unwrap();
         w.files.set_vocabulary(Some("Rust\n"));
         let (_d, _job) = to_cleanup_with(&w, &["Use StreamRecorder"], CLAWED);
@@ -2537,6 +2538,23 @@ mod tests {
             calls.first().and_then(|(_, prompt)| prompt.clone()),
             Some(format!("{STYLE} Glossary: tightbeam, Rust.")),
             "the prompt is the user's glossary alone"
+        );
+        let hints = w.transcriber.hints.borrow();
+        let hint = hints.first().unwrap();
+        assert_eq!(
+            hint.prompt.as_deref(),
+            Some(format!("{STYLE} Glossary: tightbeam, Rust.").as_str()),
+            "typed hint prompt stays the user's glossary alone"
+        );
+        assert_eq!(
+            hint.terms,
+            strings(&["tightbeam", "Rust", "StreamRecorder"]),
+            "typed hint terms append unseen context jargon after user glossary"
+        );
+        assert_eq!(
+            hint.context.as_deref(),
+            Some("Use StreamRecorder"),
+            "typed hint context carries the bounded turn excerpt"
         );
     }
 
@@ -5085,19 +5103,43 @@ mod tests {
     #[test]
     fn recovered_retry_keeps_launch_prompt_but_uses_current_app_cleanup_terms() {
         let w = World::default();
+        w.lexicon.set(&["inspect"]);
         cleanup_on(&w);
+        w.files.write(LEARNED, b"tightbeam\n").unwrap();
+        w.files.set_vocabulary(Some("Rust\n"));
         w.files.put_segment(0, encode_wav(&speech(16_000)));
-        let p = w.library_cleaner_ports();
+        let p = w.context_ports();
         let mut d = Dictation::recover(&p);
         d.set_terms(vec![app("SQL", Some("sequel"))]);
+        d.set_context(strings(&["Inspect StreamRecorder"]));
         let jobs = d.retry(&p).unwrap();
+        // Mutating app terms and context after Retry enqueue must not change the queued decode hint.
+        d.set_context(strings(&["LaterTurnOnly"]));
+        d.set_terms(vec![
+            app("SQL", Some("sequel")),
+            app("LateAppTerm", Some("late app")),
+        ]);
         let _transcribed = d.complete(w.run(&jobs[0]), &p);
-        assert_eq!(last_prompt(&w), STYLE);
+        assert_eq!(
+            last_prompt(&w),
+            format!("{STYLE} Glossary: tightbeam, Rust."),
+            "recovered retry keeps launch Whisper prompt"
+        );
+        assert_eq!(
+            w.transcriber.hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&["tightbeam", "Rust", "StreamRecorder"]),
+                prompt: Some(format!("{STYLE} Glossary: tightbeam, Rust.")),
+                context: Some("Inspect StreamRecorder".to_string()),
+            },
+            "recovered retry decode hint keeps launch glossary without post-recovery app terms and freezes retry-time context"
+        );
         let job = w.queue.jobs.borrow_mut().pop().unwrap();
         let _s = cleaned(&w, &mut d, &job, Ok("hello world"));
         assert_eq!(
             glossary_block(&w.cleaner.calls.borrow()[0].1),
-            "SQL (spoken: sequel)"
+            "tightbeam\nRust\nSQL (spoken: sequel)\nLateAppTerm (spoken: late app)\nLaterTurnOnly",
+            "cleanup retains current app terms and current context"
         );
     }
 
@@ -5664,5 +5706,442 @@ mod tests {
             "stale cleanup failure ignored"
         );
         assert!(ignored.post_processing, "second cleanup still outstanding");
+    }
+
+    #[test]
+    fn owned_transcribe_hint_stays_fixed_after_enqueue_on_normal_pause_with_capped_context() {
+        let w = World::default();
+        w.lexicon.set(&["ordinary", "check", "run", "the", "with"]);
+        w.files
+            .write(LEARNED, b"SharedTerm\nLearnedOnly\n")
+            .unwrap();
+        w.files
+            .set_vocabulary(Some("VocabOne\nsharedterm\nVocabTail\n"));
+        let p = w.context_ports();
+        let mut d = Dictation::recover(&p);
+        d.set_terms(vec![
+            app(&"a".repeat(64), None),
+            app(&"b".repeat(64), None),
+            app(&"c".repeat(64), None),
+            app("sharedterm", Some("shared term")),
+            app("AppBeyondShare", Some("app beyond")),
+        ]);
+        let mut turn_parts = vec![
+            "ordinary".to_string(),
+            "VocabOne".to_string(),
+            "yukara".to_string(),
+        ];
+        for i in 0..31 {
+            turn_parts.push(format!("CtxTerm{i:02}"));
+        }
+        let long_turn = turn_parts.join(" ");
+        d.set_context(vec![
+            "  first turn  ".to_string(),
+            "   ".to_string(),
+            long_turn.clone(),
+        ]);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+
+        let normal_job = d.pause(&p).unwrap().unwrap();
+        d.set_context(strings(&["MutatedAfterPause"]));
+        d.set_terms(vec![app("MutatedApp", None)]);
+        w.files.set_vocabulary(Some("MutatedFileTerm\n"));
+
+        let _normal_done = d.complete(w.run_with(&normal_job, &p), &p);
+        let normal_hint = w.transcriber.hints.borrow()[0].clone();
+        assert!(
+            normal_hint.prompt.as_deref().is_some_and(|pr| {
+                pr.chars().count() <= MAX_PROMPT_CHARS
+                    && !pr.contains("AppBeyondShare")
+                    && !pr.contains("yukara")
+            }),
+            "Whisper prompt stays budgeted and excludes context jargon: {:?}",
+            normal_hint.prompt
+        );
+        let mut expected_terms = vec![
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "SharedTerm".to_string(),
+            "AppBeyondShare".to_string(),
+            "LearnedOnly".to_string(),
+            "VocabOne".to_string(),
+            "VocabTail".to_string(),
+            "yukara".to_string(),
+        ];
+        for i in 0..28 {
+            expected_terms.push(format!("CtxTerm{i:02}"));
+        }
+        assert_eq!(
+            normal_hint.terms, expected_terms,
+            "normal enqueue freezes untruncated app/glossary terms plus unseen capped lexicon jargon"
+        );
+        assert_eq!(
+            normal_hint.context,
+            scriber_core::context::excerpt(
+                &["  first turn  ".to_string(), "   ".to_string(), long_turn],
+                MAX_PROMPT_CHARS,
+            ),
+            "normal enqueue freezes bounded LF-joined context excerpt"
+        );
+        assert!(
+            normal_hint
+                .context
+                .as_deref()
+                .is_some_and(|c| c.chars().count() <= MAX_PROMPT_CHARS),
+            "excerpt stays within MAX_PROMPT_CHARS"
+        );
+    }
+
+    #[test]
+    fn owned_transcribe_hint_stays_fixed_across_split_and_retry_enqueues() {
+        let w = World::default();
+        w.files
+            .write(LEARNED, b"SharedTerm\nLearnedOnly\n")
+            .unwrap();
+        w.files.set_vocabulary(Some("VocabOne\n"));
+        w.files
+            .write(SETTINGS, br#"{"silence_split_ms":1500}"#)
+            .unwrap();
+        let p = w.context_ports();
+        let mut d = Dictation::recover(&p);
+        d.set_terms(vec![app("sharedterm", None), app("AppOnly", None)]);
+        d.set_context(strings(&["SplitTurnOnly"]));
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+
+        w.recorder.closed.borrow_mut().push_back(captured_speech(1));
+        let _split_snap = d.split(&p).unwrap();
+        let split_job = w.queue.jobs.borrow_mut().pop().unwrap();
+        d.set_context(strings(&["AfterSplitMutation"]));
+        d.set_terms(vec![app("AfterSplitApp", None)]);
+
+        w.transcriber
+            .transcriptions
+            .borrow_mut()
+            .push_back(Err("transient decode failure".to_string()));
+        let _split_failed = d.complete(w.run_with(&split_job, &p), &p);
+        let expected_prompt = Some(format!(
+            "{STYLE} Glossary: SharedTerm, AppOnly, LearnedOnly, VocabOne."
+        ));
+        assert_eq!(
+            w.transcriber.hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&[
+                    "SharedTerm",
+                    "AppOnly",
+                    "LearnedOnly",
+                    "VocabOne",
+                    "SplitTurnOnly",
+                ]),
+                prompt: expected_prompt.clone(),
+                context: Some("SplitTurnOnly".to_string()),
+            },
+            "split freezes prompt-generation vocabulary plus split-time context"
+        );
+
+        let last_job = d.done(&p).unwrap().unwrap();
+        let failed_snap = d.complete(w.run_with(&last_job, &p), &p);
+        assert_eq!(
+            failed_snap.phase,
+            Phase::Failed,
+            "session failed on split segment"
+        );
+
+        d.set_context(strings(&["RetryTurnContext"]));
+        d.set_terms(vec![app("RetryPhaseApp", None)]);
+        let retry_jobs = d.retry(&p).unwrap();
+        assert_eq!(retry_jobs.len(), 1, "one failed segment retried");
+        d.clear_context();
+        d.clear_terms();
+
+        let retried = d.complete(w.run_with(&retry_jobs[0], &p), &p);
+        assert_eq!(retried.phase, Phase::Finished, "retry finished session");
+        assert_eq!(
+            w.transcriber.hints.borrow()[2],
+            TranscribeHint {
+                terms: strings(&[
+                    "SharedTerm",
+                    "AppOnly",
+                    "LearnedOnly",
+                    "VocabOne",
+                    "RetryTurnContext",
+                ]),
+                prompt: expected_prompt,
+                context: Some("RetryTurnContext".to_string()),
+            },
+            "retry keeps captured prompt-generation vocabulary and freezes retry-time context"
+        );
+    }
+
+    #[test]
+    fn managed_loaded_only_and_recovered_vocabulary_order_freeze_owned_hints() {
+        let mw = World::default();
+        mw.files.write(LEARNED, b"shared\nLearnedTail\n").unwrap();
+        mw.files.set_vocabulary(Some("FirstVocab\nShared\n"));
+        mw.transcriber.loaded.set(true);
+        let mp = mw.context_ports();
+        let mut md = Dictation::launch_managed_local(&mp)
+            .with_vocabulary_order(VocabularyOrder::VocabularyFirst, &mp);
+        md.set_terms(vec![app("shared", None), app("AppPrefix", None)]);
+        md.set_context(strings(&["ManagedCaptureTurn"]));
+        md.new_session(&mp).unwrap();
+        md.record(&mp).unwrap();
+        let managed_job = md.done(&mp).unwrap().unwrap();
+        md.set_context(strings(&["MutatedManagedTurn"]));
+        md.set_terms(vec![app("MutatedManagedApp", None)]);
+
+        mw.transcriber
+            .transcriptions
+            .borrow_mut()
+            .push_back(Err("managed fail once".to_string()));
+        let managed_failed = md.complete(mw.run_with(&managed_job, &mp), &mp);
+        assert_eq!(
+            managed_failed.phase,
+            Phase::Failed,
+            "managed failure enters Failed"
+        );
+        let expected_prompt = Some(format!(
+            "{STYLE} Glossary: AppPrefix, FirstVocab, Shared, LearnedTail."
+        ));
+        assert_eq!(
+            mw.transcriber.loaded_hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&[
+                    "AppPrefix",
+                    "FirstVocab",
+                    "Shared",
+                    "LearnedTail",
+                    "ManagedCaptureTurn",
+                ]),
+                prompt: expected_prompt.clone(),
+                context: Some("ManagedCaptureTurn".to_string()),
+            },
+            "managed transcribe_loaded freezes VocabularyFirst hint at capture enqueue"
+        );
+
+        md.set_context(strings(&["ManagedRetryTurn"]));
+        let managed_retry_jobs = md.retry(&mp).unwrap();
+        md.clear_context();
+        mw.transcriber
+            .transcriptions
+            .borrow_mut()
+            .push_back(Ok(Transcription::Untimed(
+                "  managed retry ok  ".to_string(),
+            )));
+        let managed_finished = md.complete(mw.run_with(&managed_retry_jobs[0], &mp), &mp);
+        assert_eq!(
+            managed_finished.phase,
+            Phase::Finished,
+            "managed retry succeeds"
+        );
+        assert_eq!(
+            managed_finished.text, "managed retry ok",
+            "managed retry returns untimed text"
+        );
+        assert_eq!(
+            mw.transcriber.loaded_hints.borrow()[1],
+            TranscribeHint {
+                terms: strings(&[
+                    "AppPrefix",
+                    "FirstVocab",
+                    "Shared",
+                    "LearnedTail",
+                    "ManagedRetryTurn",
+                ]),
+                prompt: expected_prompt,
+                context: Some("ManagedRetryTurn".to_string()),
+            },
+            "managed retry freezes VocabularyFirst hint at retry enqueue"
+        );
+
+        let rw = World::default();
+        rw.files.write(LEARNED, b"shared\nLearnedOnly\n").unwrap();
+        rw.files.set_vocabulary(Some("VocabFirst\nShared\n"));
+        rw.files.put_segment(0, encode_wav(&speech(16_000)));
+        let rp = rw.ports();
+        let mut rd =
+            Dictation::recover(&rp).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &rp);
+        let rjobs = rd.retry(&rp).unwrap();
+        let _rdone = rd.complete(rw.run(&rjobs[0]), &rp);
+        assert_eq!(
+            rw.transcriber.hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&["VocabFirst", "Shared", "LearnedOnly"]),
+                prompt: Some(format!(
+                    "{STYLE} Glossary: VocabFirst, Shared, LearnedOnly."
+                )),
+                context: None,
+            },
+            "with_vocabulary_order rebuilds recovered prompt_terms alongside prompt"
+        );
+    }
+
+    fn captured_with_trailing_silence() -> Captured {
+        let mut samples = speech(16_000);
+        samples.extend(vec![0.0; 176_000]);
+        Captured::new(samples, 1, 16_000)
+    }
+
+    #[test]
+    fn job_run_filters_timed_and_untimed_results_on_trimmed_audio_and_skips_silence() {
+        let sw = World::default();
+        let sp = sw.ports();
+        sw.recorder
+            .captures
+            .borrow_mut()
+            .push_back(Ok(Captured::new(vec![0.0; 16_000], 1, 16_000)));
+        let mut sd = Dictation::default();
+        sd.new_session(&sp).unwrap();
+        sd.record(&sp).unwrap();
+        let silent_job = sd.done(&sp).unwrap().unwrap();
+        let silent_snap = sd.complete(sw.run(&silent_job), &sp);
+        assert_eq!(
+            silent_snap.phase,
+            Phase::Finished,
+            "silent segment finishes"
+        );
+        assert_eq!(
+            silent_snap.notice.as_deref(),
+            Some(NOTHING_HEARD),
+            "silent segment reports nothing heard"
+        );
+        assert!(
+            sw.transcriber.calls.borrow().is_empty(),
+            "silent segment makes zero transcriber calls"
+        );
+
+        let tw = World::default();
+        let tp = tw.ports();
+        tw.recorder
+            .captures
+            .borrow_mut()
+            .push_back(Ok(captured_with_trailing_silence()));
+        tw.transcriber
+            .transcriptions
+            .borrow_mut()
+            .push_back(Ok(Transcription::Timed(vec![
+                Phrase {
+                    text: " Hello timed.".to_string(),
+                    start: 0,
+                    end: 16_000,
+                },
+                Phrase {
+                    text: " Thank you.".to_string(),
+                    start: 16_000,
+                    end: 24_000,
+                },
+            ])));
+        let mut td = Dictation::default();
+        td.new_session(&tp).unwrap();
+        td.record(&tp).unwrap();
+        let timed_job = td.done(&tp).unwrap().unwrap();
+        let timed_done = td.complete(tw.run(&timed_job), &tp);
+        assert_eq!(timed_done.phase, Phase::Finished, "timed finished");
+        assert_eq!(
+            tw.transcriber.calls.borrow()[0].0,
+            24_000,
+            "timed received trimmed audio"
+        );
+        assert_eq!(
+            timed_done.text, "Hello timed.",
+            "timed kept_transcription drops trailing silent phrase"
+        );
+
+        let uw = World::default();
+        let up = uw.ports();
+        uw.recorder
+            .captures
+            .borrow_mut()
+            .push_back(Ok(captured_with_trailing_silence()));
+        uw.transcriber
+            .transcriptions
+            .borrow_mut()
+            .push_back(Ok(Transcription::Untimed(" Thank you. ".to_string())));
+        let mut ud = Dictation::default();
+        ud.new_session(&up).unwrap();
+        ud.record(&up).unwrap();
+        let untimed_job = ud.done(&up).unwrap().unwrap();
+        let dropped_snap = ud.complete(uw.run(&untimed_job), &up);
+        assert_eq!(
+            uw.transcriber.calls.borrow()[0].0,
+            24_000,
+            "untimed received trimmed audio"
+        );
+        assert_eq!(
+            dropped_snap.text, "",
+            "untimed short hallucination judged on trimmed sample count is dropped"
+        );
+        assert_eq!(
+            dropped_snap.notice.as_deref(),
+            Some(NOTHING_HEARD),
+            "dropped untimed output reports nothing heard"
+        );
+    }
+
+    #[test]
+    fn job_run_filters_failed_then_successful_retry_for_timed_and_untimed() {
+        for (label, retry_outcome, expected) in [
+            (
+                "untimed",
+                Transcription::Untimed("  Retained untimed text.  ".to_string()),
+                "Retained untimed text.",
+            ),
+            (
+                "timed",
+                Transcription::Timed(vec![
+                    Phrase {
+                        text: " Retained timed text.".to_string(),
+                        start: 0,
+                        end: 16_000,
+                    },
+                    Phrase {
+                        text: " Okay.".to_string(),
+                        start: 16_000,
+                        end: 24_000,
+                    },
+                ]),
+                "Retained timed text.",
+            ),
+        ] {
+            let rw = World::default();
+            let rp = rw.ports();
+            rw.recorder
+                .captures
+                .borrow_mut()
+                .push_back(Ok(captured_with_trailing_silence()));
+            rw.transcriber
+                .transcriptions
+                .borrow_mut()
+                .push_back(Err("first decode failed".to_string()));
+            rw.transcriber
+                .transcriptions
+                .borrow_mut()
+                .push_back(Ok(retry_outcome));
+            let mut rd = Dictation::default();
+            rd.new_session(&rp).unwrap();
+            rd.record(&rp).unwrap();
+            let job = rd.done(&rp).unwrap().unwrap();
+            let failed = rd.complete(rw.run(&job), &rp);
+            assert_eq!(failed.phase, Phase::Failed, "{label}: first attempt fails");
+            let retry_jobs = rd.retry(&rp).unwrap();
+            assert_eq!(retry_jobs.len(), 1, "{label}: one retry job");
+            let finished = rd.complete(rw.run(&retry_jobs[0]), &rp);
+            assert_eq!(
+                finished.phase,
+                Phase::Finished,
+                "{label}: retry finishes session"
+            );
+            assert_eq!(
+                rw.transcriber.calls.borrow()[1].0,
+                24_000,
+                "{label}: retry also filters on trimmed audio"
+            );
+            assert_eq!(
+                finished.text, expected,
+                "{label}: retry filters typed result through kept_transcription"
+            );
+        }
     }
 }

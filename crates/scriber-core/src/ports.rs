@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::dictation::Job;
 use crate::model::InputDevices;
+use crate::speech::SpeechModel;
 
 /// A failed effect, as one readable sentence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,6 +44,29 @@ pub struct Phrase {
     pub start: usize,
     /// One past the last sample of the stretch.
     pub end: usize,
+}
+
+/// Speech-recognition hints captured once when a segment is queued.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscribeHint {
+    /// Priority-ordered, case-insensitively deduplicated terms (app terms,
+    /// user glossary/learned terms and extracted conversation jargon).
+    pub terms: Vec<String>,
+    /// Optional Whisper initial prompt (style sentence plus budgeted glossary).
+    pub prompt: Option<String>,
+    /// Optional bounded excerpt of recent conversation turns, without Whisper's
+    /// style sentence.
+    pub context: Option<String>,
+}
+
+/// A transcriber's raw output for one audio segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transcription {
+    /// Phrases with 16 kHz sample spans into the exact audio given to the
+    /// transcriber.
+    Timed(Vec<Phrase>),
+    /// Plain text without timestamps; never fabricated into synthetic spans.
+    Untimed(String),
 }
 
 /// Sound as the input device delivered it.
@@ -112,21 +136,27 @@ pub trait Recorder {
 
 /// Speech to text.
 ///
-/// Adapters must keep presence probing ([`Self::missing_model`]) and residency
-/// inspection ([`Self::is_loaded`]) independent of the backend context mutex
-/// so callers holding the session lock (including state callbacks during an
-/// active decode) can inspect model status without blocking on transcription
-/// or model loads.
+/// Adapters must keep model identity lookup ([`Self::active_model`]), presence
+/// probing ([`Self::missing_model`]) and residency inspection
+/// ([`Self::is_loaded`]) independent of the decode context mutex so callers
+/// holding the session lock (including state callbacks during an active
+/// decode) can inspect model identity and status without blocking on
+/// transcription or model loads.
 pub trait Transcriber {
+    /// The speech model this transcriber targets.
+    ///
+    /// Adapters must answer without taking the decode context mutex.
+    fn active_model(&self) -> SpeechModel;
+
     /// Where the model should be, when it is not installed there.
     ///
-    /// Adapters must probe file presence without taking the backend context
+    /// Adapters must probe file presence without taking the decode context
     /// mutex (filesystem I/O is permitted).
     fn missing_model(&self) -> Option<String>;
 
     /// Whether the speech model context is currently resident in memory.
     ///
-    /// Adapters must read residency without taking the backend context mutex
+    /// Adapters must read residency without taking the decode context mutex
     /// (for example, from an atomic maintained alongside context installation,
     /// release and close).
     fn is_loaded(&self) -> bool;
@@ -141,18 +171,23 @@ pub trait Transcriber {
     /// unloaded ([`Self::unload`]).
     fn warm(&self) -> Result<(), PortError>;
 
-    /// The text spoken in `samples` (16 kHz mono), steered by `prompt`, as
-    /// phrases in order, loading the model on demand if it is not yet
-    /// resident. Each phrase's text is exactly what the model produced,
-    /// leading spaces included.
+    /// The text spoken in `samples` (16 kHz mono), steered by `hint`, loading
+    /// the model on demand if it is not yet resident. Timed models return
+    /// [`Transcription::Timed`] phrases in order (each phrase's text is
+    /// exactly what the model produced, leading spaces included); untimed
+    /// models return [`Transcription::Untimed`] without fabricating timestamps.
     ///
     /// # Errors
     ///
     /// The model cannot be loaded, the transcriber has been terminally
     /// unloaded, or the transcription fails.
-    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError>;
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError>;
 
-    /// The text spoken in `samples` (16 kHz mono), steered by `prompt`, using
+    /// The text spoken in `samples` (16 kHz mono), steered by `hint`, using
     /// only an already-resident model context without lazily loading one.
     ///
     /// # Errors
@@ -163,8 +198,8 @@ pub trait Transcriber {
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        prompt: Option<&str>,
-    ) -> Result<Vec<Phrase>, PortError>;
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError>;
 
     /// Reversibly frees the resident model context after any in-flight load or
     /// transcription finishes, completing context destruction before returning.

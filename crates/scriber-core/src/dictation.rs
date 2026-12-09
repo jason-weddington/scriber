@@ -40,11 +40,11 @@ use crate::learn;
 use crate::level::silence_profile;
 use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
 use crate::model::{Action, Download, Phase, Snapshot};
-use crate::ports::{Captured, Library, PortError, Ports};
+use crate::ports::{Captured, Library, PortError, Ports, TranscribeHint};
 use crate::settings;
 use crate::store;
 use crate::sync::lock;
-use crate::transcript::{is_silent, join, kept_text, trim_trailing_silence};
+use crate::transcript::{is_silent, join, kept_transcription, trim_trailing_silence};
 use crate::vocabulary::{self, VocabularyOrder};
 use serde::Serialize;
 
@@ -152,7 +152,7 @@ enum Work {
         session: u64,
         index: u32,
         samples: Vec<f32>,
-        prompt: Option<String>,
+        hint: TranscribeHint,
         loaded_only: bool,
     },
     /// Encode library entry `id`'s audio.wav as audio.m4a.
@@ -185,14 +185,14 @@ impl Job {
         session: u64,
         index: u32,
         samples: Vec<f32>,
-        prompt: Option<String>,
+        hint: TranscribeHint,
         loaded_only: bool,
     ) -> Self {
         Self(Work::Segment {
             session,
             index,
             samples,
-            prompt,
+            hint,
             loaded_only,
         })
     }
@@ -277,20 +277,20 @@ impl Job {
             Work::Segment { samples, .. } if is_silent(samples) => Ok(None),
             Work::Segment {
                 samples,
-                prompt,
+                hint,
                 loaded_only,
                 ..
             } => {
                 let heard_audio = trim_trailing_silence(samples);
-                let phrases = if *loaded_only {
-                    ports
-                        .transcriber
-                        .transcribe_loaded(heard_audio, prompt.as_deref())
+                let decoded = if *loaded_only {
+                    ports.transcriber.transcribe_loaded(heard_audio, hint)
                 } else {
-                    ports.transcriber.transcribe(heard_audio, prompt.as_deref())
+                    ports.transcriber.transcribe(heard_audio, hint)
                 };
-                phrases
-                    .map(|phrases| kept_text(heard_audio, &phrases).map(cleanup::Reply::new))
+                decoded
+                    .map(|transcription| {
+                        kept_transcription(heard_audio, &transcription).map(cleanup::Reply::new)
+                    })
                     .map_err(|e| e.to_string())
             }
             Work::Encode { id } => encode(id, ports).map(|()| None),
@@ -568,6 +568,7 @@ pub struct Dictation {
     prompt: Option<String>,
     prompt_user_terms: Vec<String>,
     prompt_app_terms: Vec<String>,
+    prompt_terms: Vec<String>,
     app_terms: Vec<AppTerm>,
     text: String,
     /// Whisper's joined transcript of the finished session, before cleanup, the shortcut glyphs and the learned spellings.
@@ -748,6 +749,34 @@ impl Dictation {
         self.lifecycle
     }
 
+    /// Rebuilds the cached Whisper prompt and untruncated decode vocabulary
+    /// from the current `vocabulary_order`, `app_terms` and `prompt_user_terms`.
+    fn cache_prompt(&mut self) {
+        self.prompt_terms = vocabulary::terms_with_app_ordered(
+            self.vocabulary_order,
+            &self.app_terms,
+            &self.prompt_user_terms,
+        );
+        self.prompt = Some(vocabulary::prompt_with_app_ordered(
+            self.vocabulary_order,
+            &self.app_terms,
+            &self.prompt_user_terms,
+        ));
+    }
+
+    /// Captures an owned [`TranscribeHint`] for one segment enqueue using the
+    /// cached Whisper prompt and decode vocabulary from the current prompt
+    /// generation, plus the embedder's current conversation turns.
+    fn transcribe_hint(&self, ports: &Ports<'_>) -> TranscribeHint {
+        let mut terms = self.prompt_terms.clone();
+        let _appended = append_context(&self.context, ports, &mut terms);
+        TranscribeHint {
+            terms,
+            prompt: self.prompt.clone(),
+            context: context::excerpt(&self.context, vocabulary::MAX_PROMPT_CHARS),
+        }
+    }
+
     /// Configures how `vocabulary.txt` and `learned.txt` are ordered in
     /// Whisper's prompt and AI cleanup's glossary. If a recovered failed
     /// session already built its prompt, it is rebuilt under `order`.
@@ -756,11 +785,7 @@ impl Dictation {
         self.vocabulary_order = order;
         if self.prompt.is_some() {
             self.prompt_user_terms = glossary(self.vocabulary_order, ports);
-            self.prompt = Some(vocabulary::prompt_with_app_ordered(
-                self.vocabulary_order,
-                &self.app_terms,
-                &self.prompt_user_terms,
-            ));
+            self.cache_prompt();
         }
         self
     }
@@ -841,11 +866,7 @@ impl Dictation {
                 .map(|i| (*i, Slot::Failed("interrupted".to_string())))
                 .collect();
             this.prompt_user_terms = glossary(this.vocabulary_order, ports);
-            this.prompt = Some(vocabulary::prompt_with_app_ordered(
-                this.vocabulary_order,
-                &[],
-                &this.prompt_user_terms,
-            ));
+            this.cache_prompt();
             this.phase = Phase::Failed;
             this.error = Some(format!(
                 "The last session was not transcribed. Retry to transcribe its {} recorded {}, or start a new session.",
@@ -969,11 +990,7 @@ impl Dictation {
         self.recorded_ms = 0;
         self.prompt_user_terms = glossary(self.vocabulary_order, ports);
         self.prompt_app_terms = self.app_terms.iter().map(|a| a.term.clone()).collect();
-        self.prompt = Some(vocabulary::prompt_with_app_ordered(
-            self.vocabulary_order,
-            &self.app_terms,
-            &self.prompt_user_terms,
-        ));
+        self.cache_prompt();
         self.text.clear();
         self.raw = None;
         self.error = None;
@@ -1128,11 +1145,7 @@ impl Dictation {
         self.start(Action::Record, Phase::Ready, ports)?;
         let written: Vec<String> = self.app_terms.iter().map(|a| a.term.clone()).collect();
         if written != self.prompt_app_terms {
-            self.prompt = Some(vocabulary::prompt_with_app_ordered(
-                self.vocabulary_order,
-                &self.app_terms,
-                &self.prompt_user_terms,
-            ));
+            self.cache_prompt();
             self.prompt_app_terms = written;
         }
         if let Some(lib) = ports.library
@@ -1208,7 +1221,7 @@ impl Dictation {
             self.session,
             index,
             samples,
-            self.prompt.clone(),
+            self.transcribe_hint(ports),
             self.lifecycle == ModelLifecycle::Managed,
         )
     }
@@ -1278,6 +1291,7 @@ impl Dictation {
         }
         self.notice = None;
         self.error = None;
+        let hint = self.transcribe_hint(ports);
         let loaded_only = self.lifecycle == ModelLifecycle::Managed;
         let mut jobs = Vec::new();
         for (index, slot) in &mut self.slots {
@@ -1292,7 +1306,7 @@ impl Dictation {
                         self.session,
                         *index,
                         samples,
-                        self.prompt.clone(),
+                        hint.clone(),
                         loaded_only,
                     ));
                 }

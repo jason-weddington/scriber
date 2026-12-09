@@ -5,7 +5,8 @@
 mod tests {
     use std::cell::RefCell;
 
-    use scriber_core::context::{MAX_TERMS, spoken_forms, terms};
+    use scriber_core::context::{MAX_TERMS, excerpt, spoken_forms, terms};
+    use scriber_core::vocabulary::MAX_PROMPT_CHARS;
 
     fn strings(turns: &[&str]) -> Vec<String> {
         turns.iter().map(|s| (*s).to_string()).collect()
@@ -599,5 +600,90 @@ mod tests {
                 "unrecognized spelling {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn excerpt_trims_skips_blanks_joins_with_lf_and_bounds_newest_unicode_suffix() {
+        assert_eq!(
+            excerpt(&[], MAX_PROMPT_CHARS),
+            None,
+            "no turns produce None"
+        );
+        assert_eq!(
+            excerpt(&strings(&["", "   ", "\t\r\n"]), MAX_PROMPT_CHARS),
+            None,
+            "blank turns produce None"
+        );
+        assert_eq!(
+            excerpt(&strings(&["hello"]), 0),
+            None,
+            "zero budget produces None"
+        );
+
+        assert_eq!(
+            excerpt(
+                &strings(&[
+                    "  first turn  ",
+                    "   ",
+                    "\t\n",
+                    "\r\nsecond turn\t",
+                    "  third turn  ",
+                ]),
+                MAX_PROMPT_CHARS,
+            ),
+            Some("first turn\nsecond turn\nthird turn".to_string()),
+            "trims turns, skips blanks, joins with LF in chronological order"
+        );
+
+        // Newest-first retention with chronological output:
+        // "oldest\nmiddle\nnewest" has 20 chars; "middle\nnewest" has 13 chars.
+        let three = strings(&["oldest", "middle", "newest"]);
+        assert_eq!(
+            excerpt(&three, 20),
+            Some("oldest\nmiddle\nnewest".to_string()),
+            "exact full length is kept"
+        );
+        assert_eq!(
+            excerpt(&three, 13),
+            Some("middle\nnewest".to_string()),
+            "newest suffix retains newer turns in chronological order"
+        );
+        assert_eq!(
+            excerpt(&three, 14),
+            Some("middle\nnewest".to_string()),
+            "leading LF at suffix cut is trimmed"
+        );
+        assert_eq!(
+            excerpt(&strings(&["prefix   newest"]), 8),
+            Some("newest".to_string()),
+            "leading whitespace at suffix cut inside a turn is trimmed"
+        );
+
+        // Oversized multi-byte Unicode turn counts Unicode scalar values, not bytes.
+        let emoji_prefix = "🎉".repeat(MAX_PROMPT_CHARS + 25);
+        let tail = "café";
+        let oversized = vec![format!("{emoji_prefix}{tail}")];
+        let got = excerpt(&oversized, MAX_PROMPT_CHARS).unwrap();
+        assert_eq!(
+            got.chars().count(),
+            MAX_PROMPT_CHARS,
+            "bounded by MAX_PROMPT_CHARS Unicode scalar values"
+        );
+        assert!(
+            got.len() > MAX_PROMPT_CHARS,
+            "byte length exceeds MAX_PROMPT_CHARS for multi-byte Unicode"
+        );
+        assert!(
+            got.ends_with(tail),
+            "retains the newest Unicode suffix verbatim"
+        );
+        assert_eq!(
+            got,
+            format!(
+                "{}{tail}",
+                "🎉".repeat(MAX_PROMPT_CHARS - tail.chars().count())
+            ),
+            "exact newest MAX_PROMPT_CHARS Unicode scalar values"
+        );
     }
 }

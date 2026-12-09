@@ -14,7 +14,8 @@ use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Cleaner, Clock, Downloader, Encoder, Engine, EngineConfig, Event, LexiconSource,
-    LocalTime, ModelSource, Phrase, PortError, StreamRecorder, Summarizer, Transcriber, Warmer,
+    LocalTime, ModelSource, Phrase, PortError, SpeechModel, StreamRecorder, Summarizer,
+    TranscribeHint, Transcriber, Transcription, Warmer,
 };
 use serde_json::Value;
 use tokio::io::{
@@ -63,7 +64,7 @@ impl FakeTranscriber {
 }
 
 impl FakeTranscriber {
-    fn decode(&self, samples: &[f32]) -> Result<Vec<Phrase>, PortError> {
+    fn decode(&self, samples: &[f32]) -> Result<Transcription, PortError> {
         self.heard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -75,17 +76,21 @@ impl FakeTranscriber {
             .pop_front();
         next.unwrap_or_else(|| Ok("hello from server".to_string()))
             .map(|text| {
-                vec![Phrase {
+                Transcription::Timed(vec![Phrase {
                     text,
                     start: 0,
                     end: samples.len(),
-                }]
+                }])
             })
             .map_err(PortError)
     }
 }
 
 impl Transcriber for FakeTranscriber {
+    fn active_model(&self) -> SpeechModel {
+        SpeechModel::WhisperLargeV3Turbo
+    }
+
     fn missing_model(&self) -> Option<String> {
         let path = self.model.as_ref()?;
         (!path.is_file()).then(|| path.display().to_string())
@@ -102,7 +107,11 @@ impl Transcriber for FakeTranscriber {
         })
     }
 
-    fn transcribe(&self, samples: &[f32], _prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        _hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         self.once
             .with(&mut || Ok(()), &mut |()| self.decode(samples))
     }
@@ -110,8 +119,8 @@ impl Transcriber for FakeTranscriber {
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        _prompt: Option<&str>,
-    ) -> Result<Vec<Phrase>, PortError> {
+        _hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         self.once.with_loaded(&mut |()| self.decode(samples))
     }
 

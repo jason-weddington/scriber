@@ -99,8 +99,9 @@ pub use scriber_core::model::{
 };
 pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
-    Recorder, Summarizer, Transcriber, fail,
+    Recorder, Summarizer, TranscribeHint, Transcriber, Transcription, fail,
 };
+pub use scriber_core::speech::SpeechModel;
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
 pub use warm::Warmer;
@@ -1684,8 +1685,8 @@ mod tests {
 
     use super::{
         Adapters, Captured, Cleaner, Clock, Downloader, Encoder, Engine, EngineConfig,
-        InputDevices, LevelSink, LexiconSource, LocalTime, ModelSource, Phrase, PortError,
-        Recorder, Summarizer, Transcriber, Warmer, fail,
+        InputDevices, LevelSink, LexiconSource, LocalTime, ModelSource, PortError, Recorder,
+        SpeechModel, Summarizer, TranscribeHint, Transcriber, Transcription, Warmer, fail,
     };
 
     struct StubAdapters;
@@ -1711,6 +1712,10 @@ mod tests {
     }
 
     impl Transcriber for StubAdapters {
+        fn active_model(&self) -> SpeechModel {
+            SpeechModel::WhisperLargeV3Turbo
+        }
+
         fn missing_model(&self) -> Option<String> {
             Some("missing".to_string())
         }
@@ -1726,17 +1731,17 @@ mod tests {
         fn transcribe(
             &self,
             _samples: &[f32],
-            _prompt: Option<&str>,
-        ) -> Result<Vec<Phrase>, PortError> {
-            Ok(Vec::new())
+            _hint: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Timed(Vec::new()))
         }
 
         fn transcribe_loaded(
             &self,
             _samples: &[f32],
-            _prompt: Option<&str>,
-        ) -> Result<Vec<Phrase>, PortError> {
-            Ok(Vec::new())
+            _hint: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Timed(Vec::new()))
         }
 
         fn release(&self) -> bool {
@@ -1821,11 +1826,20 @@ mod tests {
         assert!(stub.inputs().is_ok(), "stub recorder inputs");
         assert!(stub.stop().is_ok(), "stub recorder stop");
         assert!(stub.take_closed().is_empty(), "stub recorder take_closed");
+        assert_eq!(
+            stub.active_model(),
+            SpeechModel::WhisperLargeV3Turbo,
+            "stub transcriber active_model"
+        );
         assert!(!stub.is_loaded(), "stub transcriber is_loaded");
         assert!(Transcriber::warm(stub).is_ok(), "stub transcriber warm");
-        assert!(stub.transcribe(&[], None).is_ok(), "stub transcribe");
         assert!(
-            stub.transcribe_loaded(&[], None).is_ok(),
+            stub.transcribe(&[], &TranscribeHint::default()).is_ok(),
+            "stub transcribe"
+        );
+        assert!(
+            stub.transcribe_loaded(&[], &TranscribeHint::default())
+                .is_ok(),
             "stub transcribe_loaded"
         );
         assert!(!Transcriber::release(stub), "stub transcriber release");
@@ -1884,6 +1898,9 @@ mod tests {
     struct PresentStub;
 
     impl Transcriber for PresentStub {
+        fn active_model(&self) -> SpeechModel {
+            SpeechModel::WhisperLargeV3Turbo
+        }
         fn missing_model(&self) -> Option<String> {
             None
         }
@@ -1893,11 +1910,15 @@ mod tests {
         fn warm(&self) -> Result<(), PortError> {
             Ok(())
         }
-        fn transcribe(&self, _: &[f32], _: Option<&str>) -> Result<Vec<Phrase>, PortError> {
-            Ok(Vec::new())
+        fn transcribe(&self, _: &[f32], _: &TranscribeHint) -> Result<Transcription, PortError> {
+            Ok(Transcription::Timed(Vec::new()))
         }
-        fn transcribe_loaded(&self, _: &[f32], _: Option<&str>) -> Result<Vec<Phrase>, PortError> {
-            Ok(Vec::new())
+        fn transcribe_loaded(
+            &self,
+            _: &[f32],
+            _: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Timed(Vec::new()))
         }
         fn release(&self) -> bool {
             false
@@ -1924,14 +1945,23 @@ mod tests {
             "action emits event"
         );
 
+        assert_eq!(
+            PresentStub.active_model(),
+            SpeechModel::WhisperLargeV3Turbo,
+            "helper active_model"
+        );
         assert!(PresentStub.is_loaded(), "helper loaded");
         assert!(PresentStub.warm().is_ok(), "helper warm");
         assert!(
-            PresentStub.transcribe(&[], None).is_ok(),
+            PresentStub
+                .transcribe(&[], &TranscribeHint::default())
+                .is_ok(),
             "helper transcribe"
         );
         assert!(
-            PresentStub.transcribe_loaded(&[], None).is_ok(),
+            PresentStub
+                .transcribe_loaded(&[], &TranscribeHint::default())
+                .is_ok(),
             "helper transcribe_loaded"
         );
         assert!(!PresentStub.release(), "helper release");

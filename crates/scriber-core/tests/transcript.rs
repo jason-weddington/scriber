@@ -2,11 +2,11 @@
 
 #[cfg(test)]
 mod tests {
-    use scriber_core::ports::Phrase;
+    use scriber_core::ports::{Phrase, Transcription};
     use scriber_core::transcript::{
         HALLUCINATIONS, PHANTOM_BLEED, SAMPLES_PER_CENTISECOND, SEGMENT_SEPARATOR, SHORT_SEGMENT,
         SILENCE_RMS, SILENCE_WINDOW, TRAILING_PADDING, TRAILING_SILENCE_RMS, is_silent, join, keep,
-        kept_text, phantom, phrase_audio, samples_at, trim_trailing_silence,
+        kept_text, kept_transcription, phantom, phrase_audio, samples_at, trim_trailing_silence,
     };
 
     #[test]
@@ -869,6 +869,112 @@ mod tests {
             kept_text(&samples, &[first, mid, silent_last]),
             Some("Hello there. Yeah.".to_string()),
             "when both earlier bleed phrase and final phrase satisfy phantom, only the final phrase is dropped"
+        );
+    }
+
+    #[test]
+    fn kept_transcription_handles_untimed_directly_without_synthetic_spans() {
+        let short = loud(16_000);
+        let long = loud(SHORT_SEGMENT);
+        assert_eq!(
+            kept_transcription(&short, &Transcription::Untimed(String::new())),
+            None,
+            "empty untimed output is dropped"
+        );
+        assert_eq!(
+            kept_transcription(&short, &Transcription::Untimed("   \t\n ".to_string())),
+            None,
+            "whitespace-only untimed output is dropped"
+        );
+        assert_eq!(
+            kept_transcription(&short, &Transcription::Untimed("...".to_string())),
+            None,
+            "punctuation-only untimed output is dropped"
+        );
+        assert_eq!(
+            kept_transcription(&short, &Transcription::Untimed(" Thank you. ".to_string())),
+            None,
+            "short untimed hallucination is dropped by keep"
+        );
+        assert_eq!(
+            kept_transcription(&long, &Transcription::Untimed(" Thank you. ".to_string())),
+            Some("Thank you.".to_string()),
+            "long untimed text matching hallucination phrase is kept"
+        );
+        assert_eq!(
+            kept_transcription(
+                &short,
+                &Transcription::Untimed("  Hello world.  ".to_string())
+            ),
+            Some("Hello world.".to_string()),
+            "nonempty untimed text is trimmed and kept"
+        );
+
+        // Even over audio whose trailing region is silent, untimed output is
+        // passed directly to keep without fabricating phrase spans.
+        let silent_tail = audio_a();
+        assert_eq!(
+            kept_transcription(
+                &silent_tail,
+                &Transcription::Untimed("  Hello there. Okay. ".to_string()),
+            ),
+            Some("Hello there. Okay.".to_string()),
+            "untimed output is never passed through phrase-local phantom gates"
+        );
+        // Even on completely silent samples, kept_transcription delegates
+        // Untimed to keep(samples.len(), text) without fabricating a silent span.
+        assert_eq!(
+            kept_transcription(
+                &vec![0.0; 16_000],
+                &Transcription::Untimed("Hello.".to_string()),
+            ),
+            Some("Hello.".to_string()),
+            "untimed does not fabricate a silent phrase span"
+        );
+    }
+
+    #[test]
+    fn kept_transcription_applies_phrase_local_gates_to_timed() {
+        let silent_tail = audio_a();
+        assert_eq!(
+            kept_transcription(&silent_tail, &Transcription::Timed(Vec::new())),
+            None,
+            "empty timed phrases return None"
+        );
+        assert_eq!(
+            kept_transcription(
+                &silent_tail,
+                &Transcription::Timed(vec![hello(), p(" Thank you.", 320_000, 352_000)]),
+            ),
+            Some("Hello there.".to_string()),
+            "timed output drops a trailing phrase over silence"
+        );
+
+        let bleed = [
+            tone(318_400, 0.06),
+            tone(1_600, 0.06),
+            tone(1_600, 0.026),
+            tone(2_880, 0.003),
+        ]
+        .concat();
+        assert_eq!(
+            kept_transcription(
+                &bleed,
+                &Transcription::Timed(vec![
+                    p(" Hello there.", 0, 319_680),
+                    p(" Yeah.", 320_000, bleed.len()),
+                ]),
+            ),
+            Some("Hello there.".to_string()),
+            "timed output drops a trailing phrase matching boundary bleed"
+        );
+        assert_eq!(
+            kept_transcription(
+                &loud(16_000),
+                &Transcription::Timed(vec![p(" Hello there.", 0, 16_000)]),
+            ),
+            Some("Hello there.".to_string()),
+            "timed output keeps voiced phrases"
         );
     }
 }

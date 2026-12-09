@@ -13,7 +13,7 @@
 //! its start) and the nonempty clamped remainder after [`PHANTOM_BLEED`] is
 //! silent at [`SILENCE_RMS`] — before the short-segment rule runs.
 
-use crate::ports::Phrase;
+use crate::ports::{Phrase, Transcription};
 
 /// The silence test looks at windows of this many samples (100 ms).
 pub const SILENCE_WINDOW: usize = 1_600;
@@ -189,6 +189,19 @@ pub fn kept_text(samples: &[f32], phrases: &[Phrase]) -> Option<String> {
     };
     let text: String = kept.iter().map(|p| p.text.as_str()).collect();
     keep(samples.len(), &text)
+}
+
+/// The text worth keeping from `transcription`, the transcriber's reply to
+/// `samples` (the trimmed audio it was actually given). [`Transcription::Timed`]
+/// runs [`kept_text`] (including the last-phrase [`phantom`] and boundary-bleed
+/// gates); [`Transcription::Untimed`] calls [`keep`] directly with
+/// `samples.len()` without fabricating synthetic spans.
+#[must_use]
+pub fn kept_transcription(samples: &[f32], transcription: &Transcription) -> Option<String> {
+    match transcription {
+        Transcription::Timed(phrases) => kept_text(samples, phrases),
+        Transcription::Untimed(text) => keep(samples.len(), text),
+    }
 }
 
 /// Segment texts, in recording order, as one transcript.

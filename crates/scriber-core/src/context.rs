@@ -294,6 +294,24 @@ pub fn terms(turns: &[String], is_word: Option<&dyn Fn(&str) -> bool>, max: usiz
     terms
 }
 
+/// Bounded excerpt of recent conversation turns for typed speech hints: trims
+/// and skips blank turns, joins them with `\n` in chronological order, takes
+/// the newest suffix of at most `max_chars` Unicode scalar values, trims the
+/// resulting outer whitespace, and returns `None` if empty.
+#[must_use]
+pub fn excerpt(turns: &[String], max_chars: usize) -> Option<String> {
+    let joined = turns
+        .iter()
+        .map(|turn| turn.trim())
+        .filter(|turn| !turn.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let skip = joined.chars().count().saturating_sub(max_chars);
+    let tail: String = joined.chars().skip(skip).collect();
+    let trimmed = tail.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Whether `token` is dropped whatever its shape: a path, a host, a Windows
 /// path, a number, an id or hash, or something too long to be a term.
 fn discarded(token: &str) -> bool {

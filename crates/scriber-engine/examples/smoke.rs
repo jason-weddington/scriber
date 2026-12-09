@@ -1,7 +1,8 @@
 //! Real-model smoke check, never run by the gate: transcribes a 16 kHz mono
 //! WAV through the engine's Whisper adapter, warming it up first as the
-//! engine does at launch (trimming trailing silence and applying `kept_text` as
-//! the app does), and prints the text and how long each step took.
+//! engine does at launch (trimming trailing silence and applying
+//! `kept_transcription` as the app does), and prints the text and how long each
+//! step took.
 //! `scripts/smoke.sh` makes the WAV and runs this from the repo root:
 //!
 //! ```sh
@@ -13,10 +14,10 @@ use std::time::Instant;
 
 use scriber_core::audio::decode_wav;
 use scriber_core::transcript::{
-    is_silent, kept_text, phantom, phrase_audio, trim_trailing_silence,
+    is_silent, kept_transcription, phantom, phrase_audio, trim_trailing_silence,
 };
 use scriber_core::vocabulary::prompt;
-use scriber_engine::{Phrase, Transcriber, Whisper};
+use scriber_engine::{Phrase, TranscribeHint, Transcriber, Transcription, Whisper};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -40,14 +41,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(out, "warm-up (model load, as at launch): {load:.2?}")?;
 
     let first = Instant::now();
-    let heard = whisper.transcribe(trimmed, None)?;
+    let heard = whisper.transcribe(trimmed, &TranscribeHint::default())?;
     let first = first.elapsed();
     writeln!(
         out,
         "first transcription after the warm-up, no prompt: {first:.2?}"
     )?;
-    print_phrases(&mut out, trimmed, &heard)?;
-    writeln!(out, "text: {:?}", kept_text(trimmed, &heard))?;
+    print_transcription(&mut out, trimmed, &heard)?;
+    writeln!(out, "text: {:?}", kept_transcription(trimmed, &heard))?;
 
     let style = prompt("");
     let glossary = prompt("Scriber\ntalos\nagent-gtd");
@@ -57,14 +58,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     for (label, p) in runs {
         writeln!(out, "prompt: {p:?}")?;
+        let hint = TranscribeHint {
+            prompt: Some(p.clone()),
+            ..TranscribeHint::default()
+        };
         let start = Instant::now();
-        let again = whisper.transcribe(trimmed, Some(p.as_str()))?;
+        let again = whisper.transcribe(trimmed, &hint)?;
         let elapsed = start.elapsed();
         writeln!(out, "{label}: {elapsed:.2?}")?;
-        print_phrases(&mut out, trimmed, &again)?;
-        writeln!(out, "text: {:?}", kept_text(trimmed, &again))?;
+        print_transcription(&mut out, trimmed, &again)?;
+        writeln!(out, "text: {:?}", kept_transcription(trimmed, &again))?;
     }
     Ok(())
+}
+
+/// Prints a typed transcription: one line per timed phrase, or the raw untimed text.
+fn print_transcription(
+    out: &mut impl Write,
+    trimmed: &[f32],
+    transcription: &Transcription,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match transcription {
+        Transcription::Timed(phrases) => print_phrases(out, trimmed, phrases),
+        Transcription::Untimed(text) => {
+            writeln!(out, "[untimed] text={text:?}")?;
+            Ok(())
+        }
+    }
 }
 
 /// One line per phrase: its span in seconds, whether its own audio is

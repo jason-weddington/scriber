@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use scriber_core::ports::{Phrase, PortError, Transcriber, fail};
+use scriber_core::ports::{Phrase, PortError, TranscribeHint, Transcriber, Transcription, fail};
+use scriber_core::speech::SpeechModel;
 use scriber_core::sync::LoadOnce;
 use scriber_core::transcript::samples_at;
 use whisper_rs::{
@@ -152,6 +153,10 @@ impl Whisper {
 }
 
 impl Transcriber for Whisper {
+    fn active_model(&self) -> SpeechModel {
+        SpeechModel::WhisperLargeV3Turbo
+    }
+
     fn missing_model(&self) -> Option<String> {
         let path = self.source.resolve();
         (!path.is_file()).then(|| path.display().to_string())
@@ -165,18 +170,26 @@ impl Transcriber for Whisper {
         self.context.with(&mut || self.load(), &mut |_| Ok(()))
     }
 
-    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         self.context
-            .with(&mut || self.load(), &mut |m| decode(m, samples, prompt))
+            .with(&mut || self.load(), &mut |m| {
+                decode(m, samples, hint.prompt.as_deref())
+            })
+            .map(Transcription::Timed)
     }
 
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        prompt: Option<&str>,
-    ) -> Result<Vec<Phrase>, PortError> {
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         self.context
-            .with_loaded(&mut |m| decode(m, samples, prompt))
+            .with_loaded(&mut |m| decode(m, samples, hint.prompt.as_deref()))
+            .map(Transcription::Timed)
     }
 
     fn release(&self) -> bool {
@@ -305,11 +318,36 @@ pub fn vad_spans(
 mod tests {
     use std::path::PathBuf;
 
-    use scriber_core::ports::{PortError, Transcriber};
+    use scriber_core::ports::{PortError, TranscribeHint, Transcriber};
+    use scriber_core::speech::SpeechModel;
     use tempfile::TempDir;
     use whisper_rs::WhisperContextParameters;
 
     use super::{Whisper, context_params};
+
+    #[test]
+    fn active_model_is_fixed_whisper_without_loading_context() -> Result<(), PortError> {
+        let fixed = Whisper::new(PathBuf::from("/nonexistent/model.bin"));
+        let in_dir = Whisper::in_data_dir(PathBuf::from("/nonexistent/data"));
+        let gpu = Whisper::with_gpu_device(PathBuf::from("/nonexistent/model.bin"), 0)?;
+
+        for (label, adapter) in [
+            ("new", &fixed),
+            ("in_data_dir", &in_dir),
+            ("with_gpu_device", &gpu),
+        ] {
+            assert_eq!(
+                adapter.active_model(),
+                SpeechModel::WhisperLargeV3Turbo,
+                "{label}: fixed Whisper active_model identity"
+            );
+            assert!(
+                !adapter.is_loaded(),
+                "{label}: active_model does not load a Whisper context"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn with_gpu_device_rejects_negative_indices() {
@@ -401,7 +439,17 @@ mod tests {
         let dir = TempDir::new()?;
         let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
         let whisper = Whisper::in_data_dir(dir.path().to_path_buf());
+        let hint = TranscribeHint {
+            terms: vec!["Scriber".to_string()],
+            prompt: Some("Glossary: Scriber.".to_string()),
+            context: Some("recent turn".to_string()),
+        };
 
+        assert_eq!(
+            whisper.active_model(),
+            SpeechModel::WhisperLargeV3Turbo,
+            "active_model reports fixed Whisper identity while unloaded"
+        );
         assert_eq!(
             whisper.missing_model(),
             Some(model_path.display().to_string()),
@@ -413,7 +461,7 @@ mod tests {
             "release on an unloaded adapter returns false"
         );
         assert_eq!(
-            whisper.transcribe_loaded(&[0.5; 16], None),
+            whisper.transcribe_loaded(&[0.5; 16], &hint),
             Err(PortError::from(scriber_core::sync::NotLoaded)),
             "transcribe_loaded refuses an unloaded adapter without attempting to load"
         );
@@ -425,14 +473,24 @@ mod tests {
             None,
             "missing_model reports present file without touching context"
         );
+        assert_eq!(
+            whisper.active_model(),
+            SpeechModel::WhisperLargeV3Turbo,
+            "active_model reports fixed Whisper identity with file on disk"
+        );
         assert!(
             !whisper.is_loaded(),
-            "presence probe does not load the context"
+            "presence probe and active_model do not load the context"
         );
 
         assert!(
             !whisper.unload(),
             "unload on an unloaded adapter returns false and closes it"
+        );
+        assert_eq!(
+            whisper.active_model(),
+            SpeechModel::WhisperLargeV3Turbo,
+            "active_model remains fixed Whisper identity after unload"
         );
         assert!(!whisper.is_loaded(), "closed adapter stays unloaded");
         assert!(
@@ -440,7 +498,7 @@ mod tests {
             "release on a closed adapter returns false"
         );
         assert_eq!(
-            whisper.transcribe_loaded(&[0.5; 16], None),
+            whisper.transcribe_loaded(&[0.5; 16], &hint),
             Err(PortError::from(scriber_core::sync::Closed)),
             "transcribe_loaded reports Closed after unload"
         );
@@ -450,7 +508,7 @@ mod tests {
             "warm reports Closed after unload"
         );
         assert_eq!(
-            whisper.transcribe(&[0.5; 16], None),
+            whisper.transcribe(&[0.5; 16], &hint),
             Err(PortError::from(scriber_core::sync::Closed)),
             "transcribe reports Closed after unload"
         );

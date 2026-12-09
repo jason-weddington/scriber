@@ -12,8 +12,10 @@ use scriber_core::dictation::{Job, Outcome};
 use scriber_core::model::InputDevices;
 use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, JobQueue, Lexicon, Library,
-    LocalTime, Phrase, PortError, Ports, Recorder, Summarizer, Transcriber,
+    LocalTime, Phrase, PortError, Ports, Recorder, Summarizer, TranscribeHint, Transcriber,
+    Transcription,
 };
+use scriber_core::speech::SpeechModel;
 use scriber_core::store::{VOCABULARY, segment_index, segment_path};
 
 /// `n` samples of a loud square wave (RMS 0.5): never silent.
@@ -89,17 +91,21 @@ impl Recorder for FakeRecorder {
     }
 }
 
-/// A transcriber that answers from `phrases` first, then from `answers` as
-/// one phrase spanning the audio ("segment N" when both are empty), and
-/// records every call's sample count and prompt, warm-ups, initializer loads,
+/// A transcriber that answers from `transcriptions` first, then `phrases` as
+/// [`Transcription::Timed`], then `answers` as one timed phrase spanning the
+/// audio ("segment N" when all queues are empty), and records every call's
+/// sample count, prompt and full [`TranscribeHint`], warm-ups, initializer loads,
 /// loaded-only calls, residency, reversible releases and terminal close.
-#[derive(Default)]
 pub(crate) struct FakeTranscriber {
+    pub(crate) model: Cell<SpeechModel>,
     pub(crate) missing: RefCell<Option<String>>,
+    pub(crate) transcriptions: RefCell<VecDeque<Result<Transcription, String>>>,
     pub(crate) answers: RefCell<VecDeque<Result<String, String>>>,
     pub(crate) phrases: RefCell<VecDeque<Vec<Phrase>>>,
     pub(crate) calls: RefCell<Vec<(usize, Option<String>)>>,
+    pub(crate) hints: RefCell<Vec<TranscribeHint>>,
     pub(crate) loaded_calls: RefCell<Vec<(usize, Option<String>)>>,
+    pub(crate) loaded_hints: RefCell<Vec<TranscribeHint>>,
     pub(crate) warms: Cell<u32>,
     pub(crate) loads: Cell<u32>,
     pub(crate) loaded: Cell<bool>,
@@ -107,31 +113,60 @@ pub(crate) struct FakeTranscriber {
     pub(crate) warm_error: RefCell<Option<String>>,
 }
 
+impl Default for FakeTranscriber {
+    fn default() -> Self {
+        Self {
+            model: Cell::new(SpeechModel::WhisperLargeV3Turbo),
+            missing: RefCell::default(),
+            transcriptions: RefCell::default(),
+            answers: RefCell::default(),
+            phrases: RefCell::default(),
+            calls: RefCell::default(),
+            hints: RefCell::default(),
+            loaded_calls: RefCell::default(),
+            loaded_hints: RefCell::default(),
+            warms: Cell::default(),
+            loads: Cell::default(),
+            loaded: Cell::default(),
+            closed: Cell::default(),
+            warm_error: RefCell::default(),
+        }
+    }
+}
+
 impl FakeTranscriber {
-    fn decode(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn decode(&self, samples: &[f32], hint: &TranscribeHint) -> Result<Transcription, PortError> {
         let n = self.calls.borrow().len();
         self.calls
             .borrow_mut()
-            .push((samples.len(), prompt.map(str::to_string)));
+            .push((samples.len(), hint.prompt.clone()));
+        self.hints.borrow_mut().push(hint.clone());
+        if let Some(outcome) = self.transcriptions.borrow_mut().pop_front() {
+            return outcome.map_err(PortError);
+        }
         if let Some(phrases) = self.phrases.borrow_mut().pop_front() {
-            return Ok(phrases);
+            return Ok(Transcription::Timed(phrases));
         }
         self.answers
             .borrow_mut()
             .pop_front()
             .unwrap_or_else(|| Ok(format!(" segment {n} ")))
             .map(|text| {
-                vec![Phrase {
+                Transcription::Timed(vec![Phrase {
                     text,
                     start: 0,
                     end: samples.len(),
-                }]
+                }])
             })
             .map_err(PortError)
     }
 }
 
 impl Transcriber for FakeTranscriber {
+    fn active_model(&self) -> SpeechModel {
+        self.model.get()
+    }
+
     fn missing_model(&self) -> Option<String> {
         self.missing.borrow().clone()
     }
@@ -155,7 +190,11 @@ impl Transcriber for FakeTranscriber {
         Ok(())
     }
 
-    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Vec<Phrase>, PortError> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         if self.closed.get() {
             return Err(PortError::from(scriber_core::sync::Closed));
         }
@@ -163,14 +202,14 @@ impl Transcriber for FakeTranscriber {
             self.loads.set(self.loads.get().saturating_add(1));
             self.loaded.set(true);
         }
-        self.decode(samples, prompt)
+        self.decode(samples, hint)
     }
 
     fn transcribe_loaded(
         &self,
         samples: &[f32],
-        prompt: Option<&str>,
-    ) -> Result<Vec<Phrase>, PortError> {
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
         if self.closed.get() {
             return Err(PortError::from(scriber_core::sync::Closed));
         }
@@ -179,8 +218,9 @@ impl Transcriber for FakeTranscriber {
         }
         self.loaded_calls
             .borrow_mut()
-            .push((samples.len(), prompt.map(str::to_string)));
-        self.decode(samples, prompt)
+            .push((samples.len(), hint.prompt.clone()));
+        self.loaded_hints.borrow_mut().push(hint.clone());
+        self.decode(samples, hint)
     }
 
     fn release(&self) -> bool {
