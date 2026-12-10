@@ -100,13 +100,13 @@ pub const PROMPT: &str = concat!(
 );
 
 /// The user message for transcript `text` with glossary `terms`: the terms
-/// one per line (or `none`), then the transcript. The caller passes at most
-/// [`MAX_TERMS`] user terms, then 50 app terms, then at most
-/// [`crate::context::MAX_TERMS`] context terms. A case-insensitively matched
-/// app term with an explicit spoken form renders as `TERM (spoken: WORDS)`;
-/// otherwise any canonical symbol-prefixed term renders with its ordered
-/// [`crate::context::spoken_forms`] joined by ` or `; written terms are
-/// otherwise used as given.
+/// one per line (or `none`), then the transcript. Standalone sessions pass at
+/// most [`MAX_TERMS`] user terms plus at most [`crate::context::MAX_TERMS`]
+/// unseen context terms; ranked sessions pass at most [`MAX_TERMS`] merged
+/// entries. A case-insensitively matched app term with an explicit spoken form
+/// renders as `TERM (spoken: WORDS)`; otherwise any canonical symbol-prefixed
+/// term renders with its ordered [`crate::context::spoken_forms`] joined by
+/// ` or `; written terms are otherwise used as given.
 #[must_use]
 pub fn request(text: &str, terms: &[String], app_terms: &[AppTerm]) -> String {
     if terms.is_empty() {
@@ -583,6 +583,26 @@ pub fn accept_reply_with_lexicon(
     app_terms: &[AppTerm],
     lexicon: Option<&dyn Lexicon>,
 ) -> Result<(String, Vec<String>), Reject> {
+    accept_reply_with_exclusions(raw, reply, terms, app_terms, &[], lexicon)
+}
+
+/// [`accept_reply_with_lexicon`] with additional automatic-learning exclusions
+/// (for example, frozen explicit ranked spellings and aliases clipped from or
+/// overridden in the cleanup glossary) without widening [`filter`] or
+/// [`accept`].
+///
+/// # Errors
+///
+/// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
+/// breaking.
+pub(crate) fn accept_reply_with_exclusions(
+    raw: &str,
+    reply: &Reply,
+    terms: &[String],
+    app_terms: &[AppTerm],
+    extra_exclusions: &[String],
+    lexicon: Option<&dyn Lexicon>,
+) -> Result<(String, Vec<String>), Reject> {
     let filtered = filter(raw, reply, app_terms);
     let spelled = spelled(raw);
     let mut augmented = terms.to_vec();
@@ -598,6 +618,7 @@ pub fn accept_reply_with_lexicon(
     let clean = accept(raw, &filtered.transcript, &augmented)?;
     let mut excluded = terms.to_vec();
     excluded.extend(app_terms.iter().filter_map(|a| a.spoken.clone()));
+    excluded.extend(extra_exclusions.iter().cloned());
     Ok((
         clean,
         learned_terms_with_lexicon(raw, &filtered, &excluded, lexicon),

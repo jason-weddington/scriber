@@ -185,6 +185,20 @@ pub enum Timing {
     Untimed,
 }
 
+/// Per-model speech-recognition hint capability budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HintBudgets {
+    /// Maximum character length of a Whisper-style initial prompt, or `None`
+    /// when the model does not accept free-text initial prompts.
+    pub prompt_max_chars: Option<usize>,
+    /// Maximum number of structured vocabulary terms, or `None` when the model
+    /// does not accept structured vocabulary lists.
+    pub vocab_max_terms: Option<usize>,
+    /// Maximum character length of recent conversation context, or `None` when
+    /// the model does not accept conversation context.
+    pub context_max_chars: Option<usize>,
+}
+
 /// What hint inputs a speech model accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,6 +209,30 @@ pub enum HintSupport {
     VocabularyAndContext,
     /// Initial style-and-glossary prompt string.
     InitialPrompt,
+}
+
+impl HintSupport {
+    /// Capability budgets for this hint mode.
+    #[must_use]
+    pub const fn budgets(self) -> HintBudgets {
+        match self {
+            Self::InitialPrompt => HintBudgets {
+                prompt_max_chars: Some(crate::vocabulary::MAX_PROMPT_CHARS),
+                vocab_max_terms: None,
+                context_max_chars: None,
+            },
+            Self::Vocabulary => HintBudgets {
+                prompt_max_chars: None,
+                vocab_max_terms: Some(crate::cleanup::MAX_TERMS),
+                context_max_chars: None,
+            },
+            Self::VocabularyAndContext => HintBudgets {
+                prompt_max_chars: None,
+                vocab_max_terms: Some(crate::cleanup::MAX_TERMS),
+                context_max_chars: Some(crate::vocabulary::MAX_PROMPT_CHARS),
+            },
+        }
+    }
 }
 
 /// Plain-language qualitative Settings trade-off notes for a model.
@@ -251,6 +289,30 @@ impl SpeechModelSpec {
             bytes: self.bytes,
             sha256: self.sha256.clone(),
         }
+    }
+
+    /// Per-model speech hint capability budgets derived from [`Self::hints`].
+    #[must_use]
+    pub const fn hint_budgets(&self) -> HintBudgets {
+        self.hints.budgets()
+    }
+
+    /// Maximum character length of an initial prompt, or `None` when unsupported.
+    #[must_use]
+    pub const fn prompt_max_chars(&self) -> Option<usize> {
+        self.hint_budgets().prompt_max_chars
+    }
+
+    /// Maximum number of structured vocabulary terms, or `None` when unsupported.
+    #[must_use]
+    pub const fn vocab_max_terms(&self) -> Option<usize> {
+        self.hint_budgets().vocab_max_terms
+    }
+
+    /// Maximum character length of recent conversation context, or `None` when unsupported.
+    #[must_use]
+    pub const fn context_max_chars(&self) -> Option<usize> {
+        self.hint_budgets().context_max_chars
     }
 }
 

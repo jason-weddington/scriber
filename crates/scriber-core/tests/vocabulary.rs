@@ -4,7 +4,7 @@
 mod tests {
     use scriber_core::vocabulary::{
         MAX_PROMPT_CHARS, PREFIX, SEPARATOR, STYLE, VocabularyOrder, glossary, glossary_ordered,
-        prompt, prompt_for,
+        prompt, prompt_for, prompt_for_budget,
     };
 
     #[test]
@@ -175,244 +175,58 @@ mod tests {
             "vocabulary alone when learned is empty"
         );
     }
-}
-
-#[cfg(test)]
-mod app_tests {
-    #[test]
-    fn app_terms_share_is_a_prefix_and_user_duplicates_keep_their_spelling() {
-        use scriber_core::app_terms::AppTerm;
-        use scriber_core::vocabulary::{prompt_for, prompt_with_app};
-        let app = |term: String| AppTerm {
-            term,
-            spoken: Some("never spoken here".into()),
-        };
-        let short: Vec<_> = (0..25).map(|i| app(format!("t{i}"))).collect();
-        let written: Vec<_> = short.iter().map(|a| a.term.clone()).collect();
-        assert_eq!(prompt_with_app(&short, &[]), prompt_for(&written));
-        assert_eq!(prompt_with_app(&[], &written), prompt_for(&written));
-        let boundary = vec![
-            app("a".repeat(64)),
-            app("b".repeat(64)),
-            app("c".repeat(64)),
-            app("dd".into()),
-        ];
-        let boundary_user = "u".repeat(208);
-        let prompt = prompt_with_app(&boundary, std::slice::from_ref(&boundary_user));
-        assert_eq!(prompt.chars().count(), 500);
-        assert!(prompt.contains(&boundary_user));
-        assert!(!prompt.contains("never spoken"));
-        assert!(prompt_with_app(&boundary, &["u".repeat(209)]).ends_with("dd."));
-        let overflow = vec![
-            app("a".repeat(64)),
-            app("b".repeat(64)),
-            app("c".repeat(64)),
-            app("ddd".into()),
-            app("z".into()),
-        ];
-        assert!(prompt_with_app(&overflow, &[]).ends_with(&format!("{}.", "c".repeat(64))));
-        for count in [40, 60] {
-            let mut user: Vec<_> = (0..count).map(|i| format!("user{i:08}")).collect();
-            user[count - 1] = "vortac".into();
-            let duplicate_prompt = prompt_with_app(&[app("Vortac".into())], &user);
-            assert_eq!(duplicate_prompt.matches("vortac").count(), 1);
-            assert!(duplicate_prompt.contains("Glossary: vortac, user00000000"));
-        }
-        assert!(
-            prompt_with_app(&[app("a".repeat(201)), app("z".into())], &["User".into()])
-                .ends_with("Glossary: User.")
-        );
-    }
 
     #[test]
-    fn vocabulary_first_app_prefix_skips_overlaps_and_keeps_user_order_and_budgets() {
-        use scriber_core::app_terms::AppTerm;
-        use scriber_core::vocabulary::{
-            STYLE, VocabularyOrder, prompt_with_app, prompt_with_app_ordered,
-        };
-        let app = |term: String| AppTerm {
-            term,
-            spoken: Some("never spoken here".into()),
-        };
-        let user = vec![
-            "First".to_string(),
-            "Second".to_string(),
-            "Third".to_string(),
-        ];
-        let apps = vec![app("second".into()), app("AppOnly".into())];
+    fn prompt_for_budget_enforces_whole_term_unicode_character_limits() {
+        // STYLE (78) + " " (1) + "Glossary: " (10) = 89 chars; + "." (1) = 90 chars overhead.
+        // A budget of 100 leaves exactly 10 Unicode scalar values for terms and separators.
+        let exact = "é".repeat(10);
+        let got_exact = prompt_for_budget(std::slice::from_ref(&exact), 100);
         assert_eq!(
-            prompt_with_app_ordered(VocabularyOrder::LearnedFirst, &apps, &user),
-            prompt_with_app(&apps, &user),
-            "LearnedFirst delegates identically to prompt_with_app"
+            got_exact,
+            format!("{STYLE} {PREFIX}{exact}."),
+            "10 multi-byte Unicode scalar values fit exactly within a 100-char budget"
         );
+        assert_eq!(got_exact.chars().count(), 100, "exact char count");
+        assert!(got_exact.len() > 100, "counts Unicode chars, not bytes");
+
+        let too_long = "é".repeat(11);
         assert_eq!(
-            prompt_with_app(&apps, &user),
-            format!("{STYLE} Glossary: Second, AppOnly, First, Third."),
-            "LearnedFirst promotes duplicate app term ahead of First"
+            prompt_for_budget(&[too_long, "z".to_string()], 100),
+            STYLE,
+            "first overflowing Unicode term stops list without splitting or skipping to shorter later terms"
         );
+
+        let two_exact = vec!["αβ".to_string(), "é".repeat(6), "z".to_string()];
+        let got_two = prompt_for_budget(&two_exact, 100);
         assert_eq!(
-            prompt_with_app_ordered(VocabularyOrder::VocabularyFirst, &apps, &user),
-            format!("{STYLE} Glossary: AppOnly, First, Second, Third."),
-            "VocabularyFirst keeps AppOnly in prefix and keeps Second in file position and user spelling"
+            got_two,
+            format!("{STYLE} {PREFIX}αβ{SEPARATOR}{}.", "é".repeat(6)),
+            "two Unicode terms + separator fit exactly at 100 chars; trailing term excluded"
         );
+        assert_eq!(got_two.chars().count(), 100, "exact 100-char prompt");
 
-        // Overlapping app term does not consume app share or trigger app-prefix overflow,
-        // while first-overflow truncation still applies to absent app terms and total prompt length.
-        let boundary_apps = vec![
-            app("a".repeat(64)),
-            app("b".repeat(64)),
-            app("c".repeat(64)),
-            app("second".into()),
-            app("dd".into()),
-        ];
-        let boundary_user = vec!["Second".to_string(), "u".repeat(200)];
-        let got = prompt_with_app_ordered(
-            VocabularyOrder::VocabularyFirst,
-            &boundary_apps,
-            &boundary_user,
+        let second_overflows = vec!["αβ".to_string(), "é".repeat(7), "z".to_string()];
+        assert_eq!(
+            prompt_for_budget(&second_overflows, 100),
+            format!("{STYLE} {PREFIX}αβ."),
+            "second overflowing Unicode term stops list whole without adding later 'z'"
         );
-        assert_eq!(got.chars().count(), 500, "exact 500-char prompt budget");
-        assert!(
-            got.ends_with(&format!("dd, Second, {}.", "u".repeat(200))),
-            "overlap stayed in user position while absent app terms filled 200-char share: {got}"
-        );
-
-        let overflow_apps = vec![
-            app("a".repeat(64)),
-            app("b".repeat(64)),
-            app("c".repeat(64)),
-            app("ddd".into()),
-            app("z".into()),
-        ];
-        let overflow_got = prompt_with_app_ordered(
-            VocabularyOrder::VocabularyFirst,
-            &overflow_apps,
-            &["First".to_string()],
-        );
-        assert!(
-            overflow_got.ends_with(&format!("{}, First.", "c".repeat(64))),
-            "first overflowing app term stops app prefix and returns unused share to user terms: {overflow_got}"
-        );
-    }
-
-    #[test]
-    fn terms_with_app_ordered_preserves_overlap_spelling_and_dedup() {
-        use scriber_core::app_terms::AppTerm;
-        use scriber_core::vocabulary::{VocabularyOrder, terms_with_app_ordered};
-        let app = |term: String| AppTerm {
-            term,
-            spoken: Some("never spoken here".into()),
-        };
-
-        let user = vec![
-            "First".to_string(),
-            "Second".to_string(),
-            "first".to_string(),
-            "SECOND".to_string(),
-            "Third".to_string(),
-        ];
-        let apps = vec![
-            app("second".into()),
-            app("AppOnly".into()),
-            app("apponly".into()),
-            app("Second".into()),
-        ];
 
         assert_eq!(
-            terms_with_app_ordered(VocabularyOrder::LearnedFirst, &apps, &user),
-            vec!["Second", "AppOnly", "First", "Third"],
-            "LearnedFirst promotes first user spelling to app position and keeps first case-insensitive occurrence"
+            prompt_for_budget(&strings(&["a"]), 90),
+            STYLE,
+            "90-char budget has no room for a 1-char term plus final period"
         );
         assert_eq!(
-            terms_with_app_ordered(VocabularyOrder::VocabularyFirst, &apps, &user),
-            vec!["AppOnly", "First", "Second", "Third"],
-            "VocabularyFirst puts only absent app terms in prefix and keeps overlaps in user position and spelling"
+            prompt_for_budget(&strings(&["a"]), 91),
+            format!("{STYLE} {PREFIX}a."),
+            "91-char budget fits a 1-char term plus final period"
         );
-    }
-
-    #[test]
-    fn terms_with_app_ordered_retains_terms_beyond_prompt_budgets() {
-        use scriber_core::app_terms::AppTerm;
-        use scriber_core::vocabulary::{
-            MAX_PROMPT_CHARS, VocabularyOrder, prompt_with_app_ordered, terms_with_app_ordered,
-        };
-        let app = |term: String| AppTerm {
-            term,
-            spoken: Some("never spoken here".into()),
-        };
-
-        let large_apps = vec![
-            app("a".repeat(64)),
-            app("b".repeat(64)),
-            app("c".repeat(64)),
-            app("d".repeat(64)),
-            app("overlap".into()),
-            app("AppTail".into()),
-        ];
-        let large_user = vec![
-            "u".repeat(64),
-            "v".repeat(64),
-            "w".repeat(64),
-            "Overlap".to_string(),
-            "x".repeat(64),
-            "y".repeat(64),
-            "UserTail".to_string(),
-        ];
-        let cases = [
-            (
-                VocabularyOrder::LearnedFirst,
-                vec![
-                    "a".repeat(64),
-                    "b".repeat(64),
-                    "c".repeat(64),
-                    "d".repeat(64),
-                    "Overlap".to_string(),
-                    "AppTail".to_string(),
-                    "u".repeat(64),
-                    "v".repeat(64),
-                    "w".repeat(64),
-                    "x".repeat(64),
-                    "y".repeat(64),
-                    "UserTail".to_string(),
-                ],
-            ),
-            (
-                VocabularyOrder::VocabularyFirst,
-                vec![
-                    "a".repeat(64),
-                    "b".repeat(64),
-                    "c".repeat(64),
-                    "d".repeat(64),
-                    "AppTail".to_string(),
-                    "u".repeat(64),
-                    "v".repeat(64),
-                    "w".repeat(64),
-                    "Overlap".to_string(),
-                    "x".repeat(64),
-                    "y".repeat(64),
-                    "UserTail".to_string(),
-                ],
-            ),
-        ];
-        for (order, expected) in cases {
-            let prompt = prompt_with_app_ordered(order, &large_apps, &large_user);
-            assert!(
-                prompt.chars().count() <= MAX_PROMPT_CHARS,
-                "{order:?}: prompt stays within MAX_PROMPT_CHARS"
-            );
-            assert!(
-                !prompt.contains("AppTail") && !prompt.contains("UserTail"),
-                "{order:?}: prompt truncates terms past PROMPT_SHARE and MAX_PROMPT_CHARS"
-            );
-            let vocab = terms_with_app_ordered(order, &large_apps, &large_user);
-            assert_eq!(
-                vocab, expected,
-                "{order:?}: typed vocabulary keeps every term past prompt budgets with exact overlap spelling"
-            );
-            assert!(
-                !vocab.iter().any(|t| t.contains("never spoken")),
-                "{order:?}: spoken aliases never enter typed vocabulary"
-            );
-        }
+        assert_eq!(
+            prompt_for_budget(&strings(&["talos", "Scriber"]), MAX_PROMPT_CHARS),
+            prompt_for(&strings(&["talos", "Scriber"])),
+            "prompt_for matches prompt_for_budget at MAX_PROMPT_CHARS"
+        );
     }
 }

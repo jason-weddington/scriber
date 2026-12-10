@@ -90,7 +90,8 @@ pub use ollama::{
     RELEASE_TIMEOUT, SUMMARY_TIMEOUT, SYSTEM_PROMPT, TAGS_TIMEOUT, WARM_TIMEOUT, installed_models,
     installed_models_with_auth,
 };
-pub use scriber_core::app_terms::AppTerm;
+pub use scriber_core::app_terms::{AppTerm, RankedTerm};
+pub use scriber_core::context;
 pub use scriber_core::dictation::{DictationError, ModelLifecycle};
 pub use scriber_core::download::Source;
 pub use scriber_core::menubar;
@@ -1336,15 +1337,38 @@ impl Engine {
         self.act(Action::Discard, "")
     }
 
-    /// Replaces priority-ordered embedder terms; legal in every phase, even after shutdown.
-    /// Changes no revision, emits no event and writes no files or logs.
-    pub fn set_terms(&self, terms: Vec<AppTerm>) {
-        lock(&self.0.session).dictation.set_terms(terms);
+    /// Replaces priority-ordered embedder-ranked vocabulary entries; legal in
+    /// every phase, even after [`Self::shutdown`]. Changes no revision, emits
+    /// no [`Event::State`] and writes no files or logs. Passing an empty list
+    /// activates an empty ranked override that omits the user glossary; call
+    /// [`Self::clear_ranked_terms`] to restore standalone Scriber's default
+    /// glossary policy.
+    pub fn set_ranked_terms(&self, terms: Vec<RankedTerm>) {
+        lock(&self.0.session).dictation.set_ranked_terms(terms);
     }
 
-    /// Forgets embedder terms without changing session state.
-    pub fn clear_terms(&self) {
-        lock(&self.0.session).dictation.clear_terms();
+    /// Clears the embedder-ranked vocabulary override, restoring standalone
+    /// Scriber's default glossary policy without changing session state,
+    /// revision, events, files or logs. Legal in every phase, even after
+    /// [`Self::shutdown`].
+    pub fn clear_ranked_terms(&self) {
+        lock(&self.0.session).dictation.clear_ranked_terms();
+    }
+
+    /// Extracts up to `max` conversation jargon terms from `turns` using the
+    /// ordinary-word dictionary resolved once when this engine was opened
+    /// (`EngineConfig::lexicon`). Takes no session lock and works in every
+    /// phase, including after [`Self::shutdown`].
+    #[must_use]
+    pub fn extract_terms(&self, turns: &[String], max: usize) -> Vec<String> {
+        use scriber_core::ports::Lexicon as _;
+        match &self.0.lexicon {
+            Some(words) => {
+                let is_word = |word: &str| words.is_word(word);
+                context::terms(turns, Some(&is_word), max)
+            }
+            None => context::terms(turns, None, max),
+        }
     }
 
     /// Replaces the embedder's conversation turns with `turns`, oldest first

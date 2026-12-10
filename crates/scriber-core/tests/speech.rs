@@ -9,8 +9,9 @@ mod tests {
     use scriber_core::download::Source;
     use scriber_core::ports::Files as _;
     use scriber_core::speech::{
-        Backend, HintSupport, LanguageSupport, SelectionContext, SpeechModel, SpeechModelSpec,
-        SpeechModelsInfo, Timing, TradeoffNotes, about_credits, catalog, select_model,
+        Backend, HintBudgets, HintSupport, LanguageSupport, SelectionContext, SpeechModel,
+        SpeechModelSpec, SpeechModelsInfo, Timing, TradeoffNotes, about_credits, catalog,
+        select_model,
     };
     use scriber_core::store::model_path_for;
 
@@ -541,5 +542,46 @@ mod tests {
             icons_line.contains("Fonticons") && icons_line.contains("CC-BY-4.0"),
             "icons line carries Fonticons and CC-BY-4.0"
         );
+    }
+
+    #[test]
+    fn model_specs_declare_exact_hint_budgets() {
+        let cases = [
+            (
+                SpeechModel::WhisperLargeV3Turbo,
+                HintSupport::InitialPrompt,
+                (Some(500), None, None),
+            ),
+            (
+                SpeechModel::ParakeetTdt06bV3,
+                HintSupport::Vocabulary,
+                (None, Some(200), None),
+            ),
+            (
+                SpeechModel::Qwen3Asr17b,
+                HintSupport::VocabularyAndContext,
+                (None, Some(200), Some(500)),
+            ),
+        ];
+        for (model, support, (prompt_max, vocab_max, context_max)) in cases {
+            let spec = model.spec();
+            let expected = HintBudgets {
+                prompt_max_chars: prompt_max,
+                vocab_max_terms: vocab_max,
+                context_max_chars: context_max,
+            };
+            assert_eq!(spec.hints, support, "{model}: hint support");
+            assert_eq!(spec.hints.budgets(), expected, "{model}: support budgets");
+            assert_eq!(spec.hint_budgets(), expected, "{model}: spec budgets");
+            assert_eq!(
+                (
+                    spec.prompt_max_chars(),
+                    spec.vocab_max_terms(),
+                    spec.context_max_chars(),
+                ),
+                (prompt_max, vocab_max, context_max),
+                "{model}: exact budget tuple"
+            );
+        }
     }
 }

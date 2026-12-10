@@ -46,16 +46,22 @@ pub struct Phrase {
     pub end: usize,
 }
 
-/// Speech-recognition hints captured once when a segment is queued.
+/// Speech-recognition hints captured once when a segment is queued, with each
+/// field populated and truncated according to the active model's
+/// [`crate::speech::HintBudgets`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranscribeHint {
-    /// Priority-ordered, case-insensitively deduplicated terms (app terms,
-    /// user glossary/learned terms and extracted conversation jargon).
+    /// Priority-ordered, case-insensitively deduplicated vocabulary terms,
+    /// truncated to the active model's `vocab_max_terms` budget (empty when
+    /// the active model does not accept structured vocabulary hints).
     pub terms: Vec<String>,
-    /// Optional Whisper initial prompt (style sentence plus budgeted glossary).
+    /// Optional initial style-and-glossary prompt formatted within the active
+    /// model's `prompt_max_chars` budget (`None` when the active model does
+    /// not accept free-text initial prompts).
     pub prompt: Option<String>,
-    /// Optional bounded excerpt of recent conversation turns, without Whisper's
-    /// style sentence.
+    /// Optional bounded excerpt of recent conversation turns within the active
+    /// model's `context_max_chars` budget, without Whisper's style sentence
+    /// (`None` when unsupported or when no non-blank turns were supplied).
     pub context: Option<String>,
 }
 

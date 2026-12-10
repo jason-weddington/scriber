@@ -4191,57 +4191,66 @@ mod tests {
     }
 
     #[test]
-    fn app_terms_survive_new_and_discard_and_only_setters_replace_them() {
-        use scriber_engine::AppTerm;
+    fn ranked_terms_survive_new_and_discard_and_distinguish_set_empty_from_clear() {
+        use scriber_engine::{AppTerm, RankedTerm};
         let dir = TempDir::new().unwrap();
         write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(&dir, "vocabulary.txt", b"UserVocab\n");
         let fakes = cleaning(Ok("hello world"));
         let (engine, _rx) = fakes.open(library_config(&dir));
-        let app = || {
-            vec![AppTerm {
-                term: "tightbeam-lead".into(),
-                spoken: Some("tightbeam lead".into()),
-            }]
+        let ranked = || {
+            vec![
+                RankedTerm::Term(AppTerm {
+                    term: "tightbeam-lead".into(),
+                    spoken: Some("tightbeam lead".into()),
+                }),
+                RankedTerm::UserVocabulary,
+            ]
         };
-        engine.set_terms(app());
+        engine.set_ranked_terms(ranked());
         let _new = engine.act(Action::New, "").unwrap();
         let _discarded = engine.discard().unwrap();
         let _recording1 = engine.record().unwrap();
         assert_eq!(engine.stop_and_wait(PATIENCE).unwrap(), "hello world");
-        assert!(
-            fakes.cleaner.requests.lock().unwrap()[0]
-                .starts_with("Glossary:\ntightbeam-lead (spoken: tightbeam lead)\n\nTranscript:\n")
-        );
-        engine.set_terms(vec![]);
+        assert!(fakes.cleaner.requests.lock().unwrap()[0].starts_with(
+            "Glossary:\ntightbeam-lead (spoken: tightbeam lead)\nUserVocab\n\nTranscript:\n"
+        ));
+        // set_ranked_terms(vec![]) is an active empty override that omits the user glossary.
+        engine.set_ranked_terms(vec![]);
         let _recording2 = engine.record().unwrap();
         let _text1 = engine.stop_and_wait(PATIENCE).unwrap();
         assert!(
             fakes.cleaner.requests.lock().unwrap()[1]
                 .starts_with("Glossary: none\n\nTranscript:\n")
         );
-        engine.set_terms(app());
-        engine.clear_terms();
+        // clear_ranked_terms() restores standalone Scriber's default glossary policy.
+        engine.set_ranked_terms(ranked());
+        engine.clear_ranked_terms();
         let _recording3 = engine.record().unwrap();
         let _text2 = engine.stop_and_wait(PATIENCE).unwrap();
         assert!(
             fakes.cleaner.requests.lock().unwrap()[2]
-                .starts_with("Glossary: none\n\nTranscript:\n")
+                .starts_with("Glossary:\nUserVocab\n\nTranscript:\n")
         );
     }
 
     #[test]
     fn app_setters_after_shutdown_change_no_snapshot_files_or_events() {
-        use scriber_engine::AppTerm;
+        use scriber_engine::{AppTerm, RankedTerm};
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::default();
         let (engine, rx) = fakes.open(config(&dir));
         let _warm = until(&rx, |_| true).unwrap();
         let before_shutdown = engine.state();
-        engine.set_terms(vec![AppTerm {
-            term: "Before".into(),
-            spoken: None,
-        }]);
-        engine.clear_terms();
+        engine.set_ranked_terms(vec![
+            RankedTerm::Term(AppTerm {
+                term: "Before".into(),
+                spoken: None,
+            }),
+            RankedTerm::UserVocabulary,
+        ]);
+        engine.set_ranked_terms(vec![]);
+        engine.clear_ranked_terms();
         assert_eq!(engine.state(), before_shutdown);
         assert!(rx.try_recv().is_err());
         let _report = engine.shutdown();
@@ -4250,12 +4259,14 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect::<std::collections::BTreeSet<_>>();
-        engine.set_terms(vec![AppTerm {
+        engine.set_ranked_terms(vec![RankedTerm::Term(AppTerm {
             term: "Zed".into(),
             spoken: None,
-        }]);
+        })]);
         assert_eq!(engine.state(), before);
-        engine.clear_terms();
+        engine.set_ranked_terms(vec![]);
+        assert_eq!(engine.state(), before);
+        engine.clear_ranked_terms();
         assert_eq!(engine.state(), before);
         assert_eq!(
             std::fs::read_dir(dir.path())
@@ -4265,6 +4276,116 @@ mod tests {
             files
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn extract_terms_matches_reexported_context_terms_for_configured_and_absent_lexicons() {
+        use scriber_core::ports::Lexicon as _;
+        use scriber_engine::{LexiconSource, WordList, context};
+
+        assert_eq!(context::MAX_TERMS, 30, "re-exported context::MAX_TERMS");
+        assert_eq!(
+            context::spoken_forms("--release"),
+            vec![
+                "dash dash release".to_string(),
+                "double dash release".to_string()
+            ],
+            "re-exported context::spoken_forms"
+        );
+
+        let turns = vec![
+            "please inspect yukara and StreamRecorder and vortacbox and --release".to_string(),
+        ];
+
+        // Bundled SCOWL lexicon: ordinary words filtered out; unknown words & shapes kept; max respected.
+        let bundled_dir = TempDir::new().unwrap();
+        let bundled_fakes = Fakes::default();
+        let (bundled_engine, _bundled_rx) = bundled_fakes.open(EngineConfig {
+            lexicon: LexiconSource::Bundled,
+            ..config(&bundled_dir)
+        });
+        let bundled_words = WordList::bundled();
+        let bundled_is_word = |w: &str| bundled_words.is_word(w);
+        for max in [0, 2, 10] {
+            assert_eq!(
+                bundled_engine.extract_terms(&turns, max),
+                context::terms(&turns, Some(&bundled_is_word), max),
+                "Bundled lexicon extract_terms matches context::terms for max={max}"
+            );
+        }
+        assert!(
+            bundled_engine
+                .extract_terms(&turns, 10)
+                .contains(&"yukara".to_string())
+                && !bundled_engine
+                    .extract_terms(&turns, 10)
+                    .contains(&"please".to_string()),
+            "Bundled lexicon keeps unknown jargon and excludes ordinary English words"
+        );
+        let _bundled_report = bundled_engine.shutdown();
+        assert_eq!(
+            bundled_engine.extract_terms(&turns, 10),
+            context::terms(&turns, Some(&bundled_is_word), 10),
+            "extract_terms keeps working after shutdown"
+        );
+
+        // File lexicon: resolved once at open; later edits or deletion do not change extraction.
+        let file_dir = TempDir::new().unwrap();
+        let dict_path = file_dir.path().join("custom.dict");
+        std::fs::write(&dict_path, b"yukara\nplease\n").unwrap();
+        let initial_words = WordList::load(&dict_path).unwrap();
+        let initial_is_word = |w: &str| initial_words.is_word(w);
+        let file_fakes = Fakes::default();
+        let (file_engine, _file_rx) = file_fakes.open(EngineConfig {
+            lexicon: LexiconSource::File(dict_path.clone()),
+            ..config(&file_dir)
+        });
+        // Overwrite and remove the dictionary file after open.
+        std::fs::write(&dict_path, b"vortacbox\ninspect\n").unwrap();
+        assert_eq!(
+            file_engine.extract_terms(&turns, 10),
+            context::terms(&turns, Some(&initial_is_word), 10),
+            "file mutation after open does not alter resolved lexicon"
+        );
+        std::fs::remove_file(&dict_path).unwrap();
+        for max in [0, 1, 3, 10] {
+            assert_eq!(
+                file_engine.extract_terms(&turns, max),
+                context::terms(&turns, Some(&initial_is_word), max),
+                "file removal after open does not alter resolved lexicon for max={max}"
+            );
+        }
+        let _file_report = file_engine.shutdown();
+
+        // Absent lexicons (LexiconSource::None and missing file): matches context::terms(..., None, max).
+        for source in [
+            LexiconSource::None,
+            LexiconSource::File(file_dir.path().join("does-not-exist.dict")),
+        ] {
+            let none_dir = TempDir::new().unwrap();
+            let none_fakes = Fakes::default();
+            let (none_engine, _none_rx) = none_fakes.open(EngineConfig {
+                lexicon: source.clone(),
+                ..config(&none_dir)
+            });
+            for max in [0, 1, 10] {
+                assert_eq!(
+                    none_engine.extract_terms(&turns, max),
+                    context::terms(&turns, None, max),
+                    "{source:?}: absent lexicon extract_terms matches context::terms(_, None, {max})"
+                );
+            }
+            assert!(
+                !none_engine
+                    .extract_terms(&turns, 10)
+                    .contains(&"yukara".to_string())
+                    && none_engine
+                        .extract_terms(&turns, 10)
+                        .contains(&"StreamRecorder".to_string()),
+                "{source:?}: ordinary-word rule is off while shape rules still extract"
+            );
+            let _none_report = none_engine.shutdown();
+        }
     }
 
     fn managed_config(dir: &TempDir) -> EngineConfig {

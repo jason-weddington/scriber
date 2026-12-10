@@ -6,6 +6,7 @@ mod common;
 mod tests {
     use std::fmt::Write as _;
 
+    use scriber_core::app_terms::RankedTerm;
     use scriber_core::audio::{decode_wav, encode_wav};
     use scriber_core::dictation::{
         COPIED, Dictation, DictationError, Job, NOTHING_HEARD, input_fallback, model_missing,
@@ -2545,19 +2546,13 @@ mod tests {
         let hints = w.transcriber.hints.borrow();
         let hint = hints.first().unwrap();
         assert_eq!(
-            hint.prompt.as_deref(),
-            Some(format!("{STYLE} Glossary: tightbeam, Rust.").as_str()),
-            "typed hint prompt stays the user's glossary alone"
-        );
-        assert_eq!(
-            hint.terms,
-            strings(&["tightbeam", "Rust", "StreamRecorder"]),
-            "typed hint terms append unseen context jargon after user glossary"
-        );
-        assert_eq!(
-            hint.context.as_deref(),
-            Some("Use StreamRecorder"),
-            "typed hint context carries the bounded turn excerpt"
+            hint,
+            &TranscribeHint {
+                terms: Vec::new(),
+                prompt: Some(format!("{STYLE} Glossary: tightbeam, Rust.")),
+                context: None,
+            },
+            "Whisper consumes prompt only on the default path, leaving terms empty and context absent"
         );
     }
 
@@ -3526,7 +3521,7 @@ mod tests {
     }
 
     #[test]
-    fn vocabulary_first_preserves_order_with_overlapping_app_terms_and_cleanup_truncation() {
+    fn vocabulary_first_preserves_order_with_ranked_splicing_and_cleanup() {
         let w = World::default();
         cleanup_on(&w);
         w.files.write(LEARNED, b"tightbeam\nonlylearned\n").unwrap();
@@ -3534,17 +3529,14 @@ mod tests {
             .set_vocabulary(Some("FirstVocab\nSecondVocab\nTightBeam\n"));
         let p = w.library_cleaner_ports();
         let mut d = idle(&w).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
-        d.set_terms(vec![
-            app("secondvocab", Some("second vocab")),
-            app("AppOnly", Some("app only")),
+        d.set_ranked_terms(vec![
+            ranked("AppFirst", Some("app first")),
+            RankedTerm::UserVocabulary,
+            ranked("secondvocab", Some("second vocab")),
+            ranked("AppTail", None),
         ]);
         d.set_context(strings(&["Use StreamRecorder now"]));
         d.new_session(&p).unwrap();
-        // Record-time app refresh must also keep VocabularyFirst order.
-        d.set_terms(vec![
-            app("secondvocab", Some("second vocab")),
-            app("AppRefreshed", None),
-        ]);
         d.record(&p).unwrap();
         let segment = d.pause(&p).unwrap().unwrap();
         assert!(d.done(&p).unwrap().is_none(), "paused");
@@ -3560,11 +3552,11 @@ mod tests {
             prompt.as_deref(),
             Some(
                 format!(
-                    "{STYLE} Glossary: AppRefreshed, FirstVocab, SecondVocab, TightBeam, onlylearned."
+                    "{STYLE} Glossary: AppFirst, FirstVocab, SecondVocab, TightBeam, onlylearned, AppTail."
                 )
                 .as_str()
             ),
-            "fresh Whisper prompt preserves file order even when second vocab term is in app terms"
+            "ranked Whisper prompt splices live VocabularyFirst glossary at marker and deduplicates first-wins"
         );
         let job = w.queue.jobs.borrow_mut().pop().unwrap();
         let _outcome = w.run_with(&job, &p);
@@ -3573,14 +3565,14 @@ mod tests {
         assert_eq!(
             request,
             &format!(
-                "Glossary:\nFirstVocab\nSecondVocab\nTightBeam\nonlylearned\nAppRefreshed\nStreamRecorder\n\nTranscript:\n{CLAWED}"
+                "Glossary:\nAppFirst (spoken: app first)\nFirstVocab\nSecondVocab\nTightBeam\nonlylearned\nAppTail\n\nTranscript:\n{CLAWED}"
             ),
-            "cleanup request keeps VocabularyFirst user terms before appended app and context terms"
+            "ranked cleanup keeps exact spliced VocabularyFirst order, omits overridden spoken alias, and skips unranked context extraction"
         );
     }
 
     #[test]
-    fn vocabulary_first_cleanup_truncates_to_200_ordered_user_terms_before_app_and_context() {
+    fn vocabulary_first_standalone_cleanup_truncates_to_200_ordered_user_terms_before_context() {
         let w = World::default();
         cleanup_on(&w);
         let mut vocab = String::new();
@@ -3593,7 +3585,8 @@ mod tests {
             .unwrap();
         let p = w.library_cleaner_ports();
         let mut d = idle(&w).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
-        d.set_terms(vec![app("AppTail", None)]);
+        d.set_ranked_terms(vec![ranked("TemporaryOverride", None)]);
+        d.clear_ranked_terms();
         d.set_context(strings(&["Check StreamRecorder"]));
         d.new_session(&p).unwrap();
         d.record(&p).unwrap();
@@ -3616,7 +3609,11 @@ mod tests {
             .next()
             .unwrap();
         let lines: Vec<&str> = glossary_block.lines().collect();
-        assert_eq!(lines.len(), 202, "200 user + 1 app + 1 context");
+        assert_eq!(
+            lines.len(),
+            201,
+            "200 user + 1 context after clear_ranked_terms"
+        );
         assert_eq!(lines[0], "vocab001", "first vocab term");
         assert_eq!(lines[198], "vocab199", "199th vocab term");
         assert_eq!(lines[199], "learnedKept", "200th user slot goes to learned");
@@ -3624,10 +3621,9 @@ mod tests {
             !lines.contains(&"learnedDropped"),
             "201st user term truncated"
         );
-        assert_eq!(lines[200], "AppTail", "app term follows 200 user terms");
         assert_eq!(
-            lines[201], "StreamRecorder",
-            "context term follows app terms"
+            lines[200], "StreamRecorder",
+            "standalone context term follows 200 user terms"
         );
     }
 
@@ -3636,7 +3632,7 @@ mod tests {
         let w = World::default();
         w.files.write(LEARNED, b"tightbeam\nonlylearned\n").unwrap();
         w.files.set_vocabulary(Some("Rust\nTightBeam\n"));
-        // Idle recovery has no cached prompt, so with_vocabulary_order does not read glossary files.
+        // Idle recovery has no default glossary snapshot, so with_vocabulary_order does not read glossary files.
         let p = w.ports();
         let idle_session = Dictation::recover(&p);
         w.files.reads.borrow_mut().clear();
@@ -3644,11 +3640,11 @@ mod tests {
             idle_session.with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
         assert!(
             w.files.reads.borrow().is_empty(),
-            "idle session without cached prompt skips rebuilding glossary: {:?}",
+            "idle session without glossary snapshot skips rebuilding glossary: {:?}",
             w.files.reads.borrow()
         );
 
-        // Recovered failed session rebuilds cached prompt and prompt_user_terms on with_vocabulary_order.
+        // Recovered failed session rebuilds its default glossary snapshot on with_vocabulary_order.
         w.files.put_segment(0, encode_wav(&speech(16_000)));
         let mut d =
             Dictation::recover(&p).with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p);
@@ -3661,7 +3657,7 @@ mod tests {
             "recovered Retry prompt uses VocabularyFirst"
         );
 
-        // Rebuilding a Ready session via with_vocabulary_order updates prompt_user_terms for record-time refresh.
+        // Rebuilding a Ready session via with_vocabulary_order updates the default glossary snapshot.
         let w2 = World::default();
         w2.files.write(LEARNED, b"tightbeam\n").unwrap();
         w2.files.set_vocabulary(Some("Rust\nTightBeam\n"));
@@ -3669,13 +3665,12 @@ mod tests {
         let mut ready = idle(&w2);
         ready.new_session(&p2).unwrap();
         let mut ready = ready.with_vocabulary_order(VocabularyOrder::VocabularyFirst, &p2);
-        ready.set_terms(vec![app("tightbeam", None), app("AppOnly", None)]);
         ready.record(&p2).unwrap();
         app_heard(&mut ready, &w2, &p2, "Hello.");
         assert_eq!(
             last_prompt(&w2),
-            format!("{STYLE} Glossary: AppOnly, Rust, TightBeam."),
-            "record-time app refresh uses rebuilt VocabularyFirst prompt_user_terms"
+            format!("{STYLE} Glossary: Rust, TightBeam."),
+            "ready session uses rebuilt VocabularyFirst default glossary snapshot"
         );
     }
 
@@ -4882,6 +4877,10 @@ mod tests {
         }
     }
 
+    fn ranked(term: &str, spoken: Option<&str>) -> RankedTerm {
+        RankedTerm::Term(app(term, spoken))
+    }
+
     /// Transcribes one segment and closes the supplied session.
     fn app_heard(d: &mut Dictation, w: &World, p: &Ports<'_>, text: &str) {
         let job = d.pause(p).unwrap().unwrap();
@@ -4905,22 +4904,30 @@ mod tests {
     }
 
     #[test]
-    fn app_prompt_changes_at_record_without_rereading_user_files() {
+    fn default_whisper_snapshots_glossary_while_ranked_splices_live_at_enqueue() {
         let w = World::default();
         let p = w.ports();
         let mut d = idle(&w);
         w.files.set_vocabulary(Some("Before"));
         let _new = d.apply(Action::New, "", &p).unwrap();
         w.files.set_vocabulary(Some("After"));
-        d.set_terms(vec![app("First", Some("say first"))]);
+        // Default path (no ranked override) keeps the New-time glossary snapshot for Whisper.
         let _recording = d.apply(Action::Record, "", &p).unwrap();
         app_heard(&mut d, &w, &p, "Hello.");
-        assert_eq!(last_prompt(&w), format!("{STYLE} Glossary: First, Before."));
+        assert_eq!(last_prompt(&w), format!("{STYLE} Glossary: Before."));
+
+        // Ranked override splices the live user glossary at each segment enqueue.
         d.new_session(&p).unwrap();
-        d.set_terms(vec![app("Second", None)]);
+        d.set_ranked_terms(vec![
+            ranked("First", Some("say first")),
+            RankedTerm::UserVocabulary,
+        ]);
+        w.files.set_vocabulary(Some("LiveOne"));
         d.record(&p).unwrap();
         let first = d.pause(&p).unwrap().unwrap();
-        d.set_terms(vec![app("Third", None)]);
+        // Mutating ranking and glossary after Pause must not affect `first`, but applies to `second`.
+        d.set_ranked_terms(vec![ranked("Second", None), RankedTerm::UserVocabulary]);
+        w.files.set_vocabulary(Some("LiveTwo"));
         d.resume(&p).unwrap();
         let second = d.done(&p).unwrap().unwrap();
         finish(&mut d, &w, &first);
@@ -4935,22 +4942,26 @@ mod tests {
         assert_eq!(
             prompts,
             [
-                format!("{STYLE} Glossary: First, Before."),
-                format!("{STYLE} Glossary: Second, After."),
-                format!("{STYLE} Glossary: Second, After.")
+                format!("{STYLE} Glossary: Before."),
+                format!("{STYLE} Glossary: First, LiveOne."),
+                format!("{STYLE} Glossary: Second, LiveTwo."),
             ]
         );
+
+        // clear_ranked_terms restores standalone default Whisper snapshot behavior.
         d.new_session(&p).unwrap();
-        d.clear_terms();
+        d.clear_ranked_terms();
+        w.files.set_vocabulary(Some("ChangedAfterNew"));
         d.record(&p).unwrap();
         app_heard(&mut d, &w, &p, "Hello.");
-        assert_eq!(last_prompt(&w), scriber_core::vocabulary::prompt("After"));
-        d.set_terms(vec![app("Fourth", Some("say fourth"))]);
+        assert_eq!(last_prompt(&w), scriber_core::vocabulary::prompt("LiveTwo"));
+
+        // set_ranked_terms(vec![]) is an active empty override (omits user glossary).
         d.new_session(&p).unwrap();
-        d.set_terms(vec![app("Fourth", Some("different spoken"))]);
+        d.set_ranked_terms(vec![]);
         d.record(&p).unwrap();
         app_heard(&mut d, &w, &p, "Hello.");
-        assert_eq!(last_prompt(&w), format!("{STYLE} Glossary: Fourth, After."));
+        assert_eq!(last_prompt(&w), STYLE);
     }
 
     #[test]
@@ -4960,28 +4971,28 @@ mod tests {
             let (mut d, _jobs) = at(&w, phase);
             let before = snap(&d, &w);
             let files = w.files.files.borrow().clone();
-            d.set_terms(vec![app("First", None)]);
-            d.set_terms(vec![app("Second", None)]);
+            d.set_ranked_terms(vec![ranked("First", None), RankedTerm::UserVocabulary]);
+            d.set_ranked_terms(vec![ranked("Second", None)]);
             assert_eq!(snap(&d, &w), before);
-            d.set_terms(vec![]);
-            d.clear_terms();
+            d.set_ranked_terms(vec![]);
+            d.clear_ranked_terms();
             assert_eq!(snap(&d, &w), before);
             assert_eq!(*w.files.files.borrow(), files);
         }
     }
 
-    /// A recording with app terms, context and cleanup, ready for its queued cleanup job.
+    /// A recording with ranked terms, context and cleanup, ready for its queued cleanup job.
     fn app_cleanup(
         w: &World,
-        apps: Vec<scriber_core::app_terms::AppTerm>,
+        terms: Vec<RankedTerm>,
         turns: &[&str],
         raw: &str,
     ) -> (Dictation, Job) {
         cleanup_on(w);
         let p = w.context_ports();
         let mut d = idle(w);
-        d.set_terms(vec![app("Replaced", None)]);
-        d.set_terms(apps);
+        d.set_ranked_terms(vec![ranked("Replaced", None)]);
+        d.set_ranked_terms(terms);
         d.set_context(strings(turns));
         d.new_session(&p).unwrap();
         d.discard(&p).unwrap();
@@ -4994,30 +5005,35 @@ mod tests {
 
     #[test]
     fn app_glossary_and_context_file_are_snapshotted_together() {
-        let w = World::default();
-        w.lexicon.set(&["use"]);
-        let (mut d, job) = app_cleanup(
-            &w,
-            vec![
-                app("tightbeam-lead", Some("tightbeam lead")),
-                app("Zed", None),
-            ],
-            &["Use StreamRecorder"],
-            CLAWED,
-        );
-        d.set_terms(vec![app("Later", None)]);
-        let s = cleaned(&w, &mut d, &job, Ok(CLAWED));
-        assert_eq!(s.phase, Phase::Finished);
-        assert_eq!(
-            glossary_block(&w.cleaner.calls.borrow()[0].1),
-            "tightbeam-lead (spoken: tightbeam lead)\nZed\nStreamRecorder"
-        );
-        assert_eq!(
-            entry_file(&w, "context.json").as_deref(),
-            Some(
-                r#"{"turns":["Use StreamRecorder"],"terms":["StreamRecorder"],"app_terms":[{"term":"tightbeam-lead","spoken":"tightbeam lead"},{"term":"Zed"}]}"#
-            )
-        );
+        // Accepted, rejected, and failed cleanup all archive the enqueue-time ranked snapshot.
+        let expected_context = r#"{"turns":["Use StreamRecorder"],"terms":[],"app_terms":[{"term":"tightbeam-lead","spoken":"tightbeam lead"},{"term":"Zed"}]}"#;
+        for outcome in [Ok(CLAWED), Ok("```fenced```"), Err("ollama down")] {
+            let w = World::default();
+            w.lexicon.set(&["use"]);
+            let (mut d, job) = app_cleanup(
+                &w,
+                vec![
+                    ranked("tightbeam-lead", Some("tightbeam lead")),
+                    ranked("Zed", None),
+                ],
+                &["Use StreamRecorder"],
+                CLAWED,
+            );
+            d.set_ranked_terms(vec![ranked("Later", None)]);
+            d.set_context(strings(&["Mutated turn"]));
+            let s = cleaned(&w, &mut d, &job, outcome);
+            assert_eq!(s.phase, Phase::Finished);
+            assert_eq!(
+                glossary_block(&w.cleaner.calls.borrow()[0].1),
+                "tightbeam-lead (spoken: tightbeam lead)\nZed",
+                "ranked cleanup excludes unranked context::terms and ignores post-enqueue setter mutation"
+            );
+            assert_eq!(
+                entry_file(&w, "context.json").as_deref(),
+                Some(expected_context),
+                "context.json archives verbatim turns, empty extracted terms, and full normalized explicit app_terms"
+            );
+        }
     }
 
     #[test]
@@ -5029,7 +5045,7 @@ mod tests {
             }
             let p = w.library_cleaner_ports();
             let mut d = idle(&w);
-            d.set_terms(vec![app("Zed", Some("zed"))]);
+            d.set_ranked_terms(vec![ranked("Zed", Some("zed"))]);
             d.new_session(&p).unwrap();
             d.record(&p).unwrap();
             app_heard(&mut d, &w, &p, CLAWED);
@@ -5042,69 +5058,244 @@ mod tests {
                 Some(r#"{"turns":[],"terms":[],"app_terms":[{"term":"Zed"}]}"#)
             );
         }
-    }
-
-    #[test]
-    fn app_caps_are_independent_of_user_and_context_caps() {
-        for app_count in [25, 51] {
-            let w = World::default();
-            let users: Vec<_> = (0..200).map(|i| format!("User{i}")).collect();
-            w.files.set_vocabulary(Some(&users.join("\n")));
-            let apps: Vec<_> = (0..app_count)
-                .map(|i| app(&format!("App{i}"), None))
-                .collect();
-            let context: Vec<_> = (0..40).map(|i| format!("Context{i}")).collect();
-            let turn = context.join(" ");
-            let (mut d, job) = app_cleanup(&w, apps, &[&turn], CLAWED);
-            let _s = cleaned(&w, &mut d, &job, Ok(CLAWED));
-            let block = glossary_block(&w.cleaner.calls.borrow()[0].1);
-            let lines: Vec<_> = block.lines().collect();
-            let count = app_count.min(50);
-            assert_eq!(lines.len(), 200 + count + 30);
-            assert_eq!(&lines[..200], users);
-            for i in 0..count {
-                assert_eq!(lines[200 + i], format!("App{i}"));
-            }
-            assert_eq!(lines[200 + count], "Context0");
-            assert_eq!(lines.last(), Some(&"Context29"));
-            let file: Value =
-                serde_json::from_str(&entry_file(&w, "context.json").unwrap()).unwrap();
-            assert_eq!(file["app_terms"].as_array().unwrap().len(), count);
-            assert_eq!(file["terms"].as_array().unwrap().len(), 30);
-        }
-    }
-
-    #[test]
-    fn app_dedupe_uses_retained_users_then_precedes_context() {
+        // Marker-only ranked list with no turns writes no context.json.
         let w = World::default();
-        let mut users: Vec<_> = (0..200).map(|i| format!("User{i}")).collect();
-        users.push("LateUser".into());
+        let p = w.library_cleaner_ports();
+        let mut d = idle(&w);
+        d.set_ranked_terms(vec![RankedTerm::UserVocabulary]);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        app_heard(&mut d, &w, &p, CLAWED);
+        assert_eq!(entry_file(&w, "context.json"), None);
+    }
+
+    #[test]
+    fn ranked_cleanup_enforces_200_merged_cap_and_clear_restores_standalone_policy() {
+        // Explicit-first with 205 user terms: 1 explicit + 199 user = 200 merged cap.
+        let w = World::default();
+        let users: Vec<_> = (0..205).map(|i| format!("User{i:03}")).collect();
         w.files.set_vocabulary(Some(&users.join("\n")));
         let (mut d, job) = app_cleanup(
             &w,
             vec![
-                app("user0", Some("say zero")),
-                app("LateUser", Some("late user")),
-                app("StreamRecorder", Some("stream recorder")),
-                app("streamrecorder", None),
+                ranked("LeadExplicit", Some("lead explicit")),
+                RankedTerm::UserVocabulary,
             ],
-            &["StreamRecorder"],
+            &["Check StreamRecorder"],
             CLAWED,
         );
         let _s = cleaned(&w, &mut d, &job, Ok(CLAWED));
         let block = glossary_block(&w.cleaner.calls.borrow()[0].1);
         let lines: Vec<_> = block.lines().collect();
-        assert_eq!(lines.len(), 202);
-        assert_eq!(lines[0], "User0");
-        assert_eq!(lines[200], "LateUser (spoken: late user)");
-        assert_eq!(lines[201], "StreamRecorder (spoken: stream recorder)");
-        let file: Value = serde_json::from_str(&entry_file(&w, "context.json").unwrap()).unwrap();
-        assert_eq!(file["terms"], json!([]));
-        assert_eq!(file["app_terms"].as_array().unwrap().len(), 3);
+        assert_eq!(lines.len(), 200, "merged ranked cleanup capped at 200");
+        assert_eq!(lines[0], "LeadExplicit (spoken: lead explicit)");
+        assert_eq!(lines[1], "User000");
+        assert_eq!(lines[199], "User198");
+        assert!(
+            !lines.contains(&"User199") && !lines.contains(&"StreamRecorder"),
+            "trailing user terms past 200 and unranked context terms are absent"
+        );
+
+        // User-first with 200 user terms + 2 explicit terms: explicit clipped from request, archived in full.
+        let w2 = World::default();
+        let users200: Vec<_> = (0..200).map(|i| format!("User{i:03}")).collect();
+        w2.files.set_vocabulary(Some(&users200.join("\n")));
+        let (mut d2, job2) = app_cleanup(
+            &w2,
+            vec![
+                RankedTerm::UserVocabulary,
+                ranked("ClippedOne", Some("clipped one")),
+                ranked("ClippedTwo", None),
+            ],
+            &["Use StreamRecorder"],
+            CLAWED,
+        );
+        let _s2 = cleaned(&w2, &mut d2, &job2, Ok(CLAWED));
+        let block2 = glossary_block(&w2.cleaner.calls.borrow()[0].1);
+        let lines2: Vec<_> = block2.lines().collect();
+        assert_eq!(lines2.len(), 200, "200 user terms fill the merged cap");
+        assert_eq!(lines2[0], "User000");
+        assert_eq!(lines2[199], "User199");
+        let file2: Value = serde_json::from_str(&entry_file(&w2, "context.json").unwrap()).unwrap();
+        assert_eq!(file2["turns"], json!(["Use StreamRecorder"]));
+        assert_eq!(file2["terms"], json!([]));
+        assert_eq!(
+            file2["app_terms"],
+            json!([
+                {"term": "ClippedOne", "spoken": "clipped one"},
+                {"term": "ClippedTwo"}
+            ]),
+            "context.json preserves full normalized explicit input even when clipped from cleanup"
+        );
+
+        // clear_ranked_terms restores standalone cleanup policy (200 user + up to 30 context).
+        let w3 = World::default();
+        cleanup_on(&w3);
+        w3.files.set_vocabulary(Some(&users200.join("\n")));
+        let context: Vec<_> = (0..40).map(|i| format!("Context{i}")).collect();
+        let turn = context.join(" ");
+        let p3 = w3.context_ports();
+        let mut d3 = idle(&w3);
+        d3.set_ranked_terms(vec![ranked("OverrideOnly", None)]);
+        d3.clear_ranked_terms();
+        d3.set_context(vec![turn]);
+        d3.new_session(&p3).unwrap();
+        d3.record(&p3).unwrap();
+        app_heard(&mut d3, &w3, &p3, CLAWED);
+        let job3 = w3.queue.jobs.borrow_mut().pop().unwrap();
+        let _s3 = cleaned(&w3, &mut d3, &job3, Ok(CLAWED));
+        let block3 = glossary_block(&w3.cleaner.calls.borrow()[0].1);
+        let lines3: Vec<_> = block3.lines().collect();
+        assert_eq!(lines3.len(), 230, "standalone: 200 user + 30 context");
+        assert_eq!(&lines3[..200], users200);
+        assert_eq!(lines3[200], "Context0");
+        assert_eq!(lines3[229], "Context29");
+        let file3: Value = serde_json::from_str(&entry_file(&w3, "context.json").unwrap()).unwrap();
+        assert_eq!(file3["terms"].as_array().unwrap().len(), 30);
+        assert!(
+            file3.get("app_terms").is_none(),
+            "cleared override writes no app_terms"
+        );
     }
 
     #[test]
-    fn recovered_retry_keeps_launch_prompt_but_uses_current_app_cleanup_terms() {
+    fn ranked_user_vocabulary_splicing_dedup_orders_and_repeated_marker() {
+        // Both VocabularyOrder values, overlaps on each side of UserVocabulary, and repeated marker.
+        for (order, expected_glossary, expected_cleanup) in [
+            (
+                VocabularyOrder::LearnedFirst,
+                vec![
+                    "BeforeOverlap",
+                    "LearnedOnly",
+                    "SharedUser",
+                    "AfterOverlap",
+                    "VocabOnly",
+                    "TailExplicit",
+                ],
+                "BeforeOverlap (spoken: before alias)\nLearnedOnly\nSharedUser\nAfterOverlap\nVocabOnly\nTailExplicit",
+            ),
+            (
+                VocabularyOrder::VocabularyFirst,
+                vec![
+                    "BeforeOverlap",
+                    "AfterOverlap",
+                    "shareduser",
+                    "VocabOnly",
+                    "LearnedOnly",
+                    "TailExplicit",
+                ],
+                "BeforeOverlap (spoken: before alias)\nAfterOverlap\nshareduser\nVocabOnly\nLearnedOnly\nTailExplicit",
+            ),
+        ] {
+            let w = World::default();
+            cleanup_on(&w);
+            w.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
+            w.files
+                .write(LEARNED, b"LearnedOnly\nSharedUser\nbeforeoverlap\n")
+                .unwrap();
+            w.files
+                .set_vocabulary(Some("AfterOverlap\nshareduser\nVocabOnly\n"));
+            let p = w.context_ports();
+            let mut d = idle(&w).with_vocabulary_order(order, &p);
+            d.set_ranked_terms(vec![
+                ranked("BeforeOverlap", Some("before alias")),
+                RankedTerm::UserVocabulary,
+                ranked("afteroverlap", Some("after alias")),
+                ranked("TailExplicit", None),
+                RankedTerm::UserVocabulary,
+            ]);
+            d.new_session(&p).unwrap();
+            d.record(&p).unwrap();
+            app_heard(&mut d, &w, &p, CLAWED);
+            assert_eq!(
+                w.transcriber.hints.borrow()[0].terms,
+                strings(&expected_glossary),
+                "{order:?}: Parakeet hint terms splice live glossary at first marker with first-wins dedup"
+            );
+            let job = w.queue.jobs.borrow_mut().pop().unwrap();
+            let _s = cleaned(&w, &mut d, &job, Ok(CLAWED));
+            assert_eq!(
+                glossary_block(&w.cleaner.calls.borrow()[0].1),
+                expected_cleanup,
+                "{order:?}: cleanup matches exact spliced order, keeps earlier explicit alias and omits later collided alias"
+            );
+        }
+    }
+
+    #[test]
+    fn ranked_marker_absent_and_unreadable_glossary_fall_back_to_explicit_terms() {
+        // Marker absent with populated user files omits user glossary from hints and cleanup.
+        let w_absent = World::default();
+        cleanup_on(&w_absent);
+        w_absent
+            .transcriber
+            .model
+            .set(SpeechModel::ParakeetTdt06bV3);
+        w_absent.files.write(LEARNED, b"LearnedOnly\n").unwrap();
+        w_absent.files.set_vocabulary(Some("VocabOnly\n"));
+        let p_absent = w_absent.context_ports();
+        let mut d_absent = idle(&w_absent);
+        d_absent.set_ranked_terms(vec![ranked("ExplicitOnly", Some("explicit only"))]);
+        d_absent.new_session(&p_absent).unwrap();
+        d_absent.record(&p_absent).unwrap();
+        app_heard(&mut d_absent, &w_absent, &p_absent, CLAWED);
+        assert_eq!(
+            w_absent.transcriber.hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&["ExplicitOnly"]),
+                prompt: None,
+                context: None,
+            },
+            "absent marker omits populated user glossary from speech hint"
+        );
+        let job_absent = w_absent.queue.jobs.borrow_mut().pop().unwrap();
+        let _s_absent = cleaned(&w_absent, &mut d_absent, &job_absent, Ok(CLAWED));
+        assert_eq!(
+            glossary_block(&w_absent.cleaner.calls.borrow()[0].1),
+            "ExplicitOnly (spoken: explicit only)",
+            "absent marker omits populated user glossary from cleanup"
+        );
+
+        // Explicit-only fallback when glossary files are unreadable or non-UTF-8 with marker present.
+        for non_utf8 in [false, true] {
+            let w_bad = World::default();
+            cleanup_on(&w_bad);
+            w_bad.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
+            if non_utf8 {
+                w_bad.files.write("vocabulary.txt", b"\xff\xfe").unwrap();
+                w_bad.files.write(LEARNED, b"\xff\xfe").unwrap();
+            } else {
+                w_bad.files.set_vocabulary(Some("UnreadableVocab\n"));
+                *w_bad.files.fail_read_suffix.borrow_mut() = Some("vocabulary.txt".to_string());
+            }
+            let p_bad = w_bad.context_ports();
+            let mut d_bad = idle(&w_bad);
+            d_bad.set_ranked_terms(vec![
+                ranked("ExplicitAlpha", None),
+                RankedTerm::UserVocabulary,
+                ranked("ExplicitBeta", None),
+            ]);
+            d_bad.new_session(&p_bad).unwrap();
+            d_bad.record(&p_bad).unwrap();
+            app_heard(&mut d_bad, &w_bad, &p_bad, CLAWED);
+            assert_eq!(
+                w_bad.transcriber.hints.borrow()[0].terms,
+                strings(&["ExplicitAlpha", "ExplicitBeta"]),
+                "non_utf8={non_utf8}: unreadable/non-UTF-8 glossary falls back to explicit-only terms"
+            );
+            let job_bad = w_bad.queue.jobs.borrow_mut().pop().unwrap();
+            let _s_bad = cleaned(&w_bad, &mut d_bad, &job_bad, Ok(CLAWED));
+            assert_eq!(
+                glossary_block(&w_bad.cleaner.calls.borrow()[0].1),
+                "ExplicitAlpha\nExplicitBeta",
+                "non_utf8={non_utf8}: cleanup falls back to explicit-only terms"
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_retry_keeps_launch_prompt_and_uses_ranked_override_when_set() {
+        // Default recovered retry (no ranked override) keeps launch glossary snapshot for Whisper.
         let w = World::default();
         w.lexicon.set(&["inspect"]);
         cleanup_on(&w);
@@ -5113,57 +5304,179 @@ mod tests {
         w.files.put_segment(0, encode_wav(&speech(16_000)));
         let p = w.context_ports();
         let mut d = Dictation::recover(&p);
-        d.set_terms(vec![app("SQL", Some("sequel"))]);
         d.set_context(strings(&["Inspect StreamRecorder"]));
         let jobs = d.retry(&p).unwrap();
-        // Mutating app terms and context after Retry enqueue must not change the queued decode hint.
         d.set_context(strings(&["LaterTurnOnly"]));
-        d.set_terms(vec![
-            app("SQL", Some("sequel")),
-            app("LateAppTerm", Some("late app")),
-        ]);
         let _transcribed = d.complete(w.run(&jobs[0]), &p);
-        assert_eq!(
-            last_prompt(&w),
-            format!("{STYLE} Glossary: tightbeam, Rust."),
-            "recovered retry keeps launch Whisper prompt"
-        );
         assert_eq!(
             w.transcriber.hints.borrow()[0],
             TranscribeHint {
-                terms: strings(&["tightbeam", "Rust", "StreamRecorder"]),
+                terms: Vec::new(),
                 prompt: Some(format!("{STYLE} Glossary: tightbeam, Rust.")),
-                context: Some("Inspect StreamRecorder".to_string()),
+                context: None,
             },
-            "recovered retry decode hint keeps launch glossary without post-recovery app terms and freezes retry-time context"
+            "default recovered Whisper retry keeps launch prompt only"
         );
         let job = w.queue.jobs.borrow_mut().pop().unwrap();
         let _s = cleaned(&w, &mut d, &job, Ok("hello world"));
         assert_eq!(
             glossary_block(&w.cleaner.calls.borrow()[0].1),
-            "tightbeam\nRust\nSQL (spoken: sequel)\nLateAppTerm (spoken: late app)\nLaterTurnOnly",
-            "cleanup retains current app terms and current context"
+            "tightbeam\nRust\nLaterTurnOnly",
+            "default recovered cleanup uses current user glossary and context"
+        );
+
+        // Ranked override on recovered retry freezes ranked hint at retry enqueue.
+        let w2 = World::default();
+        cleanup_on(&w2);
+        w2.transcriber.model.set(SpeechModel::Qwen3Asr17b);
+        w2.files.write(LEARNED, b"tightbeam\n").unwrap();
+        w2.files.set_vocabulary(Some("Rust\n"));
+        w2.files.put_segment(0, encode_wav(&speech(16_000)));
+        let p2 = w2.context_ports();
+        let mut d2 = Dictation::recover(&p2);
+        d2.set_ranked_terms(vec![
+            ranked("SQL", Some("sequel")),
+            RankedTerm::UserVocabulary,
+        ]);
+        d2.set_context(strings(&["Inspect StreamRecorder"]));
+        let jobs2 = d2.retry(&p2).unwrap();
+        d2.set_ranked_terms(vec![ranked("LateAppTerm", Some("late app"))]);
+        d2.set_context(strings(&["LaterTurnOnly"]));
+        let _t2 = d2.complete(w2.run(&jobs2[0]), &p2);
+        assert_eq!(
+            w2.transcriber.hints.borrow()[0],
+            TranscribeHint {
+                terms: strings(&["SQL", "tightbeam", "Rust"]),
+                prompt: None,
+                context: Some("Inspect StreamRecorder".to_string()),
+            },
+            "ranked recovered Qwen retry freezes ranked terms (without unranked extraction) and retry-time context"
+        );
+        let cleanup_job = w2.queue.jobs.borrow_mut().pop().unwrap();
+        let _s2 = cleaned(&w2, &mut d2, &cleanup_job, Ok("hello world"));
+        assert_eq!(
+            glossary_block(&w2.cleaner.calls.borrow()[0].1),
+            "LateAppTerm (spoken: late app)",
+            "cleanup snapshots current ranked terms when its job is built"
+        );
+    }
+
+    /// 199 user terms (`UserOverlap` + `User001`..`User198`) paired with a ranked list
+    /// containing one surviving explicit term (`SQL`), one glossary-first collision
+    /// (`useroverlap` with alias `blargh`), and one clipped explicit term (`ClippedApp`
+    /// with alias `quuxx`).
+    fn ranked_exclusion_fixture() -> (String, Vec<RankedTerm>) {
+        let mut users = vec!["UserOverlap".to_string()];
+        for i in 1..199 {
+            users.push(format!("User{i:03}"));
+        }
+        let vocab_text = format!("{}\n", users.join("\n"));
+        let ranked_list = vec![
+            RankedTerm::UserVocabulary,
+            ranked("SQL", Some("sequel")),
+            ranked("useroverlap", Some("blargh")),
+            ranked("ClippedApp", Some("quuxx")),
+        ];
+        (vocab_text, ranked_list)
+    }
+
+    #[test]
+    fn ranked_cleanup_does_not_widen_filter_for_collided_or_clipped_aliases() {
+        let (vocab_text, ranked_list) = ranked_exclusion_fixture();
+        let w = World::default();
+        w.files.set_vocabulary(Some(&vocab_text));
+        let (mut d, job) = app_cleanup(
+            &w,
+            ranked_list,
+            &[],
+            "Run the sequel query with blargh and quuxx.",
+        );
+        d.set_ranked_terms(vec![ranked("UnrelatedLater", None)]);
+        d.clear_ranked_terms();
+        let reply = json!({
+            "transcript": "Run the SQL query with UserOverlap and ClippedApp.",
+            "learned": [],
+            "replacements": [
+                {"from": "sequel", "to": "SQL"},
+                {"from": "blargh", "to": "UserOverlap"},
+                {"from": "quuxx", "to": "ClippedApp"}
+            ]
+        })
+        .to_string();
+        let s = cleaned(&w, &mut d, &job, Ok(&reply));
+        assert_eq!(s.phase, Phase::Finished);
+        let block = glossary_block(&w.cleaner.calls.borrow()[0].1);
+        let lines: Vec<_> = block.lines().collect();
+        assert_eq!(
+            lines.len(),
+            200,
+            "199 user terms + 1 surviving explicit term"
+        );
+        assert_eq!(
+            lines[0], "UserOverlap",
+            "glossary-first collision keeps user spelling without explicit alias"
+        );
+        assert_eq!(
+            lines[199], "SQL (spoken: sequel)",
+            "surviving explicit term renders its spoken alias"
+        );
+        assert!(
+            !block.contains("blargh")
+                && !block.contains("ClippedApp")
+                && !block.contains("quuxx")
+                && !block.contains("UnrelatedLater"),
+            "collided alias, clipped term/alias, and post-enqueue mutation stay out of cleaner request"
+        );
+        assert_eq!(
+            s.text, "Run the SQL query with blargh and quuxx.",
+            "filter preserves surviving spoken replacement and reverts non-surviving collided/clipped aliases"
         );
     }
 
     #[test]
-    fn app_written_and_spoken_terms_are_never_learned_or_written_to_user_files() {
+    fn ranked_cleanup_learning_excludes_all_frozen_explicit_spellings_and_aliases() {
+        let (vocab_text, ranked_list) = ranked_exclusion_fixture();
         let w = World::default();
-        w.files.set_vocabulary(Some("Rust\n"));
-        let raw = "Zed is spelled Z-E-D. Sequel is spelled S-E-Q-U-E-L. Run the sequel query.";
-        let (mut d, job) = app_cleanup(
-            &w,
-            vec![app("Zed", None), app("SQL", Some("sequel"))],
-            &[],
-            raw,
-        );
-        let reply = json!({"transcript": "Zed is spelled Z-E-D. Sequel is spelled S-E-Q-U-E-L. Run the SQL query.", "learned": ["Zed", "sequel", "SQL"], "replacements": [{"from":"sequel", "to":"SQL"}]}).to_string();
+        w.files.set_vocabulary(Some(&vocab_text));
+        let raw = "UserOverlap is spelled U-S-E-R-O-V-E-R-L-A-P. \
+            Blargh is spelled B-L-A-R-G-H. \
+            ClippedApp is spelled C-L-I-P-P-E-D-A-P-P. \
+            Quuxx is spelled Q-U-U-X-X. \
+            SQL is spelled S-Q-L. \
+            Sequel is spelled S-E-Q-U-E-L. \
+            FreshBrand is spelled F-R-E-S-H-B-R-A-N-D.";
+        let (mut d, job) = app_cleanup(&w, ranked_list, &[], raw);
+        d.set_ranked_terms(vec![ranked("UnrelatedLater", None)]);
+        d.clear_ranked_terms();
+        let reply = json!({
+            "transcript": raw,
+            "learned": [
+                "UserOverlap",
+                "Blargh",
+                "ClippedApp",
+                "Quuxx",
+                "SQL",
+                "Sequel",
+                "FreshBrand"
+            ],
+            "replacements": []
+        })
+        .to_string();
         let s = cleaned(&w, &mut d, &job, Ok(&reply));
         assert_eq!(s.phase, Phase::Finished);
-        assert!(s.text.contains("SQL query"));
-        assert_eq!(learned_file(&w), None);
-        assert_eq!(s.learned, Vec::<String>::new());
-        assert_eq!(w.files.read("vocabulary.txt").unwrap(), b"Rust\n");
+        assert_eq!(
+            s.learned,
+            vec!["FreshBrand".to_string()],
+            "only FreshBrand is learned; surviving, collided, and clipped explicit spellings and aliases are all excluded"
+        );
+        assert_eq!(
+            learned_file(&w).as_deref(),
+            Some(b"FreshBrand\n".as_slice())
+        );
+        assert_eq!(
+            w.files.read("vocabulary.txt").unwrap(),
+            vocab_text.as_bytes()
+        );
     }
 
     fn make_managed_at(
@@ -5712,8 +6025,178 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_hint_matches_per_model_budgets_on_ranked_path_with_effective_mismatch() {
+        let mut users = Vec::new();
+        for i in 0..205 {
+            users.push(format!("UserTerm{i:03}"));
+        }
+        let long_turn = format!(
+            "older context {} UnextractedJargon {}",
+            "x".repeat(300),
+            "y".repeat(260)
+        );
+        let turns = vec!["  first turn  ".to_string(), "   ".to_string(), long_turn];
+        let expected_excerpt = scriber_core::context::excerpt(&turns, MAX_PROMPT_CHARS);
+        assert!(
+            expected_excerpt.as_deref().is_some_and(
+                |c| c.chars().count() == MAX_PROMPT_CHARS && c.contains("UnextractedJargon")
+            ),
+            "test fixture exercises bounded 500-char recent context"
+        );
+        let mut expected_ranked_prefix = vec!["LeadRanked".to_string()];
+        for i in 0..199 {
+            expected_ranked_prefix.push(format!("UserTerm{i:03}"));
+        }
+
+        for (effective, requested_json) in [
+            (
+                SpeechModel::WhisperLargeV3Turbo,
+                br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#.as_slice(),
+            ),
+            (
+                SpeechModel::ParakeetTdt06bV3,
+                br#"{"speech_model":"whisper-large-v3-turbo"}"#.as_slice(),
+            ),
+            (
+                SpeechModel::Qwen3Asr17b,
+                br#"{"speech_model":"whisper-large-v3-turbo"}"#.as_slice(),
+            ),
+        ] {
+            let w = World::default();
+            w.transcriber.model.set(effective);
+            w.files.write(SETTINGS, requested_json).unwrap();
+            w.files.set_vocabulary(Some(&users.join("\n")));
+            let p = w.context_ports();
+            let mut d = Dictation::recover(&p);
+            assert_ne!(
+                d.snapshot(&p).requested_model,
+                Some(effective),
+                "{effective}: requested_model differs from effective_model"
+            );
+            d.set_ranked_terms(vec![
+                ranked("LeadRanked", Some("lead ranked")),
+                RankedTerm::UserVocabulary,
+            ]);
+            d.set_context(turns.clone());
+            d.new_session(&p).unwrap();
+            d.record(&p).unwrap();
+            let job = d.done(&p).unwrap().unwrap();
+            let _done = d.complete(w.run_with(&job, &p), &p);
+            let got = w.transcriber.hints.borrow()[0].clone();
+            match effective {
+                SpeechModel::WhisperLargeV3Turbo => {
+                    let expected_prompt =
+                        scriber_core::vocabulary::prompt_for(&expected_ranked_prefix);
+                    assert!(
+                        expected_prompt.contains("LeadRanked")
+                            && expected_prompt.chars().count() <= MAX_PROMPT_CHARS
+                            && !expected_prompt.contains("UnextractedJargon"),
+                        "Whisper ranked prompt stays budgeted and excludes unextracted jargon"
+                    );
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: Vec::new(),
+                            prompt: Some(expected_prompt),
+                            context: None,
+                        },
+                        "Whisper ranked hint is ([], prompt, None) following effective model"
+                    );
+                }
+                SpeechModel::ParakeetTdt06bV3 => {
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: expected_ranked_prefix.clone(),
+                            prompt: None,
+                            context: None,
+                        },
+                        "Parakeet ranked hint is (200-term prefix, None, None) without context extraction"
+                    );
+                }
+                SpeechModel::Qwen3Asr17b => {
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: expected_ranked_prefix.clone(),
+                            prompt: None,
+                            context: expected_excerpt.clone(),
+                        },
+                        "Qwen ranked hint is (200-term prefix, None, bounded excerpt) without context extraction"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transcribe_hint_matches_per_model_budgets_on_default_path() {
+        for effective in SpeechModel::ALL {
+            let w = World::default();
+            w.transcriber.model.set(effective);
+            w.lexicon.set(&["ordinary", "check"]);
+            w.files.write(LEARNED, b"LearnedOne\n").unwrap();
+            w.files
+                .set_vocabulary(Some("VocabOne\nvocabone\nVocabTwo\n"));
+            let p = w.context_ports();
+            let mut d = Dictation::recover(&p);
+            d.set_context(strings(&["ordinary check yukara StreamRecorder"]));
+            d.new_session(&p).unwrap();
+            d.record(&p).unwrap();
+            let job = d.done(&p).unwrap().unwrap();
+            let _done = d.complete(w.run_with(&job, &p), &p);
+            let got = w.transcriber.hints.borrow()[0].clone();
+            let default_terms = strings(&[
+                "LearnedOne",
+                "VocabOne",
+                "VocabTwo",
+                "yukara",
+                "StreamRecorder",
+            ]);
+            match effective {
+                SpeechModel::WhisperLargeV3Turbo => {
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: Vec::new(),
+                            prompt: Some(format!(
+                                "{STYLE} Glossary: LearnedOne, VocabOne, vocabone, VocabTwo."
+                            )),
+                            context: None,
+                        },
+                        "Whisper default hint keeps standalone prompt without context jargon"
+                    );
+                }
+                SpeechModel::ParakeetTdt06bV3 => {
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: default_terms,
+                            prompt: None,
+                            context: None,
+                        },
+                        "Parakeet default hint deduplicates glossary and appends extracted context jargon"
+                    );
+                }
+                SpeechModel::Qwen3Asr17b => {
+                    assert_eq!(
+                        got,
+                        TranscribeHint {
+                            terms: default_terms,
+                            prompt: None,
+                            context: Some("ordinary check yukara StreamRecorder".to_string()),
+                        },
+                        "Qwen default hint carries deduplicated glossary + extracted jargon + excerpt"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_transcribe_hint_stays_fixed_after_enqueue_on_normal_pause_with_capped_context() {
         let w = World::default();
+        w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
         w.lexicon.set(&["ordinary", "check", "run", "the", "with"]);
         w.files
             .write(LEARNED, b"SharedTerm\nLearnedOnly\n")
@@ -5722,19 +6205,18 @@ mod tests {
             .set_vocabulary(Some("VocabOne\nsharedterm\nVocabTail\n"));
         let p = w.context_ports();
         let mut d = Dictation::recover(&p);
-        d.set_terms(vec![
-            app(&"a".repeat(64), None),
-            app(&"b".repeat(64), None),
-            app(&"c".repeat(64), None),
-            app("sharedterm", Some("shared term")),
-            app("AppBeyondShare", Some("app beyond")),
+        d.set_ranked_terms(vec![
+            ranked("FirstRanked", None),
+            ranked("sharedterm", Some("shared term")),
+            RankedTerm::UserVocabulary,
+            ranked("TailRanked", Some("tail ranked")),
         ]);
         let mut turn_parts = vec![
             "ordinary".to_string(),
             "VocabOne".to_string(),
             "yukara".to_string(),
         ];
-        for i in 0..31 {
+        for i in 0..35 {
             turn_parts.push(format!("CtxTerm{i:02}"));
         }
         let long_turn = turn_parts.join(" ");
@@ -5747,46 +6229,32 @@ mod tests {
         d.record(&p).unwrap();
 
         let normal_job = d.pause(&p).unwrap().unwrap();
+        // Mutating ranking, glossary files, and turns after Pause must not alter the enqueued hint.
         d.set_context(strings(&["MutatedAfterPause"]));
-        d.set_terms(vec![app("MutatedApp", None)]);
+        d.set_ranked_terms(vec![ranked("MutatedRanked", None)]);
         w.files.set_vocabulary(Some("MutatedFileTerm\n"));
+        w.files.write(LEARNED, b"MutatedLearned\n").unwrap();
 
         let _normal_done = d.complete(w.run_with(&normal_job, &p), &p);
         let normal_hint = w.transcriber.hints.borrow()[0].clone();
-        assert!(
-            normal_hint.prompt.as_deref().is_some_and(|pr| {
-                pr.chars().count() <= MAX_PROMPT_CHARS
-                    && !pr.contains("AppBeyondShare")
-                    && !pr.contains("yukara")
-            }),
-            "Whisper prompt stays budgeted and excludes context jargon: {:?}",
-            normal_hint.prompt
-        );
-        let mut expected_terms = vec![
-            "a".repeat(64),
-            "b".repeat(64),
-            "c".repeat(64),
-            "SharedTerm".to_string(),
-            "AppBeyondShare".to_string(),
-            "LearnedOnly".to_string(),
-            "VocabOne".to_string(),
-            "VocabTail".to_string(),
-            "yukara".to_string(),
-        ];
-        for i in 0..28 {
-            expected_terms.push(format!("CtxTerm{i:02}"));
-        }
         assert_eq!(
-            normal_hint.terms, expected_terms,
-            "normal enqueue freezes untruncated app/glossary terms plus unseen capped lexicon jargon"
-        );
-        assert_eq!(
-            normal_hint.context,
-            scriber_core::context::excerpt(
-                &["  first turn  ".to_string(), "   ".to_string(), long_turn],
-                MAX_PROMPT_CHARS,
-            ),
-            "normal enqueue freezes bounded LF-joined context excerpt"
+            normal_hint,
+            TranscribeHint {
+                terms: strings(&[
+                    "FirstRanked",
+                    "sharedterm",
+                    "LearnedOnly",
+                    "VocabOne",
+                    "VocabTail",
+                    "TailRanked",
+                ]),
+                prompt: None,
+                context: scriber_core::context::excerpt(
+                    &["  first turn  ".to_string(), "   ".to_string(), long_turn],
+                    MAX_PROMPT_CHARS,
+                ),
+            },
+            "enqueued Qwen hint stays fixed across later ranking, glossary and turn mutations"
         );
         assert!(
             normal_hint
@@ -5800,6 +6268,7 @@ mod tests {
     #[test]
     fn owned_transcribe_hint_stays_fixed_across_split_and_retry_enqueues() {
         let w = World::default();
+        w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
         w.files
             .write(LEARNED, b"SharedTerm\nLearnedOnly\n")
             .unwrap();
@@ -5809,7 +6278,11 @@ mod tests {
             .unwrap();
         let p = w.context_ports();
         let mut d = Dictation::recover(&p);
-        d.set_terms(vec![app("sharedterm", None), app("AppOnly", None)]);
+        d.set_ranked_terms(vec![
+            ranked("sharedterm", None),
+            ranked("AppOnly", None),
+            RankedTerm::UserVocabulary,
+        ]);
         d.set_context(strings(&["SplitTurnOnly"]));
         d.new_session(&p).unwrap();
         d.record(&p).unwrap();
@@ -5817,83 +6290,99 @@ mod tests {
         w.recorder.closed.borrow_mut().push_back(captured_speech(1));
         let _split_snap = d.split(&p).unwrap();
         let split_job = w.queue.jobs.borrow_mut().pop().unwrap();
+        // Mutate ranking, glossary, and turns after split enqueue.
         d.set_context(strings(&["AfterSplitMutation"]));
-        d.set_terms(vec![app("AfterSplitApp", None)]);
+        d.set_ranked_terms(vec![
+            ranked("AfterSplitApp", None),
+            RankedTerm::UserVocabulary,
+        ]);
+        w.files.set_vocabulary(Some("VocabAfterSplit\n"));
 
         w.transcriber
             .transcriptions
             .borrow_mut()
             .push_back(Err("transient decode failure".to_string()));
         let _split_failed = d.complete(w.run_with(&split_job, &p), &p);
-        let expected_prompt = Some(format!(
-            "{STYLE} Glossary: SharedTerm, AppOnly, LearnedOnly, VocabOne."
-        ));
         assert_eq!(
             w.transcriber.hints.borrow()[0],
             TranscribeHint {
-                terms: strings(&[
-                    "SharedTerm",
-                    "AppOnly",
-                    "LearnedOnly",
-                    "VocabOne",
-                    "SplitTurnOnly",
-                ]),
-                prompt: expected_prompt.clone(),
+                terms: strings(&["sharedterm", "AppOnly", "LearnedOnly", "VocabOne"]),
+                prompt: None,
                 context: Some("SplitTurnOnly".to_string()),
             },
-            "split freezes prompt-generation vocabulary plus split-time context"
+            "split freezes ranked terms, live glossary, and turns at split enqueue"
         );
 
         let last_job = d.done(&p).unwrap().unwrap();
+        d.set_context(strings(&["MutatedAfterDone"]));
         let failed_snap = d.complete(w.run_with(&last_job, &p), &p);
         assert_eq!(
             failed_snap.phase,
             Phase::Failed,
             "session failed on split segment"
         );
+        assert_eq!(
+            w.transcriber.hints.borrow()[1],
+            TranscribeHint {
+                terms: strings(&[
+                    "AfterSplitApp",
+                    "SharedTerm",
+                    "LearnedOnly",
+                    "VocabAfterSplit"
+                ]),
+                prompt: None,
+                context: Some("AfterSplitMutation".to_string()),
+            },
+            "Done freezes updated ranked terms, live glossary, and turns at Done enqueue"
+        );
 
         d.set_context(strings(&["RetryTurnContext"]));
-        d.set_terms(vec![app("RetryPhaseApp", None)]);
+        d.set_ranked_terms(vec![
+            ranked("RetryPhaseApp", None),
+            RankedTerm::UserVocabulary,
+        ]);
+        w.files.set_vocabulary(Some("VocabAtRetry\n"));
         let retry_jobs = d.retry(&p).unwrap();
         assert_eq!(retry_jobs.len(), 1, "one failed segment retried");
+        // Mutating everything after Retry enqueue must not change the queued Retry job.
         d.clear_context();
-        d.clear_terms();
+        d.clear_ranked_terms();
+        w.files.set_vocabulary(Some("VocabAfterRetry\n"));
 
         let retried = d.complete(w.run_with(&retry_jobs[0], &p), &p);
         assert_eq!(retried.phase, Phase::Finished, "retry finished session");
         assert_eq!(
             w.transcriber.hints.borrow()[2],
             TranscribeHint {
-                terms: strings(&[
-                    "SharedTerm",
-                    "AppOnly",
-                    "LearnedOnly",
-                    "VocabOne",
-                    "RetryTurnContext",
-                ]),
-                prompt: expected_prompt,
+                terms: strings(&["RetryPhaseApp", "SharedTerm", "LearnedOnly", "VocabAtRetry"]),
+                prompt: None,
                 context: Some("RetryTurnContext".to_string()),
             },
-            "retry keeps captured prompt-generation vocabulary and freezes retry-time context"
+            "retry freezes ranked terms, live glossary, and turns at Retry enqueue"
         );
     }
 
     #[test]
     fn managed_loaded_only_and_recovered_vocabulary_order_freeze_owned_hints() {
         let mw = World::default();
+        mw.transcriber.model.set(SpeechModel::Qwen3Asr17b);
         mw.files.write(LEARNED, b"shared\nLearnedTail\n").unwrap();
         mw.files.set_vocabulary(Some("FirstVocab\nShared\n"));
         mw.transcriber.loaded.set(true);
         let mp = mw.context_ports();
         let mut md = Dictation::launch_managed_local(&mp)
             .with_vocabulary_order(VocabularyOrder::VocabularyFirst, &mp);
-        md.set_terms(vec![app("shared", None), app("AppPrefix", None)]);
+        md.set_ranked_terms(vec![
+            ranked("AppPrefix", None),
+            RankedTerm::UserVocabulary,
+            ranked("shared", None),
+        ]);
         md.set_context(strings(&["ManagedCaptureTurn"]));
         md.new_session(&mp).unwrap();
         md.record(&mp).unwrap();
         let managed_job = md.done(&mp).unwrap().unwrap();
         md.set_context(strings(&["MutatedManagedTurn"]));
-        md.set_terms(vec![app("MutatedManagedApp", None)]);
+        md.set_ranked_terms(vec![ranked("MutatedManagedApp", None)]);
 
         mw.transcriber
             .transcriptions
@@ -5905,28 +6394,20 @@ mod tests {
             Phase::Failed,
             "managed failure enters Failed"
         );
-        let expected_prompt = Some(format!(
-            "{STYLE} Glossary: AppPrefix, FirstVocab, Shared, LearnedTail."
-        ));
         assert_eq!(
             mw.transcriber.loaded_hints.borrow()[0],
             TranscribeHint {
-                terms: strings(&[
-                    "AppPrefix",
-                    "FirstVocab",
-                    "Shared",
-                    "LearnedTail",
-                    "ManagedCaptureTurn",
-                ]),
-                prompt: expected_prompt.clone(),
+                terms: strings(&["AppPrefix", "FirstVocab", "Shared", "LearnedTail"]),
+                prompt: None,
                 context: Some("ManagedCaptureTurn".to_string()),
             },
-            "managed transcribe_loaded freezes VocabularyFirst hint at capture enqueue"
+            "managed transcribe_loaded freezes VocabularyFirst ranked hint at Done enqueue"
         );
 
         md.set_context(strings(&["ManagedRetryTurn"]));
         let managed_retry_jobs = md.retry(&mp).unwrap();
         md.clear_context();
+        md.clear_ranked_terms();
         mw.transcriber
             .transcriptions
             .borrow_mut()
@@ -5946,20 +6427,15 @@ mod tests {
         assert_eq!(
             mw.transcriber.loaded_hints.borrow()[1],
             TranscribeHint {
-                terms: strings(&[
-                    "AppPrefix",
-                    "FirstVocab",
-                    "Shared",
-                    "LearnedTail",
-                    "ManagedRetryTurn",
-                ]),
-                prompt: expected_prompt,
+                terms: strings(&["MutatedManagedApp"]),
+                prompt: None,
                 context: Some("ManagedRetryTurn".to_string()),
             },
-            "managed retry freezes VocabularyFirst hint at retry enqueue"
+            "managed retry freezes ranked hint at Retry enqueue"
         );
 
         let rw = World::default();
+        rw.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
         rw.files.write(LEARNED, b"shared\nLearnedOnly\n").unwrap();
         rw.files.set_vocabulary(Some("VocabFirst\nShared\n"));
         rw.files.put_segment(0, encode_wav(&speech(16_000)));
@@ -5972,12 +6448,10 @@ mod tests {
             rw.transcriber.hints.borrow()[0],
             TranscribeHint {
                 terms: strings(&["VocabFirst", "Shared", "LearnedOnly"]),
-                prompt: Some(format!(
-                    "{STYLE} Glossary: VocabFirst, Shared, LearnedOnly."
-                )),
+                prompt: None,
                 context: None,
             },
-            "with_vocabulary_order rebuilds recovered prompt_terms alongside prompt"
+            "with_vocabulary_order rebuilds recovered default glossary for Parakeet Retry hint"
         );
     }
 

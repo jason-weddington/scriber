@@ -27,11 +27,11 @@
 //! ([`store::learned_path`]); Undo learning forgets them. An illegal
 //! action returns [`DictationError::Illegal`] and changes nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-use crate::app_terms::{self, AppTerm};
+use crate::app_terms::{self, AppTerm, RankedTerm};
 use crate::audio::{decode_wav, duration_ms, encode_wav, to_mono_16k};
 use crate::cleanup;
 use crate::context;
@@ -42,7 +42,7 @@ use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
 use crate::model::{Action, Download, Phase, Snapshot};
 use crate::ports::{Captured, Library, PortError, Ports, TranscribeHint};
 use crate::settings;
-use crate::speech::SpeechModel;
+use crate::speech::{HintBudgets, SpeechModel};
 use crate::store;
 use crate::sync::lock;
 use crate::transcript::{is_silent, join, kept_transcription, trim_trailing_silence};
@@ -535,6 +535,96 @@ fn append_context(turns: &[String], ports: &Ports<'_>, terms: &mut Vec<String>) 
     appended
 }
 
+/// Keeps only the first case-insensitive occurrence of each term in `terms`.
+fn dedup_case_insensitive(terms: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    terms
+        .iter()
+        .filter(|term| seen.insert(term.to_lowercase()))
+        .cloned()
+        .collect()
+}
+
+/// Every normalized explicit [`AppTerm`] from `ranked`, in rank order.
+fn explicit_terms(ranked: &[RankedTerm]) -> Vec<AppTerm> {
+    ranked
+        .iter()
+        .filter_map(|entry| match entry {
+            RankedTerm::Term(app) => Some(app.clone()),
+            RankedTerm::UserVocabulary => None,
+        })
+        .collect()
+}
+
+/// Expands `ranked` against the live user glossary `user`, keeping first
+/// case-insensitive occurrence, preserving surviving [`AppTerm`] entries for
+/// cleanup rendering/filtering, and stopping at `cap` entries when set.
+fn expand_ranked(
+    ranked: &[RankedTerm],
+    user: &[String],
+    cap: Option<usize>,
+) -> (Vec<String>, Vec<AppTerm>) {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    let mut app_terms = Vec::new();
+    'outer: for entry in ranked {
+        match entry {
+            RankedTerm::Term(app) => {
+                if cap.is_some_and(|max| terms.len() == max) {
+                    break;
+                }
+                if seen.insert(app.term.to_lowercase()) {
+                    terms.push(app.term.clone());
+                    app_terms.push(app.clone());
+                }
+            }
+            RankedTerm::UserVocabulary => {
+                for term in user {
+                    if cap.is_some_and(|max| terms.len() == max) {
+                        break 'outer;
+                    }
+                    if seen.insert(term.to_lowercase()) {
+                        terms.push(term.clone());
+                    }
+                }
+            }
+        }
+    }
+    (terms, app_terms)
+}
+
+/// Builds a capability-budgeted [`TranscribeHint`] from the prompt terms,
+/// structured vocabulary terms, raw conversation turns, and model `budgets`.
+fn assemble_transcribe_hint(
+    prompt_terms: &[String],
+    vocab_terms: &[String],
+    turns: &[String],
+    budgets: HintBudgets,
+) -> TranscribeHint {
+    TranscribeHint {
+        terms: budgets
+            .vocab_max_terms
+            .map(|max| vocab_terms.iter().take(max).cloned().collect())
+            .unwrap_or_default(),
+        prompt: budgets
+            .prompt_max_chars
+            .map(|max| vocabulary::prompt_for_budget(prompt_terms, max)),
+        context: budgets
+            .context_max_chars
+            .and_then(|max| context::excerpt(turns, max)),
+    }
+}
+
+/// Snapshot of an in-flight cleanup job: raw transcript, capped cleanup
+/// request/filter inputs, and full frozen explicit learning exclusions.
+#[derive(Debug)]
+struct Cleaning {
+    raw: String,
+    terms: Vec<String>,
+    app_terms: Vec<AppTerm>,
+    learning_exclusions: Vec<String>,
+}
+
 /// Writes `line` to [`store::MICROPHONE_LOG`], best effort.
 fn log(ports: &Ports<'_>, line: &impl Serialize) {
     if let Ok(text) = serde_json::to_string(line) {
@@ -567,11 +657,14 @@ pub struct Dictation {
     next_index: u32,
     /// The length of the audio of every closed segment.
     recorded_ms: u64,
-    prompt: Option<String>,
-    prompt_user_terms: Vec<String>,
-    prompt_app_terms: Vec<String>,
-    prompt_terms: Vec<String>,
-    app_terms: Vec<AppTerm>,
+    /// The user glossary snapshotted for standalone/default dictation sessions
+    /// (`vocabulary.txt` + `learned.txt` under `vocabulary_order`).
+    default_glossary: Option<Vec<String>>,
+    /// Optional caller-ranked vocabulary override; `None` uses standalone
+    /// Scriber's default glossary policy, while `Some(..)` (including empty)
+    /// replaces it with explicit ranked terms and optional `UserVocabulary`
+    /// markers.
+    ranked_terms: Option<Vec<RankedTerm>>,
     text: String,
     /// Whisper's joined transcript of the finished session, before cleanup, the shortcut glyphs and the learned spellings.
     raw: Option<String>,
@@ -594,9 +687,9 @@ pub struct Dictation {
     /// How `vocabulary.txt` and `learned.txt` are ordered in Whisper's prompt
     /// and AI cleanup's glossary.
     vocabulary_order: VocabularyOrder,
-    /// While the cleanup model works on the transcript: Whisper's
-    /// transcript and the glossary terms sent with it.
-    cleaning: Option<(String, Vec<String>, Vec<AppTerm>)>,
+    /// While the cleanup model works on the transcript: the raw transcript,
+    /// capped request/filter inputs, and frozen explicit learning exclusions.
+    cleaning: Option<Cleaning>,
     /// The input device opened for the session's latest segment.
     microphone: Option<String>,
     /// The terms the last learning Copy added to the learned list
@@ -753,43 +846,31 @@ impl Dictation {
         self.lifecycle
     }
 
-    /// Rebuilds the cached Whisper prompt and untruncated decode vocabulary
-    /// from the current `vocabulary_order`, `app_terms` and `prompt_user_terms`.
-    fn cache_prompt(&mut self) {
-        self.prompt_terms = vocabulary::terms_with_app_ordered(
-            self.vocabulary_order,
-            &self.app_terms,
-            &self.prompt_user_terms,
-        );
-        self.prompt = Some(vocabulary::prompt_with_app_ordered(
-            self.vocabulary_order,
-            &self.app_terms,
-            &self.prompt_user_terms,
-        ));
-    }
-
-    /// Captures an owned [`TranscribeHint`] for one segment enqueue using the
-    /// cached Whisper prompt and decode vocabulary from the current prompt
-    /// generation, plus the embedder's current conversation turns.
+    /// Captures a capability-budgeted owned [`TranscribeHint`] for one segment
+    /// enqueue according to the active model's [`HintBudgets`].
     fn transcribe_hint(&self, ports: &Ports<'_>) -> TranscribeHint {
-        let mut terms = self.prompt_terms.clone();
-        let _appended = append_context(&self.context, ports, &mut terms);
-        TranscribeHint {
-            terms,
-            prompt: self.prompt.clone(),
-            context: context::excerpt(&self.context, vocabulary::MAX_PROMPT_CHARS),
+        let budgets = ports.transcriber.active_model().spec().hint_budgets();
+        if let Some(ranked) = &self.ranked_terms {
+            let user = glossary(self.vocabulary_order, ports);
+            let (terms, _) = expand_ranked(ranked, &user, None);
+            assemble_transcribe_hint(&terms, &terms, &self.context, budgets)
+        } else {
+            let base = self.default_glossary.as_deref().unwrap_or_default();
+            let mut vocab_terms = dedup_case_insensitive(base);
+            let _appended = append_context(&self.context, ports, &mut vocab_terms);
+            assemble_transcribe_hint(base, &vocab_terms, &self.context, budgets)
         }
     }
 
     /// Configures how `vocabulary.txt` and `learned.txt` are ordered in
-    /// Whisper's prompt and AI cleanup's glossary. If a recovered failed
-    /// session already built its prompt, it is rebuilt under `order`.
+    /// Whisper's prompt and AI cleanup's glossary. If a recovered failed or
+    /// ready session already snapshotted its default glossary, it is rebuilt
+    /// under `order`.
     #[must_use]
     pub fn with_vocabulary_order(mut self, order: VocabularyOrder, ports: &Ports<'_>) -> Self {
         self.vocabulary_order = order;
-        if self.prompt.is_some() {
-            self.prompt_user_terms = glossary(self.vocabulary_order, ports);
-            self.cache_prompt();
+        if self.default_glossary.is_some() {
+            self.default_glossary = Some(glossary(self.vocabulary_order, ports));
         }
         self
     }
@@ -888,8 +969,7 @@ impl Dictation {
                 .iter()
                 .map(|i| (*i, Slot::Failed("interrupted".to_string())))
                 .collect();
-            this.prompt_user_terms = glossary(this.vocabulary_order, ports);
-            this.cache_prompt();
+            this.default_glossary = Some(glossary(this.vocabulary_order, ports));
             this.phase = Phase::Failed;
             this.error = Some(format!(
                 "The last session was not transcribed. Retry to transcribe its {} recorded {}, or start a new session.",
@@ -1014,9 +1094,7 @@ impl Dictation {
         self.slots.clear();
         self.next_index = 0;
         self.recorded_ms = 0;
-        self.prompt_user_terms = glossary(self.vocabulary_order, ports);
-        self.prompt_app_terms = self.app_terms.iter().map(|a| a.term.clone()).collect();
-        self.cache_prompt();
+        self.default_glossary = Some(glossary(self.vocabulary_order, ports));
         self.text.clear();
         self.raw = None;
         self.error = None;
@@ -1069,14 +1147,19 @@ impl Dictation {
         Ok(())
     }
 
-    /// Replaces process-local app terms, without changing session state or files.
-    pub fn set_terms(&mut self, terms: Vec<AppTerm>) {
-        self.app_terms = app_terms::normalize(terms);
+    /// Replaces process-local ranked vocabulary terms without changing session
+    /// state, revision, events or files. An empty list is still an active
+    /// override that omits the user glossary; call [`Self::clear_ranked_terms`]
+    /// to restore standalone Scriber's default glossary policy.
+    pub fn set_ranked_terms(&mut self, terms: Vec<RankedTerm>) {
+        self.ranked_terms = Some(app_terms::normalize_ranked(terms));
     }
 
-    /// Clears process-local app terms without changing session state.
-    pub fn clear_terms(&mut self) {
-        self.app_terms.clear();
+    /// Clears the process-local ranked vocabulary override, restoring standalone
+    /// Scriber's default glossary policy without changing session state,
+    /// revision, events or files.
+    pub fn clear_ranked_terms(&mut self) {
+        self.ranked_terms = None;
     }
 
     /// Replaces the embedder's conversation turns with `turns`, oldest first
@@ -1169,11 +1252,6 @@ impl Dictation {
     /// Illegal unless ready; the model is missing; the microphone fails.
     pub fn record(&mut self, ports: &Ports<'_>) -> Result<(), DictationError> {
         self.start(Action::Record, Phase::Ready, ports)?;
-        let written: Vec<String> = self.app_terms.iter().map(|a| a.term.clone()).collect();
-        if written != self.prompt_app_terms {
-            self.cache_prompt();
-            self.prompt_app_terms = written;
-        }
         if let Some(lib) = ports.library
             && self.started.is_none()
         {
@@ -1380,7 +1458,7 @@ impl Dictation {
         if session != self.session || self.phase != Phase::Transcribing {
             return;
         }
-        let Some((raw, terms, app_terms)) = self.cleaning.take() else {
+        let Some(cleaning) = self.cleaning.take() else {
             return;
         };
         self.revision = self.revision.wrapping_add(1);
@@ -1393,27 +1471,34 @@ impl Dictation {
         let (text, record) = match result {
             Ok(reply) => {
                 let reply = reply.unwrap_or_default();
-                match cleanup::accept_reply_with_lexicon(
-                    &raw,
+                match cleanup::accept_reply_with_exclusions(
+                    &cleaning.raw,
                     &reply,
-                    &terms,
-                    &app_terms,
+                    &cleaning.terms,
+                    &cleaning.app_terms,
+                    &cleaning.learning_exclusions,
                     ports.lexicon,
                 ) {
                     Ok((clean, learned)) => {
                         if !learned.is_empty() {
                             self.learn_terms(&learned, &learned, ports);
                         }
-                        if clean == raw {
+                        if clean == cleaning.raw {
                             (clean, record(cleanup::UNCHANGED, None, None, None))
                         } else {
-                            (clean, record(cleanup::CLEANED, Some(raw), None, None))
+                            (
+                                clean,
+                                record(cleanup::CLEANED, Some(cleaning.raw), None, None),
+                            )
                         }
                     }
-                    Err(r) => (raw, record(r.label(), None, Some(reply.transcript), None)),
+                    Err(r) => (
+                        cleaning.raw,
+                        record(r.label(), None, Some(reply.transcript), None),
+                    ),
                 }
             }
-            Err(e) => (raw, record(cleanup::FAILED, None, None, Some(e))),
+            Err(e) => (cleaning.raw, record(cleanup::FAILED, None, None, Some(e))),
         };
         self.finish(text, &record, ports);
     }
@@ -1490,22 +1575,35 @@ impl Dictation {
         }
         let text = join(texts);
         if !text.is_empty() && ports.cleaner.is_some() && settings::load(ports.files).cleanup {
-            let mut terms = glossary(self.vocabulary_order, ports);
-            terms.truncate(cleanup::MAX_TERMS);
-            let mut app_terms = Vec::new();
-            for app in &self.app_terms {
-                if !terms
-                    .iter()
-                    .any(|t| t.to_lowercase() == app.term.to_lowercase())
-                {
-                    terms.push(app.term.clone());
-                    app_terms.push(app.clone());
+            let user = glossary(self.vocabulary_order, ports);
+            let (terms, app_terms, learning_exclusions, recorded_context) = if let Some(ranked) =
+                &self.ranked_terms
+            {
+                let (terms, app_terms) = expand_ranked(ranked, &user, Some(cleanup::MAX_TERMS));
+                let explicit = explicit_terms(ranked);
+                let mut exclusions = Vec::new();
+                for app in &explicit {
+                    exclusions.push(app.term.clone());
+                    if let Some(spoken) = &app.spoken {
+                        exclusions.push(spoken.clone());
+                    }
                 }
-            }
-            let appended = append_context(&self.context, ports, &mut terms);
-            self.recorded_context =
-                library::RecordedContext::of(&self.context, appended, &self.app_terms);
-            self.cleaning = Some((text.clone(), terms.clone(), app_terms.clone()));
+                let recorded = library::RecordedContext::of(&self.context, Vec::new(), &explicit);
+                (terms, app_terms, exclusions, recorded)
+            } else {
+                let mut terms = user;
+                terms.truncate(cleanup::MAX_TERMS);
+                let appended = append_context(&self.context, ports, &mut terms);
+                let recorded = library::RecordedContext::of(&self.context, appended, &[]);
+                (terms, Vec::new(), Vec::new(), recorded)
+            };
+            self.recorded_context = recorded_context;
+            self.cleaning = Some(Cleaning {
+                raw: text.clone(),
+                terms: terms.clone(),
+                app_terms: app_terms.clone(),
+                learning_exclusions,
+            });
             let job = Job(Work::Cleanup {
                 session: self.session,
                 text,
@@ -1521,8 +1619,12 @@ impl Dictation {
             reply: None,
             error: None,
         };
-        self.recorded_context =
-            library::RecordedContext::of(&self.context, Vec::new(), &self.app_terms);
+        let explicit = self
+            .ranked_terms
+            .as_deref()
+            .map(explicit_terms)
+            .unwrap_or_default();
+        self.recorded_context = library::RecordedContext::of(&self.context, Vec::new(), &explicit);
         self.finish(text, &record, ports);
     }
 
@@ -1741,5 +1843,34 @@ impl Dictation {
         self.learned.clear();
         self.undo = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::assemble_transcribe_hint;
+    use crate::ports::TranscribeHint;
+    use crate::speech::HintBudgets;
+
+    #[test]
+    fn all_none_budgets_produce_empty_transcribe_hint() {
+        let prompt_terms = vec!["Vortac".to_string(), "Scriber".to_string()];
+        let vocab_terms = vec!["Vortac".to_string(), "StreamRecorder".to_string()];
+        let turns = vec!["Discuss Vortac and StreamRecorder.".to_string()];
+        let hint = assemble_transcribe_hint(
+            &prompt_terms,
+            &vocab_terms,
+            &turns,
+            HintBudgets {
+                prompt_max_chars: None,
+                vocab_max_terms: None,
+                context_max_chars: None,
+            },
+        );
+        assert_eq!(
+            hint,
+            TranscribeHint::default(),
+            "all-None budgets produce an empty TranscribeHint"
+        );
     }
 }
