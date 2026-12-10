@@ -8051,4 +8051,107 @@ mod tests {
         );
         let _r4 = e4.shutdown();
     }
+
+    #[test]
+    fn cached_installed_switch_returns_while_replacement_warm_is_held() {
+        let body = b"cached-switch-gguf-payload";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let dir = TempDir::new().unwrap();
+        write(&dir, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&dir, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+
+        let loaded: LoadedLog = Arc::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let (warm_entered_tx, warm_entered_rx) = mpsc::channel();
+        let (warm_gate_tx, warm_gate_rx) = mpsc::channel::<()>();
+        let warm_gate_rx = Arc::new(Mutex::new(warm_gate_rx));
+        let loaded_for_hook = Arc::clone(&loaded);
+        let mut env = catalog_env(
+            cpu,
+            body,
+            FakeDownloader::default(),
+            Arc::clone(&loaded),
+            Arc::clone(&drops),
+        );
+        env.artifact_digests = synthetic_digests(body);
+        env.on_load = Arc::new(move |path, dev| {
+            if load_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                let _sent = warm_entered_tx.send(());
+                let _released = warm_gate_rx.lock().unwrap().recv_timeout(PATIENCE);
+            }
+            loaded_for_hook
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), dev.and_then(|d| d.device_id.clone())));
+            Ok("cpu".to_string())
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::open_catalog_for_test(config(&dir), env, events(Mutex::new(tx)));
+        let _initial_warm = rx.recv_timeout(PATIENCE).unwrap();
+        let initial = engine.model_status();
+        assert_eq!(
+            (initial.effective_model, initial.loaded),
+            (SpeechModel::ParakeetTdt06bV3, true),
+            "initial Parakeet warm finished"
+        );
+
+        let answered = engine
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(answered.speech_model, "whisper-large-v3-turbo");
+
+        warm_entered_rx.recv_timeout(PATIENCE).unwrap();
+        let during = engine.model_status();
+        assert_eq!(
+            (
+                during.effective_model,
+                during.is_installed(),
+                during.loaded,
+                drops.load(Ordering::SeqCst),
+            ),
+            (SpeechModel::WhisperLargeV3Turbo, true, false, 1),
+            "cached switch released old context and retargeted while replacement Warm is held"
+        );
+        assert_eq!(
+            engine.set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine.settings()
+            }),
+            Err(EngineError::ModelBusy),
+            "overlapping switch stays refused with ModelBusy while replacement Warm runs"
+        );
+
+        warm_gate_tx.send(()).unwrap();
+        let _retarget_event = rx.recv_timeout(PATIENCE).unwrap();
+        let _warm_done_event = rx.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            engine.model_status().loaded,
+            "replacement loaded after Warm releases"
+        );
+        let names: Vec<String> = loaded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                "whisper-large-v3-turbo-Q8_0.gguf"
+            ]
+        );
+        let _report = engine.shutdown();
+    }
 }

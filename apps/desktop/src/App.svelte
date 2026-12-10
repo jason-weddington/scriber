@@ -121,9 +121,22 @@
     gen: number;
     patch: Partial<Settings>;
     isModelAction: boolean;
+    optimisticSpeechModel: SpeechModelId | null;
     errorTarget: 'settings' | 'toggle';
     rollbackOnFailure: boolean;
     onAccepted?: ((saved: Settings, previous: Settings) => void) | undefined;
+  }
+
+  interface PendingSpeechSwitch {
+    opId: number;
+    gen: number;
+    target: SpeechModelId;
+    baseRevision: number;
+    replySettled: boolean;
+    confirmed: boolean;
+    confirmedRevision: number | null;
+    superseded: boolean;
+    reconcileSeq: number | null;
   }
 
   // The latest server/engine-accepted settings, and what the UI shows (which
@@ -134,6 +147,10 @@
   let activeSettingsWrite: SettingsWrite | null = null;
   let settingsWriteQueue: SettingsWrite[] = [];
   let modelActionPending = $state(false);
+  let pendingSpeechModel = $state<SpeechModelId | null>(null);
+  let pendingSpeechSwitch: PendingSpeechSwitch | null = null;
+  let pendingReplySpeechRevision: number | null = null;
+  let speechReconcileSeq = 0;
   let activeModelRetryId = 0;
   let settingsOpen = $state(false);
   let settingsPanel = $state<{ closeDialog: () => void }>();
@@ -238,6 +255,7 @@
   const latest = $derived(levels.at(-1) ?? 0);
   const speechBusy = $derived(
     modelActionPending ||
+      pendingSpeechModel !== null ||
       (webBackend && !settingsLoaded) ||
       snapshot === null ||
       snapshot.phase === 'recording' ||
@@ -301,9 +319,13 @@
 
   function clearPendingSettingsWrites(): void {
     settingsWriteSeq += 1;
+    speechReconcileSeq += 1;
     activeSettingsWrite = null;
     settingsWriteQueue = [];
     modelActionPending = false;
+    pendingSpeechModel = null;
+    pendingSpeechSwitch = null;
+    pendingReplySpeechRevision = null;
     activeModelRetryId += 1;
   }
 
@@ -333,9 +355,34 @@
     const becameReady = next.phase === 'ready' && prev?.phase !== 'ready';
     snapshot = next;
     const reconciledSpeech = next.requestedModel ?? '';
-    acceptedSettings = { ...acceptedSettings, speechModel: reconciledSpeech };
-    if (!modelActionPending) {
-      settings = { ...settings, speechModel: reconciledSpeech };
+    if (pendingReplySpeechRevision === null || next.revision > pendingReplySpeechRevision) {
+      pendingReplySpeechRevision = null;
+      acceptedSettings = { ...acceptedSettings, speechModel: reconciledSpeech };
+      if (!modelActionPending) {
+        settings = { ...settings, speechModel: reconciledSpeech };
+      }
+    }
+    if (pendingSpeechSwitch !== null) {
+      const matchesTarget =
+        next.requestedModel === pendingSpeechSwitch.target &&
+        next.effectiveModel === pendingSpeechSwitch.target;
+      if (!pendingSpeechSwitch.replySettled) {
+        if (!pendingSpeechSwitch.confirmed && matchesTarget) {
+          pendingSpeechSwitch.confirmed = true;
+          pendingSpeechSwitch.confirmedRevision = next.revision;
+          pendingSpeechModel = null;
+        } else if (
+          pendingSpeechSwitch.confirmed &&
+          pendingSpeechSwitch.confirmedRevision !== null &&
+          next.revision > pendingSpeechSwitch.confirmedRevision &&
+          next.requestedModel !== pendingSpeechSwitch.target
+        ) {
+          pendingSpeechSwitch.superseded = true;
+        }
+      } else if (matchesTarget || next.revision > pendingSpeechSwitch.baseRevision) {
+        pendingSpeechSwitch = null;
+        pendingSpeechModel = null;
+      }
     }
     if (pendingRecorderFocus) {
       pendingRecorderFocus = false;
@@ -369,26 +416,79 @@
     }
   }
 
+  function reconcileSpeechSwitch(opId: number, target: SpeechModelId, replyBaseRev: number): void {
+    speechReconcileSeq += 1;
+    const seq = speechReconcileSeq;
+    const gen = sessionGeneration;
+    pendingSpeechSwitch = {
+      opId,
+      gen,
+      target,
+      baseRevision: replyBaseRev,
+      replySettled: true,
+      confirmed: false,
+      confirmedRevision: null,
+      superseded: false,
+      reconcileSeq: seq,
+    };
+    pendingSpeechModel = target;
+    dictationState().then(
+      (next) => {
+        if (gen !== sessionGeneration || pendingSpeechSwitch?.reconcileSeq !== seq) return;
+        const current = snapshot;
+        pendingSpeechSwitch = null;
+        pendingSpeechModel = null;
+        pendingReplySpeechRevision = null;
+        if (current !== null && next.revision < current.revision) {
+          acceptedSettings = { ...acceptedSettings, speechModel: current.requestedModel ?? '' };
+          settings = applyQueuedPatches(acceptedSettings);
+          return;
+        }
+        accept(next);
+      },
+      () => {
+        if (gen !== sessionGeneration || pendingSpeechSwitch?.reconcileSeq !== seq) return;
+        pendingSpeechSwitch = null;
+        pendingSpeechModel = null;
+        pendingReplySpeechRevision = null;
+      },
+    );
+  }
+
   function drainSettingsQueue(): void {
     if (activeSettingsWrite !== null) return;
     const nextOp = settingsWriteQueue.shift();
     if (nextOp === undefined) return;
     activeSettingsWrite = nextOp;
-    const base: Settings =
-      !nextOp.isModelAction && snapshot !== null
-        ? { ...acceptedSettings, speechModel: snapshot.requestedModel ?? '' }
-        : acceptedSettings;
-    const payload: Settings = { ...base, ...nextOp.patch };
+    if (pendingSpeechSwitch !== null && pendingSpeechSwitch.opId === nextOp.id && snapshot !== null) {
+      pendingSpeechSwitch.baseRevision = snapshot.revision;
+    }
+    const payload: Settings = { ...acceptedSettings, ...nextOp.patch };
     settingsSet(payload).then(
       (saved) => {
         if (nextOp.gen !== sessionGeneration || activeSettingsWrite?.id !== nextOp.id) return;
         const previous = acceptedSettings;
-        acceptedSettings =
-          !nextOp.isModelAction && snapshot !== null
-            ? { ...saved, speechModel: snapshot.requestedModel ?? '' }
-            : saved;
+        const ownedSwitch =
+          pendingSpeechSwitch !== null && pendingSpeechSwitch.opId === nextOp.id ? pendingSpeechSwitch : null;
+        if (!nextOp.isModelAction || ownedSwitch?.superseded === true) {
+          acceptedSettings = { ...saved, speechModel: acceptedSettings.speechModel };
+        } else {
+          acceptedSettings = saved;
+          if (snapshot !== null && (snapshot.requestedModel ?? '') !== saved.speechModel) {
+            pendingReplySpeechRevision = snapshot.revision;
+          }
+        }
         activeSettingsWrite = null;
         if (nextOp.isModelAction) modelActionPending = false;
+        if (ownedSwitch !== null) {
+          const target = ownedSwitch.target;
+          if (ownedSwitch.confirmed || saved.speechModel !== target) {
+            pendingSpeechSwitch = null;
+            pendingSpeechModel = null;
+          } else {
+            reconcileSpeechSwitch(nextOp.id, target, snapshot?.revision ?? -1);
+          }
+        }
         if (nextOp.errorTarget === 'settings') settingsError = null;
         else toggleError = null;
         settings = applyQueuedPatches(acceptedSettings);
@@ -399,6 +499,10 @@
         if (nextOp.gen !== sessionGeneration || activeSettingsWrite?.id !== nextOp.id) return;
         activeSettingsWrite = null;
         if (nextOp.isModelAction) modelActionPending = false;
+        if (pendingSpeechSwitch?.opId === nextOp.id) {
+          pendingSpeechSwitch = null;
+          pendingSpeechModel = null;
+        }
         const msg = errorText(e);
         if (nextOp.errorTarget === 'settings') settingsError = msg;
         else toggleError = msg;
@@ -421,19 +525,38 @@
       errorTarget?: 'settings' | 'toggle';
       rollbackOnFailure?: boolean;
       isModelAction?: boolean;
+      optimisticSpeechModel?: SpeechModelId | null;
       onAccepted?: ((saved: Settings, previous: Settings) => void) | undefined;
     } = {},
   ): void {
     if (webBackend && !settingsLoaded) return;
     const isModelAction = opts.isModelAction ?? false;
+    const optimisticSpeechModel = opts.optimisticSpeechModel ?? null;
     if (isModelAction) modelActionPending = true;
     else settings = { ...settings, ...patch };
     settingsWriteSeq += 1;
+    const id = settingsWriteSeq;
+    if (optimisticSpeechModel !== null) {
+      speechReconcileSeq += 1;
+      pendingSpeechModel = optimisticSpeechModel;
+      pendingSpeechSwitch = {
+        opId: id,
+        gen: sessionGeneration,
+        target: optimisticSpeechModel,
+        baseRevision: snapshot?.revision ?? -1,
+        replySettled: false,
+        confirmed: false,
+        confirmedRevision: null,
+        superseded: false,
+        reconcileSeq: null,
+      };
+    }
     settingsWriteQueue.push({
-      id: settingsWriteSeq,
+      id,
       gen: sessionGeneration,
       patch,
       isModelAction,
+      optimisticSpeechModel,
       errorTarget: opts.errorTarget ?? 'settings',
       rollbackOnFailure: opts.rollbackOnFailure ?? false,
       onAccepted: opts.onAccepted,
@@ -467,7 +590,10 @@
   }
 
   function selectSpeechModel(id: SpeechModelId): void {
-    enqueueSettingsWrite({ speechModel: id }, { isModelAction: true, rollbackOnFailure: true });
+    enqueueSettingsWrite(
+      { speechModel: id },
+      { isModelAction: true, rollbackOnFailure: true, optimisticSpeechModel: id },
+    );
   }
 
   function retrySpeechModelDownload(): void {
@@ -494,7 +620,7 @@
     if (snapshot !== null && id === snapshot.effectiveModel) {
       retrySpeechModelDownload();
     } else {
-      selectSpeechModel(id);
+      enqueueSettingsWrite({ speechModel: id }, { isModelAction: true, rollbackOnFailure: true });
     }
   }
 
@@ -721,7 +847,7 @@
       (s) => {
         if (gen !== sessionGeneration) return;
         acceptedSettings =
-          snapshot !== null && !modelActionPending
+          snapshot !== null && !modelActionPending && pendingReplySpeechRevision === null
             ? { ...s, speechModel: snapshot.requestedModel ?? '' }
             : s;
         settings = applyQueuedPatches(acceptedSettings);
@@ -1344,7 +1470,7 @@
     {speechCatalogReady}
     {speechCatalogLoading}
     {speechCatalogError}
-    effectiveModel={snapshot?.effectiveModel ?? null}
+    effectiveModel={pendingSpeechModel ?? snapshot?.effectiveModel ?? null}
     download={snapshot?.download ?? null}
     modelError={snapshot?.modelError ?? null}
     {speechBusy}

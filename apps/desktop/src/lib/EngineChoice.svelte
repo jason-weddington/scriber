@@ -1,8 +1,10 @@
 <script lang="ts">
   // The speech model choice: one radio card per catalog model, each with its
   // publisher, short summary and the five comparison facts aligned across cards.
-  // Installed and checked state follow fresh verified IDs and the authoritative
-  // effectiveModel; active download progress renders only on Snapshot.download.model.
+  // Installed state follows fresh verified IDs; checked/highlighted state follows
+  // App.svelte's projected effectiveModel (immediate optimistic feedback for
+  // installed picks, authoritative gating until verified promotion for missing
+  // models); active download progress renders only on Snapshot.download.model.
   import { percent } from './format';
   import Icon from './Icon.svelte';
   import type { Download, SpeechModelId, SpeechModelSpec } from './types';
@@ -130,18 +132,7 @@
           value={m.id}
           checked={selected}
           disabled={!here || disabled}
-          onchange={(e) => {
-            // Keep DOM radio state aligned with authoritative effectiveModel
-            // until the engine accepts the switch, so a refused switch never
-            // leaves a clicked radio visually checked.
-            e.currentTarget.checked = selected;
-            const group = e.currentTarget.closest('[role="radiogroup"]');
-            if (effectiveModel !== null && catalogReady && installed.includes(effectiveModel)) {
-              const active = group?.querySelector<HTMLInputElement>(
-                `input[type="radio"][value="${effectiveModel}"]`,
-              );
-              if (active !== null && active !== undefined) active.checked = true;
-            }
+          onchange={() => {
             onselect(m.id);
           }}
         />

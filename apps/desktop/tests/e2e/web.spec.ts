@@ -4447,3 +4447,403 @@ test('App renders only the current verified catalog across delayed replies, rebi
     await serverB.close();
   }
 });
+
+test.describe('mobile web Settings speech model optimistic tap', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  test('tapping an installed speech model on mobile web highlights and checks it before a held settings_set resolves', async ({
+    page,
+  }) => {
+    const heldSaves: Array<() => void> = [];
+    const server = await startStandInServer({
+      distDir: testDistDir,
+      installedSpeechModels: ['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo'],
+      onCall: (ctx) => {
+        if (ctx.call === 'settings_set') {
+          const sent = structuredClone(ctx.args.settings as Settings);
+          heldSaves.push(() => {
+            server.setSettings(sent);
+            const nextSnap: Snapshot = {
+              ...server.getSnapshot(),
+              revision: server.getSnapshot().revision + 1,
+              requestedModel: 'parakeet-tdt-0.6b-v3',
+              effectiveModel: 'parakeet-tdt-0.6b-v3',
+            };
+            server.setSnapshot(nextSnap);
+            server.broadcastEvent('dictation-changed', nextSnap);
+            ctx.replyOk(sent);
+          });
+          return true;
+        }
+        return false;
+      },
+    });
+
+    try {
+      await openWeb(page, server.url);
+      await button(page, 'Settings').tap();
+      const dialog = page.getByRole('dialog', { name: 'Settings' });
+      const whisperCard = dialog.locator('.engine[data-model="whisper-large-v3-turbo"]');
+      const whisperRadio = whisperCard.locator('input[type="radio"]');
+      const parakeetCard = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"]');
+      const parakeetRadio = parakeetCard.locator('input[type="radio"]');
+
+      await expect(whisperRadio).toBeChecked();
+      await expect(whisperCard).toHaveClass(/\bon\b/);
+
+      await parakeetRadio.tap();
+      await expect.poll(() => heldSaves.length).toBe(1);
+      // Before settings_set resolves, mobile tap already moved checked state and .engine.on highlight.
+      await expect(parakeetRadio).toBeChecked();
+      await expect(parakeetCard).toHaveClass(/\bon\b/);
+      await expect(whisperRadio).not.toBeChecked();
+      await expect(whisperCard).not.toHaveClass(/\bon\b/);
+
+      heldSaves.shift()?.();
+      await expect(parakeetRadio).toBeEnabled();
+      await expect(parakeetRadio).toBeChecked();
+      await expect(parakeetCard).toHaveClass(/\bon\b/);
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+test('installed optimistic switch stays continuously selected across both event/reply orders and preserves newest requestedModel on queued unrelated edits and remote supersession', async ({
+  page,
+}) => {
+  const sentSettings: Settings[] = [];
+  const heldSaves: Array<{ sent: Settings; replyOk: () => void }> = [];
+  const heldStates: Array<{ reply: (snap: Snapshot) => void; fail: (msg: string) => void }> = [];
+  let holdSettingsSet = false;
+  let holdDictationState = false;
+
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    installedSpeechModels: ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'],
+    onCall: (ctx) => {
+      if (ctx.call === 'settings_set') {
+        const sent = structuredClone(ctx.args.settings as Settings);
+        sentSettings.push(sent);
+        if (holdSettingsSet) {
+          heldSaves.push({
+            sent,
+            replyOk: () => {
+              server.setSettings(sent);
+              ctx.replyOk(sent);
+            },
+          });
+          return true;
+        }
+      }
+      if (ctx.call === 'dictation_state' && holdDictationState) {
+        heldStates.push({
+          reply: (snap) => {
+            ctx.replyOk(snap);
+          },
+          fail: (msg) => {
+            ctx.replyErr(msg);
+          },
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  try {
+    await openWeb(page, server.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const whisperCard = dialog.locator('.engine[data-model="whisper-large-v3-turbo"]');
+    const whisperRadio = whisperCard.locator('input[type="radio"]');
+    const parakeetCard = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"]');
+    const parakeetRadio = parakeetCard.locator('input[type="radio"]');
+    const qwenCard = dialog.locator('.engine[data-model="qwen3-asr-1.7b"]');
+    const qwenRadio = qwenCard.locator('input[type="radio"]');
+    const cleanupSwitch = dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' });
+    const summariesSwitch = dialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' });
+
+    await expect(whisperRadio).toBeChecked();
+
+    // 1. Order A (event-first): click Parakeet -> pre-event/pre-reply checked & .on -> event arrives -> reply arrives.
+    holdSettingsSet = true;
+    await parakeetRadio.click();
+    await expect.poll(() => heldSaves.length).toBe(1);
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+
+    const evParakeet: Snapshot = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3',
+      effectiveModel: 'parakeet-tdt-0.6b-v3',
+    };
+    server.setSnapshot(evParakeet);
+    server.broadcastEvent('dictation-changed', evParakeet);
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+
+    heldSaves.shift()?.replyOk();
+    await expect(parakeetRadio).toBeEnabled();
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+    expect(heldStates).toHaveLength(0);
+
+    // 2. Order B (reply-first) + queued unrelated edit behind reply-first switch:
+    //    Click Whisper, queue cleanup toggle, resolve settings_set BEFORE dictation-changed!
+    holdDictationState = true;
+    await whisperRadio.click();
+    await expect.poll(() => heldSaves.length).toBe(1);
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+
+    await cleanupSwitch.click();
+    await expect(cleanupSwitch).toBeChecked();
+
+    // Reply first to Whisper switch (no dictation-changed event yet).
+    const whisperSwitchSave = heldSaves.shift();
+    whisperSwitchSave?.replyOk();
+
+    // Reconciliation dictation_state is dispatched, Whisper stays continuously checked & .on,
+    // and the queued unrelated edit sends speechModel: 'whisper-large-v3-turbo' (not stale 'parakeet-tdt-0.6b-v3')!
+    await expect.poll(() => heldStates.length).toBe(1);
+    await expect.poll(() => heldSaves.length).toBe(1);
+    expect(heldSaves[0]?.sent).toMatchObject({
+      cleanup: true,
+      speechModel: 'whisper-large-v3-turbo',
+    });
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+    await expect(parakeetRadio).not.toBeChecked();
+    await expect(parakeetCard).not.toHaveClass(/\bon\b/);
+
+    // Release queued cleanup edit reply (still before dictation-changed).
+    heldSaves.shift()?.replyOk();
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+
+    // Now broadcast the confirming dictation-changed for Whisper.
+    const evWhisper: Snapshot = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: 'whisper-large-v3-turbo',
+      effectiveModel: 'whisper-large-v3-turbo',
+    };
+    server.setSnapshot(evWhisper);
+    server.broadcastEvent('dictation-changed', evWhisper);
+    await expect(whisperRadio).toBeEnabled();
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+    // Retired reconciliation callback arriving late cannot disturb confirmed state.
+    heldStates.shift()?.reply(evParakeet);
+    await page.waitForTimeout(30);
+    await expect(whisperRadio).toBeChecked();
+
+    // 3. Superseding remote selection after event-first confirmation (before switch reply) preserves remote selection
+    //    in the next unrelated full settings_set!
+    await parakeetRadio.click();
+    await expect.poll(() => heldSaves.length).toBe(1);
+    const evParakeet2: Snapshot = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3',
+      effectiveModel: 'parakeet-tdt-0.6b-v3',
+    };
+    server.setSnapshot(evParakeet2);
+    server.broadcastEvent('dictation-changed', evParakeet2);
+    const evRemoteQwen: Snapshot = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: 'qwen3-asr-1.7b',
+      effectiveModel: 'qwen3-asr-1.7b',
+    };
+    server.setSnapshot(evRemoteQwen);
+    server.broadcastEvent('dictation-changed', evRemoteQwen);
+    await expect(qwenRadio).toBeChecked();
+    await expect(qwenCard).toHaveClass(/\bon\b/);
+
+    // Now the earlier Parakeet settings_set reply arrives late; superseding remote Qwen must win!
+    heldSaves.shift()?.replyOk();
+    await expect(qwenRadio).toBeEnabled();
+    await expect(qwenRadio).toBeChecked();
+
+    holdSettingsSet = false;
+    const countBeforeSummaries = sentSettings.length;
+    await summariesSwitch.click();
+    await expect.poll(() => sentSettings.length).toBe(countBeforeSummaries + 1);
+    expect(sentSettings.at(-1)).toMatchObject({
+      summaries: false,
+      speechModel: 'qwen3-asr-1.7b',
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test('App retires pending speech selection on rejected or stale dictation_state reconciliation and session reset so later state or new session wins', async ({
+  page,
+}) => {
+  const heldStates: Array<{ reply: (snap: Snapshot) => void; fail: (msg: string) => void }> = [];
+  let holdDictationState = false;
+  let replyOnlySettingsSet = false;
+
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    installedSpeechModels: ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'],
+    onCall: (ctx) => {
+      if (ctx.call === 'settings_set' && replyOnlySettingsSet) {
+        const sent = structuredClone(ctx.args.settings as Settings);
+        server.setSettings(sent);
+        ctx.replyOk(sent);
+        return true;
+      }
+      if (ctx.call === 'dictation_state' && holdDictationState) {
+        heldStates.push({
+          reply: (snap) => {
+            ctx.replyOk(snap);
+          },
+          fail: (msg) => {
+            ctx.replyErr(msg);
+          },
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  try {
+    await attachWebTestHook(page, { reconnectMs: 80 });
+    await openWeb(page, server.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const whisperCard = dialog.locator('.engine[data-model="whisper-large-v3-turbo"]');
+    const whisperRadio = whisperCard.locator('input[type="radio"]');
+    const parakeetCard = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"]');
+    const parakeetRadio = parakeetCard.locator('input[type="radio"]');
+    const qwenCard = dialog.locator('.engine[data-model="qwen3-asr-1.7b"]');
+    const qwenRadio = qwenCard.locator('input[type="radio"]');
+
+    await expect(whisperRadio).toBeChecked();
+    replyOnlySettingsSet = true;
+    holdDictationState = true;
+
+    // 1. Rejected dictation_state retires pending selection; later authoritative state wins.
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+    await expect.poll(() => heldStates.length).toBe(1);
+    heldStates.shift()?.fail('state unavailable');
+    await expect(whisperRadio).toBeEnabled();
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+    await expect(parakeetRadio).not.toBeChecked();
+
+    const authSnap1: Snapshot = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 2,
+      requestedModel: 'qwen3-asr-1.7b',
+      effectiveModel: 'qwen3-asr-1.7b',
+    };
+    server.setSnapshot(authSnap1);
+    server.broadcastEvent('dictation-changed', authSnap1);
+    await expect(qwenRadio).toBeChecked();
+    await expect(qwenCard).toHaveClass(/\bon\b/);
+
+    // 2. Stale dictation_state (older revision than snapshot) retires pending selection cleanly
+    //    and a valid dictation_state confirmation settles a reply-first switch without flicker.
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect.poll(() => heldStates.length).toBe(1);
+    const staleOlderSnap: Snapshot = {
+      ...server.getSnapshot(),
+      revision: authSnap1.revision - 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3',
+      effectiveModel: 'parakeet-tdt-0.6b-v3',
+    };
+    heldStates.shift()?.reply(staleOlderSnap);
+    await expect(qwenRadio).toBeEnabled();
+    await expect(qwenRadio).toBeChecked();
+    await expect(qwenCard).toHaveClass(/\bon\b/);
+    await expect(parakeetRadio).not.toBeChecked();
+
+    // Confirm reply-first switch directly via dictation_state response (no event).
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect.poll(() => heldStates.length).toBe(1);
+    const confirmedByState: Snapshot = {
+      ...server.getSnapshot(),
+      revision: authSnap1.revision + 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3',
+      effectiveModel: 'parakeet-tdt-0.6b-v3',
+    };
+    server.setSnapshot(confirmedByState);
+    heldStates.shift()?.reply(confirmedByState);
+    await expect(parakeetRadio).toBeEnabled();
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+
+    // Reply-first switch superseded by remote dictation-changed, then retired dictation_state rejects harmlessly.
+    await qwenRadio.click();
+    await expect(qwenRadio).toBeChecked();
+    await expect.poll(() => heldStates.length).toBe(1);
+    const supersedingRemote: Snapshot = {
+      ...server.getSnapshot(),
+      revision: confirmedByState.revision + 1,
+      requestedModel: null,
+      effectiveModel: 'whisper-large-v3-turbo',
+    };
+    server.setSnapshot(supersedingRemote);
+    server.broadcastEvent('dictation-changed', supersedingRemote);
+    await expect(whisperRadio).toBeEnabled();
+    await expect(whisperRadio).toBeChecked();
+    heldStates.shift()?.fail('retired reconcile failure');
+    await page.waitForTimeout(30);
+    await expect(whisperRadio).toBeChecked();
+
+    // Stale dictation_state while authoritative requestedModel is null (Automatic) also retires cleanly.
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect.poll(() => heldStates.length).toBe(1);
+    heldStates.shift()?.reply({ ...supersedingRemote, revision: supersedingRemote.revision - 1 });
+    await expect(whisperRadio).toBeEnabled();
+    await expect(whisperRadio).toBeChecked();
+
+    // 3. Session reset (rebind) while reconciliation is held retires old pending selection and ignores retired callback.
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect.poll(() => heldStates.length).toBe(1);
+    const retiredBeforeReset = heldStates.shift();
+
+    // Reset session via disconnect/rebind; server now reports Whisper in the new session.
+    holdDictationState = false;
+    const newSessionSnap: Snapshot = {
+      ...server.getSnapshot(),
+      revision: 1,
+      requestedModel: 'whisper-large-v3-turbo',
+      effectiveModel: 'whisper-large-v3-turbo',
+    };
+    server.setSnapshot(newSessionSnap);
+    server.setSettings({ ...makeDefaultSettings(), speechModel: 'whisper-large-v3-turbo' });
+    server.disconnectAll(1001, 'rebind during pending switch');
+
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperRadio).toBeEnabled();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+
+    // Even if the retired pre-reset dictation_state callback resolves or fails afterward, new session wins.
+    retiredBeforeReset?.reply({
+      ...authSnap1,
+      revision: 99,
+      requestedModel: 'parakeet-tdt-0.6b-v3',
+      effectiveModel: 'parakeet-tdt-0.6b-v3',
+    });
+    await page.waitForTimeout(40);
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+    await expect(parakeetRadio).not.toBeChecked();
+  } finally {
+    await server.close();
+  }
+});

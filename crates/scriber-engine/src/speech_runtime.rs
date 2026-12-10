@@ -40,8 +40,10 @@ const VERIFY_CHUNK_BYTES: usize = 65_536;
 pub enum ModelInstallState {
     /// No file exists at the catalog destination.
     Missing,
-    /// An entry exists at the catalog destination, but its size or SHA-256
-    /// digest does not match the pinned catalog specification.
+    /// An entry exists at the catalog destination (or the destination could
+    /// not be inspected or opened with an error other than not-found), is not
+    /// a regular file, could not be read, or its size or SHA-256 digest does
+    /// not match the pinned catalog specification.
     Invalid,
     /// The file matched the pinned catalog size and SHA-256 digest.
     Verified,
@@ -568,13 +570,19 @@ pub(crate) fn vad_segments_to_seconds(
 }
 
 /// Verifies `path` against `expected_bytes` and `expected_sha256` by streaming
-/// in fixed-size chunks.
+/// in fixed-size chunks. Rejects observed non-regular destinations before
+/// opening them.
 #[must_use]
 pub(crate) fn verify_file(
     path: &Path,
     expected_bytes: u64,
     expected_sha256: &str,
 ) -> ModelInstallState {
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return ModelInstallState::Invalid;
+    }
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return ModelInstallState::Missing,
@@ -1655,6 +1663,30 @@ mod tests {
             ModelInstallState::Invalid,
             "directory matching expected byte length is still Invalid"
         );
+
+        #[cfg(unix)]
+        {
+            let empty_sha = format!("{:x}", Sha256::digest(b""));
+            assert_eq!(
+                verify_file(Path::new("/dev/null"), 0, &empty_sha),
+                ModelInstallState::Invalid,
+                "character device matching empty length and digest is Invalid before open"
+            );
+            let fifo = dir.path().join("non-regular.gguf");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "mkfifo created non-regular fixture"
+            );
+            assert_eq!(
+                verify_file(&fifo, bytes, &sha),
+                ModelInstallState::Invalid,
+                "FIFO is rejected as Invalid without blocking on open"
+            );
+        }
 
         let wrong_len = dir.path().join("short.gguf");
         std::fs::write(&wrong_len, b"short").unwrap();

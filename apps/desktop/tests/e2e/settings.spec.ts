@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 
 import { expect, test } from './fixtures';
 
-import { button, copied, hold, nextFrame, open, press, release, status } from './helpers';
+import { button, copied, expectNoShift, hold, nextFrame, open, press, release, status } from './helpers';
 
 // The settings panel's vocabulary file: its file name (the default one in the
 // data folder until another is picked), Browse… (the native open panel,
@@ -1262,4 +1262,85 @@ test('model-folder change invalidates verified cards immediately and refreshes f
   await modal(page).getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(alert(page)).toHaveCount(0);
   await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeEnabled();
+});
+
+test('selecting an installed speech model shows checked radio and card highlight before settings_set resolves and rolls back cleanly on generic refusal and ModelBusy without layout shift', async ({
+  page,
+}) => {
+  await openSettings(page);
+  const whisperCard = modelCard(page, 'whisper-large-v3-turbo');
+  const whisperRadio = modelRadio(page, 'whisper-large-v3-turbo');
+  const parakeetCard = modelCard(page, 'parakeet-tdt-0.6b-v3');
+  const parakeetRadio = modelRadio(page, 'parakeet-tdt-0.6b-v3');
+  const qwenCard = modelCard(page, 'qwen3-asr-1.7b');
+  const qwenRadio = modelRadio(page, 'qwen3-asr-1.7b');
+
+  await expect(whisperRadio).toBeChecked();
+  await expect(whisperCard).toHaveClass(/\bon\b/);
+
+  // 1. Pre-reply optimistic check & card highlight while settings_set is held.
+  await hold(page, 'settings_set');
+  await parakeetRadio.click();
+  await expect(parakeetRadio).toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
+  await expect(whisperRadio).not.toBeChecked();
+  await expect(whisperCard).not.toHaveClass(/\bon\b/);
+  await expect(parakeetRadio).toBeDisabled();
+
+  await release(page, 'settings_set');
+  await expect(parakeetRadio).toBeEnabled();
+  await expect(parakeetRadio).toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
+  await expect(alert(page)).toHaveCount(0);
+
+  // 2. Generic settings_set refusal rolls back to latest authoritative radio with settingsError.
+  await hold(page, 'settings_set');
+  await page.evaluate(() => {
+    window.__mockBridge?.setFail('settings_set');
+  });
+  await whisperRadio.click();
+  await expect(whisperRadio).toBeChecked();
+  await expect(whisperCard).toHaveClass(/\bon\b/);
+  await expect(parakeetRadio).not.toBeChecked();
+
+  await release(page, 'settings_set');
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
+  await expect(parakeetRadio).toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
+  await expect(whisperRadio).not.toBeChecked();
+  await expect(whisperCard).not.toHaveClass(/\bon\b/);
+  await page.evaluate(() => {
+    window.__mockBridge?.setFail(null);
+  });
+
+  // 3. ModelBusy refusal shows exact error in reserved status row, rolls back, and never shifts the cards.
+  await expectNoShift(page, speechGroup(page), async () => {
+    await hold(page, 'settings_set');
+    await page.evaluate(() => {
+      window.__mockBridge?.setSpeechBusy(true);
+    });
+    await whisperRadio.click();
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperCard).toHaveClass(/\bon\b/);
+    await release(page, 'settings_set');
+    await expect(alert(page)).toHaveText('The speech model is busy.');
+    await expect(parakeetRadio).toBeChecked();
+    await expect(parakeetCard).toHaveClass(/\bon\b/);
+    await expect(whisperRadio).not.toBeChecked();
+    await expect(whisperCard).not.toHaveClass(/\bon\b/);
+  });
+  await page.evaluate(() => {
+    window.__mockBridge?.setSpeechBusy(false);
+  });
+
+  // 4. Uninstalled Download keeps Qwen disabled and unchecked even while settings_set is held.
+  await hold(page, 'settings_set');
+  await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+  await expect(parakeetRadio).toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
+  await expect(qwenRadio).toBeDisabled();
+  await expect(qwenRadio).not.toBeChecked();
+  await expect(qwenCard).not.toHaveClass(/\bon\b/);
+  await release(page, 'settings_set');
+  await expect(qwenRadio).toBeChecked();
 });
