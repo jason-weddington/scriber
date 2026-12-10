@@ -72,7 +72,25 @@ test('every control in Settings is reachable inside the modal scroll body at a c
   await button(page, 'Settings').click();
   const body = page.locator('#settings .settings-body');
   await expect(body).toBeVisible();
-  await expectEveryItemReachable(body.locator(':scope > *'), { container: body, checkAll: true });
+  await expectEveryItemReachable(body.locator(':scope > :not(.engines), :scope > .engines > .engine'), {
+    container: body,
+    checkAll: true,
+  });
+  const fits = await page.evaluate(
+    () =>
+      document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
+  );
+  expect(fits, 'the window itself never scrolls').toBe(true);
+});
+
+test('every speech model card is reachable inside the constrained Settings scroll body', async ({ page }) => {
+  await page.setViewportSize({ width: 520, height: 260 });
+  await open(page);
+  await button(page, 'Settings').click();
+  const body = page.locator('#settings .settings-body');
+  const cards = page.locator('#settings .engine');
+  await expect(cards).toHaveCount(3);
+  await expectEveryItemReachable(cards, { minItems: 3, container: body, checkAll: true });
   const fits = await page.evaluate(
     () =>
       document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,

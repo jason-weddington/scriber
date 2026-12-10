@@ -34,7 +34,7 @@ import {
   type WebUiState,
 } from './bridge-web';
 import { Mock } from './mock';
-import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './types';
+import type { Action, InputDevices, LibraryEntry, Settings, Snapshot, SpeechModelsInfo } from './types';
 
 export { INITIAL_WEB_UI_STATE, projectWebSnapshot, WebCopyError };
 export type {
@@ -116,6 +116,7 @@ export function identify(): void {
         libraryGet,
         libraryCopy,
         settingsGet,
+        speechModels,
         ollamaModels,
         inputDevices,
         settingsSet,
@@ -193,6 +194,13 @@ export async function settingsGet(): Promise<Settings> {
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().settingsGet();
   if (!underTauri()) return mock().settingsGet();
   return invoke<Settings>('settings_get');
+}
+
+/** The speech model catalog and verified installed model IDs. */
+export async function speechModels(): Promise<SpeechModelsInfo> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().speechModels();
+  if (!underTauri()) return mock().speechModels();
+  return invoke<SpeechModelsInfo>('speech_models');
 }
 
 /** The installed Ollama models' names, sorted; rejects when Ollama cannot be reached. */

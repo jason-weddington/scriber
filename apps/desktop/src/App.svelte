@@ -33,6 +33,7 @@
     retryWebConnection,
     settingsGet,
     settingsSet,
+    speechModels,
     vocabularyOpen,
     WebCopyError,
     windowFullscreen,
@@ -67,7 +68,7 @@
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
   import { isIPad, isStandalone } from './lib/standalone';
-  import type { Action, InputDevices, LibraryEntry, Settings, Snapshot } from './lib/types';
+  import type { Action, InputDevices, LibraryEntry, Settings, Snapshot, SpeechModelId, SpeechModelSpec } from './lib/types';
 
   let snapshot = $state<Snapshot | null>(null);
   let loadError = $state<string | null>(null);
@@ -96,8 +97,44 @@
   const TEXT_FIELDS =
     'textarea, select, input:not([type=button], [type=checkbox], [type=radio], [type=submit], [type=reset]), input[role=switch]';
 
-  // The settings, as last read or chosen; the defaults until they load.
-  let settings = $state<Settings>({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: LIBRARY_WIDTH_DEFAULT, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '', modelFolder: '', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' });
+  const DEFAULT_SETTINGS: Settings = {
+    summaries: true,
+    libraryOpen: true,
+    vocabulary: '',
+    cleanup: false,
+    summaryModel: '',
+    cleanupModel: '',
+    libraryWidth: LIBRARY_WIDTH_DEFAULT,
+    inputDevice: '',
+    silenceSplitMs: 0,
+    keepSegments: false,
+    learnedVocabulary: '',
+    modelFolder: '',
+    toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
+    pauseShortcut: DEFAULT_PAUSE_SHORTCUT,
+    copySound: true,
+    speechModel: '',
+  };
+
+  interface SettingsWrite {
+    id: number;
+    gen: number;
+    patch: Partial<Settings>;
+    isModelAction: boolean;
+    errorTarget: 'settings' | 'toggle';
+    rollbackOnFailure: boolean;
+    onAccepted?: ((saved: Settings, previous: Settings) => void) | undefined;
+  }
+
+  // The latest server/engine-accepted settings, and what the UI shows (which
+  // layers queued local edits on top so an earlier reply cannot clobber them).
+  let acceptedSettings: Settings = { ...DEFAULT_SETTINGS };
+  let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
+  let settingsWriteSeq = 0;
+  let activeSettingsWrite: SettingsWrite | null = null;
+  let settingsWriteQueue: SettingsWrite[] = [];
+  let modelActionPending = $state(false);
+  let activeModelRetryId = 0;
   let settingsOpen = $state(false);
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
@@ -105,6 +142,15 @@
   let settingsFromPointer = false;
   let settingsError = $state<string | null>(null);
   let settingsLoaded = $state(!isWebBackend());
+  // The speech model catalog and verified installed IDs, refreshed on Settings
+  // open, folder change, identity/download transitions and web rebind.
+  let speechCatalogModels = $state<SpeechModelSpec[]>([]);
+  let speechInstalled = $state<SpeechModelId[]>([]);
+  let speechCatalogReady = $state(false);
+  let speechCatalogLoading = $state(false);
+  let speechCatalogError = $state<string | null>(null);
+  let speechCatalogSeq = 0;
+  let speechCatalogInFlightKey: string | null = null;
   // The installed Ollama models, listed each time Settings opens; null while
   // the listing is in flight.
   let models = $state<string[] | null>(null);
@@ -190,28 +236,121 @@
   const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot));
   const alert = $derived(snapshot === null ? null : statusAlert(snapshot, actionError));
   const latest = $derived(levels.at(-1) ?? 0);
+  const speechBusy = $derived(
+    modelActionPending ||
+      (webBackend && !settingsLoaded) ||
+      snapshot === null ||
+      snapshot.phase === 'recording' ||
+      snapshot.phase === 'paused' ||
+      snapshot.phase === 'transcribing' ||
+      snapshot.download !== null,
+  );
+
+  function speechCatalogStateKey(): string {
+    const folder = acceptedSettings.modelFolder;
+    const req = snapshot?.requestedModel ?? '';
+    const eff = snapshot?.effectiveModel ?? '';
+    const dl = snapshot?.download?.model ?? '';
+    const err = snapshot?.modelError ?? '';
+    return `${String(sessionGeneration)}|${folder}|${req}|${eff}|${dl}|${err}`;
+  }
+
+  function invalidateSpeechCatalog(clearModels: boolean): void {
+    speechCatalogSeq += 1;
+    speechCatalogInFlightKey = null;
+    speechCatalogReady = false;
+    speechCatalogLoading = false;
+    speechCatalogError = null;
+    speechInstalled = [];
+    if (clearModels) speechCatalogModels = [];
+  }
+
+  function refreshSpeechModels(invalidate = false): void {
+    const key = speechCatalogStateKey();
+    if (speechCatalogInFlightKey === key) return;
+    if (invalidate) {
+      speechCatalogReady = false;
+      speechInstalled = [];
+    }
+    speechCatalogSeq += 1;
+    const seq = speechCatalogSeq;
+    const gen = sessionGeneration;
+    speechCatalogInFlightKey = key;
+    speechCatalogLoading = true;
+    speechCatalogError = null;
+    speechModels().then(
+      (info) => {
+        if (seq !== speechCatalogSeq || gen !== sessionGeneration) return;
+        speechCatalogInFlightKey = null;
+        speechCatalogLoading = false;
+        speechCatalogModels = info.models;
+        speechInstalled = info.installed;
+        speechCatalogReady = true;
+        speechCatalogError = null;
+      },
+      (e: unknown) => {
+        if (seq !== speechCatalogSeq || gen !== sessionGeneration) return;
+        speechCatalogInFlightKey = null;
+        speechCatalogLoading = false;
+        speechCatalogReady = false;
+        speechInstalled = [];
+        speechCatalogError = errorText(e);
+      },
+    );
+  }
+
+  function clearPendingSettingsWrites(): void {
+    settingsWriteSeq += 1;
+    activeSettingsWrite = null;
+    settingsWriteQueue = [];
+    modelActionPending = false;
+    activeModelRetryId += 1;
+  }
+
+  function applyQueuedPatches(base: Settings): Settings {
+    const pending = activeSettingsWrite === null ? settingsWriteQueue : [activeSettingsWrite, ...settingsWriteQueue];
+    let displayed = { ...base };
+    for (const op of pending) {
+      if (!op.isModelAction) displayed = { ...displayed, ...op.patch };
+    }
+    return displayed;
+  }
 
   /** Takes a snapshot unless a newer one has already arrived (commands and events race). */
   function accept(next: Snapshot): void {
     if (!resetSnapshotBaseline && snapshot !== null && next.revision < snapshot.revision) return;
     resetSnapshotBaseline = false;
+    const prev = snapshot;
     // A part closed at a silence moves time into recordedMs while recording
     // goes on: shift the running start by as much, so the shown time stays continuous.
     const t = Date.now();
-    if (next.phase === 'recording' && snapshot?.phase === 'recording' && recordingSince !== null && next.recordedMs > snapshot.recordedMs)
-      recordingSince = t - Math.max(0, snapshot.recordedMs + t - recordingSince - next.recordedMs);
+    if (next.phase === 'recording' && prev?.phase === 'recording' && recordingSince !== null && next.recordedMs > prev.recordedMs)
+      recordingSince = t - Math.max(0, prev.recordedMs + t - recordingSince - next.recordedMs);
     if (next.phase === 'recording') recordingSince ??= Date.now();
     else recordingSince = null;
     if (next.phase !== 'recording' && next.phase !== 'paused') levels = [];
-    if (next.phase === 'finished' && (snapshot?.phase !== 'finished' || snapshot.text !== next.text)) draft = next.text;
-    const becameReady = next.phase === 'ready' && snapshot?.phase !== 'ready';
+    if (next.phase === 'finished' && (prev?.phase !== 'finished' || prev.text !== next.text)) draft = next.text;
+    const becameReady = next.phase === 'ready' && prev?.phase !== 'ready';
     snapshot = next;
+    const reconciledSpeech = next.requestedModel ?? '';
+    acceptedSettings = { ...acceptedSettings, speechModel: reconciledSpeech };
+    if (!modelActionPending) {
+      settings = { ...settings, speechModel: reconciledSpeech };
+    }
     if (pendingRecorderFocus) {
       pendingRecorderFocus = false;
       focusRecorderAfterConnect();
     }
     if (becameReady && !webBackend) listInputs();
     if (next.libraryRevision > listedRevision) void list(next.libraryRevision);
+    const identityChanged =
+      prev !== null &&
+      (next.requestedModel !== prev.requestedModel || next.effectiveModel !== prev.effectiveModel);
+    const downloadFinished = prev !== null && prev.download !== null && next.download === null;
+    if (identityChanged || downloadFinished) {
+      if (settingsOpen) refreshSpeechModels();
+      else invalidateSpeechCatalog(false);
+    }
   }
 
   /** Fetches the library for `revision`; only the latest fetch is kept. */
@@ -230,30 +369,80 @@
     }
   }
 
-  function saveSettings(next: Settings, onOk: () => void, onErr: (msg: string) => void): void {
-    if (webBackend && !settingsLoaded) return;
-    settings = next;
-    const gen = sessionGeneration;
-    settingsSet(next).then(
-      () => {
-        if (gen === sessionGeneration) onOk();
+  function drainSettingsQueue(): void {
+    if (activeSettingsWrite !== null) return;
+    const nextOp = settingsWriteQueue.shift();
+    if (nextOp === undefined) return;
+    activeSettingsWrite = nextOp;
+    const base: Settings =
+      !nextOp.isModelAction && snapshot !== null
+        ? { ...acceptedSettings, speechModel: snapshot.requestedModel ?? '' }
+        : acceptedSettings;
+    const payload: Settings = { ...base, ...nextOp.patch };
+    settingsSet(payload).then(
+      (saved) => {
+        if (nextOp.gen !== sessionGeneration || activeSettingsWrite?.id !== nextOp.id) return;
+        const previous = acceptedSettings;
+        acceptedSettings =
+          !nextOp.isModelAction && snapshot !== null
+            ? { ...saved, speechModel: snapshot.requestedModel ?? '' }
+            : saved;
+        activeSettingsWrite = null;
+        if (nextOp.isModelAction) modelActionPending = false;
+        if (nextOp.errorTarget === 'settings') settingsError = null;
+        else toggleError = null;
+        settings = applyQueuedPatches(acceptedSettings);
+        nextOp.onAccepted?.(acceptedSettings, previous);
+        drainSettingsQueue();
       },
       (e: unknown) => {
-        if (gen === sessionGeneration) onErr(errorText(e));
+        if (nextOp.gen !== sessionGeneration || activeSettingsWrite?.id !== nextOp.id) return;
+        activeSettingsWrite = null;
+        if (nextOp.isModelAction) modelActionPending = false;
+        const msg = errorText(e);
+        if (nextOp.errorTarget === 'settings') settingsError = msg;
+        else toggleError = msg;
+        if (nextOp.rollbackOnFailure) {
+          const restored: Partial<Settings> = {};
+          for (const key of Object.keys(nextOp.patch) as (keyof Settings)[]) {
+            const overwritten = settingsWriteQueue.some((q) => Object.prototype.hasOwnProperty.call(q.patch, key));
+            if (!overwritten) Object.assign(restored, { [key]: acceptedSettings[key] });
+          }
+          settings = { ...settings, ...restored };
+        }
+        drainSettingsQueue();
       },
     );
   }
 
+  function enqueueSettingsWrite(
+    patch: Partial<Settings>,
+    opts: {
+      errorTarget?: 'settings' | 'toggle';
+      rollbackOnFailure?: boolean;
+      isModelAction?: boolean;
+      onAccepted?: ((saved: Settings, previous: Settings) => void) | undefined;
+    } = {},
+  ): void {
+    if (webBackend && !settingsLoaded) return;
+    const isModelAction = opts.isModelAction ?? false;
+    if (isModelAction) modelActionPending = true;
+    else settings = { ...settings, ...patch };
+    settingsWriteSeq += 1;
+    settingsWriteQueue.push({
+      id: settingsWriteSeq,
+      gen: sessionGeneration,
+      patch,
+      isModelAction,
+      errorTarget: opts.errorTarget ?? 'settings',
+      rollbackOnFailure: opts.rollbackOnFailure ?? false,
+      onAccepted: opts.onAccepted,
+    });
+    drainSettingsQueue();
+  }
+
   function toggleLibrary(): void {
-    saveSettings(
-      { ...settings, libraryOpen: !settings.libraryOpen },
-      () => {
-        toggleError = null;
-      },
-      (msg) => {
-        toggleError = msg;
-      },
-    );
+    enqueueSettingsWrite({ libraryOpen: !settings.libraryOpen }, { errorTarget: 'toggle' });
   }
 
   /** The drawer's width while it is dragged or keyed: shown at once, saved by saveLibraryWidth. */
@@ -262,51 +451,51 @@
   }
 
   function saveLibraryWidth(): void {
-    saveSettings(
-      settings,
-      () => {
-        toggleError = null;
-      },
-      (msg) => {
-        toggleError = msg;
-      },
-    );
+    enqueueSettingsWrite({ libraryWidth: settings.libraryWidth }, { errorTarget: 'toggle' });
   }
 
   function setCleanup(on: boolean): void {
-    saveSettings(
-      { ...settings, cleanup: on },
-      () => {
-        settingsError = null;
-      },
-      (msg) => {
-        settingsError = msg;
-      },
-    );
+    enqueueSettingsWrite({ cleanup: on });
   }
 
   function setCopySound(on: boolean): void {
-    saveSettings(
-      { ...settings, copySound: on },
-      () => {
+    enqueueSettingsWrite({ copySound: on });
+  }
+
+  function setSilenceSplit(ms: number): void {
+    enqueueSettingsWrite({ silenceSplitMs: ms });
+  }
+
+  function selectSpeechModel(id: SpeechModelId): void {
+    enqueueSettingsWrite({ speechModel: id }, { isModelAction: true, rollbackOnFailure: true });
+  }
+
+  function retrySpeechModelDownload(): void {
+    modelActionPending = true;
+    activeModelRetryId += 1;
+    const retryId = activeModelRetryId;
+    const gen = sessionGeneration;
+    act('downloadModel', '').then(
+      (next) => {
+        if (gen !== sessionGeneration || retryId !== activeModelRetryId) return;
+        modelActionPending = false;
         settingsError = null;
+        accept(next);
       },
-      (msg) => {
-        settingsError = msg;
+      (e: unknown) => {
+        if (gen !== sessionGeneration || retryId !== activeModelRetryId) return;
+        modelActionPending = false;
+        settingsError = errorText(e);
       },
     );
   }
 
-  function setSilenceSplit(ms: number): void {
-    saveSettings(
-      { ...settings, silenceSplitMs: ms },
-      () => {
-        settingsError = null;
-      },
-      (msg) => {
-        settingsError = msg;
-      },
-    );
+  function downloadSpeechModel(id: SpeechModelId): void {
+    if (snapshot !== null && id === snapshot.effectiveModel) {
+      retrySpeechModelDownload();
+    } else {
+      selectSpeechModel(id);
+    }
   }
 
   /** Lists the installed models in the background; only the latest listing is kept. */
@@ -350,104 +539,41 @@
   /** The microphone menu's choice: an input device's name, or '' for the Mac default. */
   function chooseInput(value: string): void {
     if (value === settings.inputDevice) return;
-    const previous = settings.inputDevice;
-    settings = { ...settings, inputDevice: value };
-    settingsSet(settings).then(
-      () => {
-        toggleError = null;
-      },
-      (e: unknown) => {
-        settings = { ...settings, inputDevice: previous };
-        toggleError = errorText(e);
-      },
-    );
+    enqueueSettingsWrite({ inputDevice: value }, { errorTarget: 'toggle', rollbackOnFailure: true });
   }
 
   /** A captured global shortcut: saved at once, the engine's answer adopted, and put back when the save fails. */
   function setShortcut(value: string): void {
-    const previous = settings.toggleShortcut;
-    settings = { ...settings, toggleShortcut: value };
-    settingsSet(settings).then(
-      (saved) => {
-        settings = saved;
-        settingsError = null;
-      },
-      (e: unknown) => {
-        settings = { ...settings, toggleShortcut: previous };
-        settingsError = errorText(e);
-      },
-    );
+    enqueueSettingsWrite({ toggleShortcut: value }, { rollbackOnFailure: true });
   }
 
   /** A captured pause shortcut: saved at once, the engine's answer adopted, and put back when the save fails. */
   function setPauseShortcut(value: string): void {
-    const previous = settings.pauseShortcut;
-    settings = { ...settings, pauseShortcut: value };
-    settingsSet(settings).then(
-      (saved) => {
-        settings = saved;
-        settingsError = null;
-      },
-      (e: unknown) => {
-        settings = { ...settings, pauseShortcut: previous };
-        settingsError = errorText(e);
-      },
-    );
+    enqueueSettingsWrite({ pauseShortcut: value }, { rollbackOnFailure: true });
   }
 
   function setSummaryModel(name: string): void {
-    saveSettings(
-      { ...settings, summaryModel: name },
-      () => {
-        settingsError = null;
-      },
-      (msg) => {
-        settingsError = msg;
-      },
-    );
+    enqueueSettingsWrite({ summaryModel: name });
   }
 
   function setCleanupModel(name: string): void {
-    saveSettings(
-      { ...settings, cleanupModel: name },
-      () => {
-        settingsError = null;
-      },
-      (msg) => {
-        settingsError = msg;
-      },
-    );
+    enqueueSettingsWrite({ cleanupModel: name });
   }
 
   function setSummaries(on: boolean): void {
-    saveSettings(
-      { ...settings, summaries: on },
-      () => {
-        settingsError = null;
-      },
-      (msg) => {
-        settingsError = msg;
-      },
-    );
+    enqueueSettingsWrite({ summaries: on });
   }
 
   /** Browse…: the open panel picks another glossary file, which is saved at once. */
   function browseVocabulary(): void {
+    const gen = sessionGeneration;
     pickVocabularyFile(settings.vocabulary).then(
       (path) => {
-        if (path === null) return;
-        settings = { ...settings, vocabulary: path };
-        settingsSet(settings).then(
-          () => {
-            settingsError = null;
-          },
-          (e: unknown) => {
-            settingsError = errorText(e);
-          },
-        );
+        if (gen !== sessionGeneration || path === null) return;
+        enqueueSettingsWrite({ vocabulary: path });
       },
       (e: unknown) => {
-        settingsError = errorText(e);
+        if (gen === sessionGeneration) settingsError = errorText(e);
       },
     );
   }
@@ -461,21 +587,14 @@
 
   /** Browse…: the open panel picks another learned list, which is saved at once. */
   function browseLearnedVocabulary(): void {
+    const gen = sessionGeneration;
     pickVocabularyFile(settings.learnedVocabulary).then(
       (path) => {
-        if (path === null) return;
-        settings = { ...settings, learnedVocabulary: path };
-        settingsSet(settings).then(
-          () => {
-            settingsError = null;
-          },
-          (e: unknown) => {
-            settingsError = errorText(e);
-          },
-        );
+        if (gen !== sessionGeneration || path === null) return;
+        enqueueSettingsWrite({ learnedVocabulary: path });
       },
       (e: unknown) => {
-        settingsError = errorText(e);
+        if (gen === sessionGeneration) settingsError = errorText(e);
       },
     );
   }
@@ -489,24 +608,32 @@
 
   /** Browse…: the open panel picks another speech model folder, which is saved and re-read at once. */
   function browseModelFolder(): void {
+    const gen = sessionGeneration;
     pickModelFolder(settings.modelFolder).then(
       (path) => {
-        if (path === null) return;
-        settings = { ...settings, modelFolder: path };
-        settingsSet(settings).then(
-          () => {
-            settingsError = null;
-            dictationState().then(accept, (e: unknown) => {
-              settingsError = errorText(e);
-            });
-          },
-          (e: unknown) => {
-            settingsError = errorText(e);
+        if (gen !== sessionGeneration || path === null) return;
+        enqueueSettingsWrite(
+          { modelFolder: path },
+          {
+            onAccepted: (saved, previous) => {
+              if (saved.modelFolder !== previous.modelFolder) {
+                invalidateSpeechCatalog(false);
+                refreshSpeechModels(true);
+              }
+              dictationState().then(
+                (next) => {
+                  if (gen === sessionGeneration) accept(next);
+                },
+                (e: unknown) => {
+                  if (gen === sessionGeneration) settingsError = errorText(e);
+                },
+              );
+            },
           },
         );
       },
       (e: unknown) => {
-        settingsError = errorText(e);
+        if (gen === sessionGeneration) settingsError = errorText(e);
       },
     );
   }
@@ -593,7 +720,11 @@
     settingsGet().then(
       (s) => {
         if (gen !== sessionGeneration) return;
-        settings = s;
+        acceptedSettings =
+          snapshot !== null && !modelActionPending
+            ? { ...s, speechModel: snapshot.requestedModel ?? '' }
+            : s;
+        settings = applyQueuedPatches(acceptedSettings);
         settingsLoaded = true;
       },
       () => undefined,
@@ -606,16 +737,23 @@
       },
       () => undefined,
     );
-    if (settingsOpen) listModels();
+    if (settingsOpen) {
+      listModels();
+      refreshSpeechModels(true);
+    }
   }
 
   function resetForOriginSwitch(nextOrigin: string): void {
     activeOrigin = nextOrigin;
     sessionGeneration += 1;
+    clearPendingSettingsWrites();
+    invalidateSpeechCatalog(true);
     listing += 1;
     modelListing += 1;
     inputListing += 1;
     entryRequest += 1;
+    acceptedSettings = { ...DEFAULT_SETTINGS };
+    settings = { ...DEFAULT_SETTINGS };
     snapshot = null;
     draft = '';
     recordingSince = null;
@@ -643,6 +781,8 @@
 
   function rebind(): void {
     sessionGeneration += 1;
+    clearPendingSettingsWrites();
+    invalidateSpeechCatalog(false);
     loadError = null;
     resetSnapshotBaseline = true;
     listedRevision = -1;
@@ -751,7 +891,6 @@
     if (origin === 'manual_settings') {
       settingsInitialFocus = 'connect';
       settingsOpen = true;
-      listModels();
     } else {
       pendingRecorderFocus = snapshot === null;
       focusRecorderAfterConnect();
@@ -774,6 +913,7 @@
       settingsInitialFocus = 'connect';
       settingsOpen = true;
       listModels();
+      refreshSpeechModels(true);
     } else {
       focusRecoveryTrigger();
     }
@@ -935,8 +1075,10 @@
 
   function openSettings(fromPointer: boolean): void {
     settingsInitialFocus = 'default';
+    settingsError = null;
     settingsOpen = true;
     listModels();
+    refreshSpeechModels(true);
     settingsFromPointer = fromPointer;
   }
 
@@ -1197,11 +1339,26 @@
     {ollamaDown}
     {ollamaReason}
     {version}
+    speechModels={speechCatalogModels}
+    {speechInstalled}
+    {speechCatalogReady}
+    {speechCatalogLoading}
+    {speechCatalogError}
+    effectiveModel={snapshot?.effectiveModel ?? null}
+    download={snapshot?.download ?? null}
+    modelError={snapshot?.modelError ?? null}
+    {speechBusy}
     web={webBackend}
     settingsReady={settingsLoaded}
     effectiveOrigin={webUi.connection.effectiveOrigin}
     initialFocus={settingsInitialFocus}
     onconnect={openConnectFromSettings}
+    onselectspeechmodel={selectSpeechModel}
+    ondownloadspeechmodel={downloadSpeechModel}
+    onretryspeechmodels={() => {
+      refreshSpeechModels(true);
+    }}
+    onretrydownload={retrySpeechModelDownload}
     onsummaries={setSummaries}
     onsummarymodel={setSummaryModel}
     oncleanupmodel={setCleanupModel}

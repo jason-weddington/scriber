@@ -270,6 +270,59 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('speech model download-to-progress and progress-to-installed', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page);
+          await button(page, 'Settings').click();
+          const dialog = page.getByRole('dialog', { name: 'Settings' });
+          const qwenCard = dialog.locator('.engine[data-model="qwen3-asr-1.7b"]');
+          const whisperCard = dialog.locator('.engine[data-model="whisper-large-v3-turbo"]');
+          const dlBtn = qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ });
+          await expect(dlBtn).toBeVisible();
+          await qwenCard.scrollIntoViewIfNeeded();
+          await nextFrame(page);
+          await hold(page, 'download');
+          await expectNoShift(page, qwenCard, async () => {
+            await expectNoShift(page, whisperCard, async () => {
+              await dlBtn.click();
+              await expect(qwenCard.getByRole('progressbar', { name: 'Downloading Qwen3-ASR 1.7B' })).toBeVisible();
+            });
+          });
+          await expectNoShift(page, qwenCard, async () => {
+            await expectNoShift(page, whisperCard, async () => {
+              await release(page, 'download');
+              await expect(qwenCard.getByRole('radio')).toBeChecked();
+            });
+          });
+          await rowHeight(page);
+        });
+
+        test('speech model busy and catalog failure status feedback', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page);
+          await button(page, 'Settings').click();
+          const dialog = page.getByRole('dialog', { name: 'Settings' });
+          const about = dialog.locator('.about');
+          await about.scrollIntoViewIfNeeded();
+          await nextFrame(page);
+          await page.evaluate(() => {
+            window.__mockBridge?.setSpeechBusy(true);
+          });
+          await expectNoShift(page, dialog, async () => {
+            await expectNoShift(page, page.locator('#summary-model'), async () => {
+              await expectNoShift(page, about, async () => {
+                await dialog
+                  .locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]')
+                  .evaluate((el) => {
+                    (el as HTMLInputElement).click();
+                  });
+                await expect(dialog.getByRole('alert')).toHaveText('The speech model is busy.');
+              });
+            });
+          });
+          await rowHeight(page);
+        });
+
         test('failed undo', async ({ page }) => {
           await page.setViewportSize(size);
           await learnOne(page, { fail: 'undoLearn' });

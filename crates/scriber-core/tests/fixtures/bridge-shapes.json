@@ -148,11 +148,11 @@
         "timing": "timed",
         "hints": "vocabulary",
         "tradeoffs": {
-          "accuracy": "High accuracy on everyday and long dictations with timed phrases.",
-          "sizeMemory": "Smallest download and lowest memory footprint.",
-          "speed": "Fastest local decoding on supported GPUs.",
-          "languages": "Covers 25 European languages.",
-          "licence": "CC-BY-4.0 licence with attribution."
+          "accuracy": "6.3 in 100 words",
+          "sizeMemory": "0.7 GB, 1.1 GB",
+          "speed": "2.5× Whisper",
+          "languages": "25 European",
+          "licence": "CC BY 4.0"
         }
       },
       {
@@ -167,11 +167,11 @@
         "timing": "untimed",
         "hints": "vocabularyAndContext",
         "tradeoffs": {
-          "accuracy": "Highest recognition accuracy with vocabulary and recent-context hints; returns untimed text.",
-          "sizeMemory": "Largest download and highest memory footprint.",
-          "speed": "Moderate decoding speed; faster than Whisper on GPU.",
-          "languages": "Covers 30 languages.",
-          "licence": "Apache-2.0 permissive licence."
+          "accuracy": "5.6 in 100 words",
+          "sizeMemory": "2.2 GB, 2.9 GB",
+          "speed": "0.6× Whisper",
+          "languages": "30",
+          "licence": "Apache 2.0"
         }
       },
       {
@@ -186,11 +186,11 @@
         "timing": "timed",
         "hints": "initialPrompt",
         "tradeoffs": {
-          "accuracy": "Reliable general-purpose accuracy with timed phrases and initial prompt hints.",
-          "sizeMemory": "Medium download and moderate memory footprint.",
-          "speed": "Baseline decoding speed across GPU and CPU backends.",
-          "languages": "Covers 99 languages.",
-          "licence": "MIT permissive licence."
+          "accuracy": "7.8 in 100 words",
+          "sizeMemory": "0.9 GB, 1.0 GB",
+          "speed": "Baseline",
+          "languages": "99",
+          "licence": "MIT"
         }
       }
     ],

@@ -90,10 +90,88 @@ import {
   SILENCE_SPLIT_MAX_MS,
   SILENCE_SPLIT_MIN_MS,
 } from './format';
-import type { Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot, SpeechModelId } from './types';
+import type {
+  Action,
+  Download,
+  InputDevices,
+  LibraryEntry,
+  Phase,
+  Settings,
+  Snapshot,
+  SpeechModelId,
+  SpeechModelSpec,
+  SpeechModelsInfo,
+} from './types';
 
 /** The catalog speech model IDs recognized by the core. */
 const SPEECH_MODELS: readonly SpeechModelId[] = ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'];
+
+/** The canonical speech model catalog specs (crates/scriber-core/src/speech.rs). */
+export const SPEECH_MODEL_SPECS: readonly SpeechModelSpec[] = [
+  {
+    id: 'parakeet-tdt-0.6b-v3',
+    name: 'Parakeet TDT 0.6B v3',
+    filename: 'parakeet-tdt-0.6b-v3-Q8_0.gguf',
+    bytes: 739_508_576,
+    sha256: '5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7',
+    url: 'https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf',
+    languages: '25 European languages',
+    licence: 'CC-BY-4.0',
+    timing: 'timed',
+    hints: 'vocabulary',
+    tradeoffs: {
+      accuracy: '6.3 in 100 words',
+      sizeMemory: '0.7 GB, 1.1 GB',
+      speed: '2.5× Whisper',
+      languages: '25 European',
+      licence: 'CC BY 4.0',
+    },
+  },
+  {
+    id: 'qwen3-asr-1.7b',
+    name: 'Qwen3-ASR 1.7B',
+    filename: 'Qwen3-ASR-1.7B-Q8_0.gguf',
+    bytes: 2_185_030_624,
+    sha256: '9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7',
+    url: 'https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf',
+    languages: '30 languages',
+    licence: 'Apache-2.0',
+    timing: 'untimed',
+    hints: 'vocabularyAndContext',
+    tradeoffs: {
+      accuracy: '5.6 in 100 words',
+      sizeMemory: '2.2 GB, 2.9 GB',
+      speed: '0.6× Whisper',
+      languages: '30',
+      licence: 'Apache 2.0',
+    },
+  },
+  {
+    id: 'whisper-large-v3-turbo',
+    name: 'Whisper large-v3-turbo',
+    filename: 'whisper-large-v3-turbo-Q8_0.gguf',
+    bytes: 886_381_728,
+    sha256: '257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220',
+    url: 'https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf',
+    languages: '99 languages',
+    licence: 'MIT',
+    timing: 'timed',
+    hints: 'initialPrompt',
+    tradeoffs: {
+      accuracy: '7.8 in 100 words',
+      sizeMemory: '0.9 GB, 1.0 GB',
+      speed: 'Baseline',
+      languages: '99',
+      licence: 'MIT',
+    },
+  },
+];
+
+/** Default verified installed speech model IDs, matching bridge-shapes.json. */
+export const DEFAULT_INSTALLED_SPEECH_MODELS: readonly SpeechModelId[] = [
+  'parakeet-tdt-0.6b-v3',
+  'whisper-large-v3-turbo',
+];
 
 /** The pinned catalog metadata for each speech model (crates/scriber-core/src/speech.rs). */
 export const CATALOG_MODELS: Readonly<Record<SpeechModelId, { readonly filename: string; readonly bytes: number }>> = {
@@ -586,10 +664,20 @@ export interface MockHandle {
   readonly browsed: string[];
   /** How many times ollama_models was called. */
   readonly modelListings: number;
+  /** How many times speech_models was called. */
+  readonly speechModelListings: number;
   /** How many times input_devices was called. */
   readonly inputListings: number;
   /** Replaces the other input devices for later listings and Records. */
   setInputs(others: string[]): void;
+  /** Replaces the verified installed speech models (filtered to catalog IDs). */
+  setSpeechModels(installed: readonly string[]): void;
+  /** Configures verified installed speech models for a specific model folder path. */
+  setFolderModels(folder: string, installed: readonly string[]): void;
+  /** Overrides which call name fails (or null to clear). */
+  setFail(call: string | null): void;
+  /** Forces speech-model mutations to refuse with ModelBusy even while apparently idle. */
+  setSpeechBusy(on: boolean): void;
   /** Puts the window in or out of full screen and tells the listeners. */
   setFullscreen(on: boolean): void;
   /** The fake microphone closes the running part at a silence. */
@@ -608,7 +696,7 @@ export class Mock {
   private readonly flaky: boolean;
   private readonly clipboardFails: boolean;
   private readonly long: boolean;
-  private readonly failing: string | null;
+  private failing: string | null;
   private readonly listeners = new Set<(s: Snapshot) => void>();
   private readonly levelListeners = new Set<(level: number) => void>();
   private readonly acts: Action[] = [];
@@ -624,12 +712,19 @@ export class Mock {
   private entries: (LibraryEntry & { transcript: string })[] = [];
   private libraryRevision = 0;
   private modelListings = 0;
+  private speechModelListings = 0;
   private inputListings = 0;
   private inputs: InputDevices;
   private microphone: string | null = null;
   private settings: Settings;
   /** The revisioned saved speech model preference; null means Automatic. */
   private requestedModel: SpeechModelId | null;
+  /** Verified installed speech model IDs in the active model folder. */
+  private installedModels: Set<SpeechModelId>;
+  /** Optional per-folder verified installed IDs for folder-switch tests. */
+  private readonly folderModels = new Map<string, SpeechModelId[]>();
+  /** Simulates engine ModelBusy refusal on an apparently idle session. */
+  private speechBusy = false;
   /** Date.now() at the session's first Record, else null. */
   private started: number | null = null;
   /** The mock's learned.txt, newest first. */
@@ -655,7 +750,6 @@ export class Mock {
   private revision = 0;
   /** Bumped by New and Discard, so a late result from a discarded session is ignored. */
   private session = 0;
-  private modelPresent: boolean;
   /** Bytes received while the model downloads, else null. */
   private received: number | null = null;
   /** The catalog model targeted by the active download. */
@@ -674,7 +768,8 @@ export class Mock {
     // ?hold=<name> holds a call from the start, before launch's download can begin.
     for (const name of params.getAll('hold')) this.handle.hold(name);
     const model = params.get('model');
-    this.modelPresent = model !== 'download' && model !== 'fail';
+    const missingAtLaunch = model === 'download' || model === 'fail';
+    this.installedModels = new Set(missingAtLaunch ? [] : DEFAULT_INSTALLED_SPEECH_MODELS);
     this.downloadFails = model === 'fail';
     this.silent = params.get('mic') === 'silent';
     this.flaky = params.get('transcribe') === 'fail';
@@ -729,12 +824,15 @@ export class Mock {
       this.error = leftover(left);
     }
     // The core's launch: a missing model starts downloading at once.
-    if (!this.modelPresent) void this.download();
+    if (!this.isEffectiveInstalled()) void this.download();
   }
 
   get handle(): MockHandle {
     const listings = (): number => this.modelListings;
+    const speechListings = (): number => this.speechModelListings;
     const inputListings = (): number => this.inputListings;
+    const filterCatalogIds = (ids: readonly string[]): SpeechModelId[] =>
+      SPEECH_MODELS.filter((id) => ids.includes(id));
     return {
       hold: (name) => {
         let open = (): void => undefined;
@@ -759,11 +857,26 @@ export class Mock {
       get modelListings() {
         return listings();
       },
+      get speechModelListings() {
+        return speechListings();
+      },
       get inputListings() {
         return inputListings();
       },
       setInputs: (others) => {
         this.inputs = { ...this.inputs, others: [...others] };
+      },
+      setSpeechModels: (ids) => {
+        this.installedModels = new Set(filterCatalogIds(ids));
+      },
+      setFolderModels: (folder, ids) => {
+        this.folderModels.set(folder, filterCatalogIds(ids));
+      },
+      setFail: (call) => {
+        this.failing = call;
+      },
+      setSpeechBusy: (on) => {
+        this.speechBusy = on;
       },
       split: () => {
         this.split();
@@ -782,9 +895,19 @@ export class Mock {
     return this.requestedModel ?? MOCK_EFFECTIVE_MODEL;
   }
 
+  private isEffectiveInstalled(): boolean {
+    return this.installedModels.has(this.effectiveModel());
+  }
+
   /** Whether recording, transcribing or downloading blocks changing the speech model. */
   private isBusy(): boolean {
-    return this.phase === 'recording' || this.phase === 'paused' || this.phase === 'transcribing' || this.received !== null;
+    return (
+      this.speechBusy ||
+      this.phase === 'recording' ||
+      this.phase === 'paused' ||
+      this.phase === 'transcribing' ||
+      this.received !== null
+    );
   }
 
   snapshot(): Snapshot {
@@ -819,7 +942,7 @@ export class Mock {
 
   /** The core's model_error: why the model is missing, unless it is downloading. */
   private modelError(): string | null {
-    if (this.modelPresent || this.received !== null) return null;
+    if (this.isEffectiveInstalled() || this.received !== null) return null;
     const filename = CATALOG_MODELS[this.effectiveModel()].filename;
     return this.downloadError === null ? modelMissing(`${this.resolved().modelFolder}/${filename}`) : downloadFailed(this.downloadError);
   }
@@ -896,6 +1019,8 @@ export class Mock {
       settings.modelFolder === '' ? this.settings.modelFolder : settings.modelFolder === DEFAULT_MODEL_FOLDER ? '' : settings.modelFolder;
     const nextRequested = parseSpeechModel(settings.speechModel);
     const prevRequested = this.requestedModel;
+    const prevEffective = this.effectiveModel();
+    const prevFolder = this.resolved().modelFolder;
     if (nextRequested !== prevRequested && this.isBusy()) throw new Error(MODEL_BUSY);
     this.requestedModel = nextRequested;
     this.settings = {
@@ -910,11 +1035,38 @@ export class Mock {
       speechModel: nextRequested ?? '',
     };
     const answered = this.resolved();
+    if (answered.modelFolder !== prevFolder && this.folderModels.has(answered.modelFolder)) {
+      this.installedModels = new Set(this.folderModels.get(answered.modelFolder));
+      this.downloadError = null;
+    }
+    const nextEffective = this.effectiveModel();
     if (nextRequested !== prevRequested) {
+      if (nextEffective !== prevEffective) {
+        this.downloadError = null;
+        if (!this.installedModels.has(nextEffective)) {
+          this.downloadModel = nextEffective;
+          this.received = 0;
+          this.revision += 1;
+          this.announce();
+          void this.download();
+          return answered;
+        }
+      }
       this.revision += 1;
       this.announce();
     }
     return answered;
+  }
+
+  /** The speech model catalog and verified installed IDs, in catalog order. */
+  async speechModels(): Promise<SpeechModelsInfo> {
+    this.speechModelListings += 1;
+    await this.gate('speech_models');
+    this.check('speech_models');
+    return {
+      models: SPEECH_MODEL_SPECS.map((spec) => ({ ...spec, tradeoffs: { ...spec.tradeoffs } })),
+      installed: SPEECH_MODELS.filter((id) => this.installedModels.has(id)),
+    };
   }
 
   /** The installed Ollama models, or a rejection under ?ollama=down. */
@@ -1004,7 +1156,8 @@ export class Mock {
     await this.gate('dictation_act');
     if (this.failing === action) throw new Error(`Mock failure: ${action}`);
     if (action === 'downloadModel') {
-      if (this.modelPresent || this.received !== null) throw new Error(NO_DOWNLOAD);
+      if (this.speechBusy) throw new Error(MODEL_BUSY);
+      if (this.isEffectiveInstalled() || this.received !== null) throw new Error(NO_DOWNLOAD);
       this.downloadModel = this.effectiveModel();
       this.received = 0;
       this.revision += 1;
@@ -1021,7 +1174,7 @@ export class Mock {
         break;
       case 'record':
       case 'resume':
-        if (!this.modelPresent) throw new Error(this.modelError() ?? DOWNLOADING);
+        if (!this.isEffectiveInstalled()) throw new Error(this.modelError() ?? DOWNLOADING);
         {
           const opened = this.openInput();
           this.microphone = opened.name;
@@ -1172,7 +1325,7 @@ export class Mock {
     for (let step = 1; step <= DOWNLOAD_STEPS; step++) {
       await this.gate('download');
       await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_STEP_MS));
-      if (this.downloadFails && attempt === 1 && step === 3) {
+      if ((this.downloadFails || this.failing === 'download') && attempt === 1 && step === 3) {
         this.received = null;
         this.downloadError = DOWNLOAD_REASON;
         this.revision += 1;
@@ -1183,9 +1336,10 @@ export class Mock {
       this.revision += 1;
       this.announce();
     }
+    await this.gate('download_verify');
     this.received = null;
     this.downloadError = null;
-    this.modelPresent = true;
+    this.installedModels.add(target);
     this.revision += 1;
     this.announce();
   }

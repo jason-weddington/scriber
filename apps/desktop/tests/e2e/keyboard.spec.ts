@@ -561,7 +561,7 @@ async function listings(page: Page): Promise<number | undefined> {
 }
 
 const settings = (page: Page) => page.getByRole('dialog', { name: 'Settings' });
-const vocabulary = (page: Page) => page.getByRole('textbox', { name: 'Vocabulary file', exact: true });
+const checkedSpeechModel = (page: Page) => settings(page).getByRole('radio', { name: /Whisper large-v3-turbo/ });
 
 test('⌘, opens Settings when ready, without acting', async ({ page }) => {
   await open(page);
@@ -569,7 +569,7 @@ test('⌘, opens Settings when ready, without acting', async ({ page }) => {
   await expect(status(page)).toHaveText('Click Record and start talking.');
   await key(page, 'Meta+Comma');
   await expect(settings(page)).toBeVisible();
-  await expect(vocabulary(page)).toBeFocused();
+  await expect(checkedSpeechModel(page)).toBeFocused();
   expect(await acts(page)).toEqual(['new']);
 });
 
@@ -666,7 +666,7 @@ test('⌘, lists the models once and does nothing while Settings is open', async
   await nextFrame(page);
   expect(await listings(page)).toBe(1);
   await expect(settings(page)).toHaveCount(1);
-  await expect(vocabulary(page)).toBeFocused();
+  await expect(checkedSpeechModel(page)).toBeFocused();
 });
 
 test('⌘, in the microphone menu does nothing', async ({ page }) => {

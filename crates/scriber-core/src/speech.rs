@@ -108,12 +108,11 @@ impl SpeechModel {
                 timing: Timing::Timed,
                 hints: HintSupport::Vocabulary,
                 tradeoffs: TradeoffNotes {
-                    accuracy: "High accuracy on everyday and long dictations with timed phrases."
-                        .to_string(),
-                    size_memory: "Smallest download and lowest memory footprint.".to_string(),
-                    speed: "Fastest local decoding on supported GPUs.".to_string(),
-                    languages: "Covers 25 European languages.".to_string(),
-                    licence: "CC-BY-4.0 licence with attribution.".to_string(),
+                    accuracy: "6.3 in 100 words".to_string(),
+                    size_memory: "0.7 GB, 1.1 GB".to_string(),
+                    speed: "2.5× Whisper".to_string(),
+                    languages: "25 European".to_string(),
+                    licence: "CC BY 4.0".to_string(),
                 },
             },
             Self::Qwen3Asr17b => SpeechModelSpec {
@@ -128,12 +127,11 @@ impl SpeechModel {
                 timing: Timing::Untimed,
                 hints: HintSupport::VocabularyAndContext,
                 tradeoffs: TradeoffNotes {
-                    accuracy: "Highest recognition accuracy with vocabulary and recent-context hints; returns untimed text."
-                        .to_string(),
-                    size_memory: "Largest download and highest memory footprint.".to_string(),
-                    speed: "Moderate decoding speed; faster than Whisper on GPU.".to_string(),
-                    languages: "Covers 30 languages.".to_string(),
-                    licence: "Apache-2.0 permissive licence.".to_string(),
+                    accuracy: "5.6 in 100 words".to_string(),
+                    size_memory: "2.2 GB, 2.9 GB".to_string(),
+                    speed: "0.6× Whisper".to_string(),
+                    languages: "30".to_string(),
+                    licence: "Apache 2.0".to_string(),
                 },
             },
             Self::WhisperLargeV3Turbo => SpeechModelSpec {
@@ -148,12 +146,11 @@ impl SpeechModel {
                 timing: Timing::Timed,
                 hints: HintSupport::InitialPrompt,
                 tradeoffs: TradeoffNotes {
-                    accuracy: "Reliable general-purpose accuracy with timed phrases and initial prompt hints."
-                        .to_string(),
-                    size_memory: "Medium download and moderate memory footprint.".to_string(),
-                    speed: "Baseline decoding speed across GPU and CPU backends.".to_string(),
-                    languages: "Covers 99 languages.".to_string(),
-                    licence: "MIT permissive licence.".to_string(),
+                    accuracy: "7.8 in 100 words".to_string(),
+                    size_memory: "0.9 GB, 1.0 GB".to_string(),
+                    speed: "Baseline".to_string(),
+                    languages: "99".to_string(),
+                    licence: "MIT".to_string(),
                 },
             },
         }

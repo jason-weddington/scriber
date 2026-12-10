@@ -13,6 +13,9 @@ import { extname, resolve, sep } from 'node:path';
  * @typedef {import('../../src/lib/types').LibraryEntry} LibraryEntry
  * @typedef {import('../../src/lib/types').Settings} Settings
  * @typedef {import('../../src/lib/types').Snapshot} Snapshot
+ * @typedef {import('../../src/lib/types').SpeechModelId} SpeechModelId
+ * @typedef {import('../../src/lib/types').SpeechModelSpec} SpeechModelSpec
+ * @typedef {import('../../src/lib/types').SpeechModelsInfo} SpeechModelsInfo
  */
 
 /**
@@ -91,6 +94,7 @@ import { extname, resolve, sep } from 'node:path';
  * @property {Settings} [initialSettings]
  * @property {Array<{ entry: LibraryEntry; transcript: string }>} [initialLibrary]
  * @property {string[]} [ollamaModels]
+ * @property {SpeechModelId[]} [installedSpeechModels]
  * @property {RpcInterceptor} [onCall]
  */
 
@@ -118,16 +122,99 @@ const MIME_TYPES = {
 
 const MAX_FRAME_BYTES = 1_048_576;
 
-/** @typedef {import('../../src/lib/types').SpeechModelId} SpeechModelId */
+/** @type {readonly SpeechModelId[]} */
+const SPEECH_MODEL_ORDER = ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'];
 
-const SPEECH_MODELS = new Set(['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo']);
+const SPEECH_MODELS = new Set(SPEECH_MODEL_ORDER);
+
+/** @type {readonly SpeechModelSpec[]} */
+export const SPEECH_MODEL_SPECS = [
+  {
+    id: 'parakeet-tdt-0.6b-v3',
+    name: 'Parakeet TDT 0.6B v3',
+    filename: 'parakeet-tdt-0.6b-v3-Q8_0.gguf',
+    bytes: 739_508_576,
+    sha256: '5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7',
+    url: 'https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf',
+    languages: '25 European languages',
+    licence: 'CC-BY-4.0',
+    timing: 'timed',
+    hints: 'vocabulary',
+    tradeoffs: {
+      accuracy: '6.3 in 100 words',
+      sizeMemory: '0.7 GB, 1.1 GB',
+      speed: '2.5× Whisper',
+      languages: '25 European',
+      licence: 'CC BY 4.0',
+    },
+  },
+  {
+    id: 'qwen3-asr-1.7b',
+    name: 'Qwen3-ASR 1.7B',
+    filename: 'Qwen3-ASR-1.7B-Q8_0.gguf',
+    bytes: 2_185_030_624,
+    sha256: '9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7',
+    url: 'https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf',
+    languages: '30 languages',
+    licence: 'Apache-2.0',
+    timing: 'untimed',
+    hints: 'vocabularyAndContext',
+    tradeoffs: {
+      accuracy: '5.6 in 100 words',
+      sizeMemory: '2.2 GB, 2.9 GB',
+      speed: '0.6× Whisper',
+      languages: '30',
+      licence: 'Apache 2.0',
+    },
+  },
+  {
+    id: 'whisper-large-v3-turbo',
+    name: 'Whisper large-v3-turbo',
+    filename: 'whisper-large-v3-turbo-Q8_0.gguf',
+    bytes: 886_381_728,
+    sha256: '257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220',
+    url: 'https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf',
+    languages: '99 languages',
+    licence: 'MIT',
+    timing: 'timed',
+    hints: 'initialPrompt',
+    tradeoffs: {
+      accuracy: '7.8 in 100 words',
+      sizeMemory: '0.9 GB, 1.0 GB',
+      speed: 'Baseline',
+      languages: '99',
+      licence: 'MIT',
+    },
+  },
+];
+
+/** @type {Readonly<Record<SpeechModelId, number>>} */
+const MODEL_BYTES_BY_ID = {
+  'parakeet-tdt-0.6b-v3': 739_508_576,
+  'qwen3-asr-1.7b': 2_185_030_624,
+  'whisper-large-v3-turbo': 886_381_728,
+};
+
+/**
+ * @param {Iterable<string>} ids
+ * @returns {SpeechModelsInfo}
+ */
+export function makeSpeechModelsInfo(ids = ['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']) {
+  const present = new Set(ids);
+  return {
+    models: structuredClone(/** @type {SpeechModelSpec[]} */ ([...SPEECH_MODEL_SPECS])),
+    installed: SPEECH_MODEL_ORDER.filter((id) => present.has(id)),
+  };
+}
 
 /**
  * @param {unknown} value
  * @returns {SpeechModelId | null}
  */
 function parseSpeechModel(value) {
-  return typeof value === 'string' && SPEECH_MODELS.has(value) ? /** @type {SpeechModelId} */ (value) : null;
+  return typeof value === 'string' && SPEECH_MODELS.has(/** @type {SpeechModelId} */ (value))
+    ? /** @type {SpeechModelId} */ (value)
+    : null;
 }
 
 /** @returns {Snapshot} */
@@ -206,14 +293,27 @@ export async function startStandInServer(options) {
   let helloMode = options.helloMode ?? 'ok';
   const csp = options.csp ?? DEFAULT_WEB_CSP;
 
-  /** @type {Snapshot} */
-  let snapshot = options.initialSnapshot ? structuredClone(options.initialSnapshot) : makeDefaultSnapshot();
   /** @type {Settings} */
   let settings = options.initialSettings ? structuredClone(options.initialSettings) : makeDefaultSettings();
+  /** @type {Snapshot} */
+  let snapshot = options.initialSnapshot ? structuredClone(options.initialSnapshot) : makeDefaultSnapshot();
+  if (!options.initialSnapshot) {
+    const requested = parseSpeechModel(settings.speechModel);
+    if (requested !== null) {
+      snapshot.requestedModel = requested;
+      snapshot.effectiveModel = requested;
+    }
+  }
   /** @type {Array<{ entry: LibraryEntry; transcript: string }>} */
   let library = options.initialLibrary ? structuredClone(options.initialLibrary) : [];
   /** @type {string[]} */
   let models = options.ollamaModels ? [...options.ollamaModels] : ['gemma3:4b', 'qwen3.8:27b-mlx'];
+  /** @type {Set<SpeechModelId>} */
+  let installedSpeechModels = new Set(
+    (options.installedSpeechModels ?? ['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']).filter((id) =>
+      SPEECH_MODELS.has(id),
+    ),
+  );
   /** @type {RpcInterceptor | undefined} */
   let onCall = options.onCall;
 
@@ -398,6 +498,19 @@ export async function startStandInServer(options) {
       return { ok: snapshot };
     }
     if (action === 'downloadModel') {
+      if (!installedSpeechModels.has(snapshot.effectiveModel)) {
+        snapshot = {
+          ...snapshot,
+          revision: snapshot.revision + 1,
+          modelError: null,
+          download: {
+            model: snapshot.effectiveModel,
+            receivedBytes: 0,
+            totalBytes: MODEL_BYTES_BY_ID[snapshot.effectiveModel],
+          },
+        };
+        return { ok: snapshot };
+      }
       snapshot = {
         ...snapshot,
         revision: snapshot.revision + 1,
@@ -691,11 +804,24 @@ export async function startStandInServer(options) {
             }
             settings = nextSettings;
             if (changed) {
+              const nextEffective = nextRequested ?? 'whisper-large-v3-turbo';
+              const targetChanged = nextEffective !== snapshot.effectiveModel;
+              const missing = targetChanged && !installedSpeechModels.has(nextEffective);
               snapshot = {
                 ...snapshot,
                 revision: snapshot.revision + 1,
                 requestedModel: nextRequested,
-                effectiveModel: nextRequested ?? 'whisper-large-v3-turbo',
+                effectiveModel: nextEffective,
+                ...(targetChanged ? { modelError: null } : {}),
+                ...(missing
+                  ? {
+                      download: {
+                        model: nextEffective,
+                        receivedBytes: 0,
+                        totalBytes: MODEL_BYTES_BY_ID[nextEffective],
+                      },
+                    }
+                  : {}),
               };
             }
             replyOk(settings);
@@ -704,6 +830,13 @@ export async function startStandInServer(options) {
             }
             return;
           }
+          case 'speech_models':
+            if (argKeys.length > 0) {
+              replyErr('Invalid arguments for speech_models.');
+              return;
+            }
+            replyOk(makeSpeechModelsInfo(installedSpeechModels));
+            return;
           case 'ollama_models':
             replyOk(models);
             return;
@@ -785,6 +918,51 @@ export async function startStandInServer(options) {
     /** @param {string[]} next */
     setOllamaModels(next) {
       models = [...next];
+    },
+    getInstalledSpeechModels() {
+      return SPEECH_MODEL_ORDER.filter((id) => installedSpeechModels.has(id));
+    },
+    /** @param {readonly SpeechModelId[]} next */
+    setInstalledSpeechModels(next) {
+      installedSpeechModels = new Set(next.filter((id) => SPEECH_MODELS.has(id)));
+    },
+    /**
+     * @param {SpeechModelId} model
+     * @param {number} receivedBytes
+     */
+    emitDownloadProgress(model, receivedBytes) {
+      snapshot = {
+        ...snapshot,
+        revision: snapshot.revision + 1,
+        modelError: null,
+        download: {
+          model,
+          receivedBytes,
+          totalBytes: MODEL_BYTES_BY_ID[model],
+        },
+      };
+      broadcastEvent('dictation-changed', snapshot);
+    },
+    /** @param {SpeechModelId} model */
+    completeDownload(model) {
+      installedSpeechModels.add(model);
+      snapshot = {
+        ...snapshot,
+        revision: snapshot.revision + 1,
+        modelError: null,
+        download: null,
+      };
+      broadcastEvent('dictation-changed', snapshot);
+    },
+    /** @param {string} reason */
+    failDownload(reason) {
+      snapshot = {
+        ...snapshot,
+        revision: snapshot.revision + 1,
+        modelError: `Could not download the speech model: ${reason}.`,
+        download: null,
+      };
+      broadcastEvent('dictation-changed', snapshot);
     },
     /** @param {string} next */
     setToken(next) {

@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 
 import { expect, test } from './fixtures';
 
-import { button, copied, nextFrame, open, press, release, status } from './helpers';
+import { button, copied, hold, nextFrame, open, press, release, status } from './helpers';
 
 // The settings panel's vocabulary file: its file name (the default one in the
 // data folder until another is picked), Browse… (the native open panel,
@@ -530,15 +530,17 @@ test('a modal taller than the window scrolls inside itself', async ({ page }) =>
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
 });
 
-test('the vocabulary path has the focus on opening, by click or by Enter', async ({ page }) => {
+test('the checked speech model radio has the focus on opening, by click or by Enter', async ({ page }) => {
   await open(page);
   await button(page, 'Settings').click();
-  await expect(path(page)).toBeFocused();
+  const whisper = modal(page).getByRole('radio', { name: /Whisper large-v3-turbo/ });
+  await expect(whisper).toBeChecked();
+  await expect(whisper).toBeFocused();
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await button(page, 'Settings').focus();
   await page.keyboard.press('Enter');
-  await expect(path(page)).toBeFocused();
+  await expect(whisper).toBeFocused();
 });
 
 test('Tab stays inside the modal', async ({ page }) => {
@@ -911,4 +913,285 @@ test('capturing the toggle adopts the pause shortcut the engine answered', async
   await expect(shortcutButton(page)).toHaveText('⌥⌘D');
   await expect(pauseButton(page)).toHaveText('⌥⌘P');
   await expect(pauseButton(page)).toHaveAttribute('aria-keyshortcuts', 'Alt+Meta+P');
+});
+
+// ---- multi-engine speech model cards ---------------------------------------
+
+function speechGroup(page: Page) {
+  return modal(page).getByRole('radiogroup', { name: 'Speech model', exact: true });
+}
+
+function modelCard(page: Page, id: string) {
+  return speechGroup(page).locator(`.engine[data-model="${id}"]`);
+}
+
+function modelRadio(page: Page, id: string) {
+  return modelCard(page, id).getByRole('radio');
+}
+
+test('Speech model cards display catalog names, publishers, summaries and five comparison facts in catalog order above the folder control', async ({
+  page,
+}) => {
+  await openSettings(page);
+  const group = speechGroup(page);
+  await expect(group).toBeVisible();
+  const cards = group.locator('.engine');
+  await expect(cards).toHaveCount(3);
+
+  const expected = [
+    {
+      id: 'parakeet-tdt-0.6b-v3',
+      name: 'Parakeet TDT 0.6B v3',
+      by: 'NVIDIA',
+      line: 'Fast and accurate, even on long dictations.',
+      facts: ['6.3 in 100 words', '2.5× Whisper', '0.7 GB, 1.1 GB', '25 European', 'CC BY 4.0'],
+      installed: true,
+    },
+    {
+      id: 'qwen3-asr-1.7b',
+      name: 'Qwen3-ASR 1.7B',
+      by: 'Qwen',
+      line: 'The most accurate. Slower, and needs more memory.',
+      facts: ['5.6 in 100 words', '0.6× Whisper', '2.2 GB, 2.9 GB', '30', 'Apache 2.0'],
+      installed: false,
+    },
+    {
+      id: 'whisper-large-v3-turbo',
+      name: 'Whisper large-v3-turbo',
+      by: 'OpenAI',
+      line: 'Understands the most languages.',
+      facts: ['7.8 in 100 words', 'Baseline', '0.9 GB, 1.0 GB', '99', 'MIT'],
+      installed: true,
+    },
+  ] as const;
+
+  for (const [i, item] of expected.entries()) {
+    const card = cards.nth(i);
+    await expect(card).toHaveAttribute('data-model', item.id);
+    await expect(card.locator('.name')).toHaveText(item.name);
+    await expect(card.locator('.by')).toHaveText(item.by);
+    await expect(card.locator('.line')).toHaveText(item.line);
+    await expect(card.locator('.facts dt')).toHaveText(['Mistakes', 'Speed', 'Size, memory', 'Languages', 'Licence']);
+    await expect(card.locator('.facts dd')).toHaveText([...item.facts]);
+    if (item.installed) {
+      await expect(card.getByRole('radio')).toBeEnabled();
+      await expect(card.getByRole('button')).toHaveCount(0);
+    } else {
+      await expect(card.getByRole('radio')).toBeDisabled();
+      await expect(card.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ })).toHaveText('Download Qwen3-ASR 1.7B 2.2 GB');
+    }
+  }
+
+  // Mounted first in Speech model section, above the desktop-only Speech model folder control.
+  const groupBox = await group.boundingBox();
+  const folderBox = await modelGroup(page).boundingBox();
+  expect(groupBox).not.toBeNull();
+  expect(folderBox).not.toBeNull();
+  expect((groupBox?.y ?? 0) + (groupBox?.height ?? 0)).toBeLessThanOrEqual(folderBox?.y ?? 0);
+});
+
+test('ordinary-open focus falls back to silence split while loading, transfers on arrival, preserves user-moved focus, and supports keyboard navigation', async ({
+  page,
+}) => {
+  await open(page, { hold: 'speech_models' });
+  await button(page, 'Settings').click();
+  await expect(splitSelect(page)).toBeFocused();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
+
+  // Delayed catalog arrival transfers fallback focus to the checked verified radio.
+  await release(page, 'speech_models');
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeFocused();
+
+  // Keyboard navigation inside the Speech model radiogroup switches installed models.
+  await page.keyboard.press('ArrowUp');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeFocused();
+
+  // Reopen with delayed catalog while the same open request is already in flight: overlapping open coalesces to one request.
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await hold(page, 'speech_models');
+  const beforeCoalesce = await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0);
+  await button(page, 'Settings').click();
+  await expect(splitSelect(page)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await button(page, 'Settings').click();
+  await expect(splitSelect(page)).toBeFocused();
+  expect(await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0)).toBe(beforeCoalesce + 1);
+  await copySoundSwitch(page).focus();
+  await expect(copySoundSwitch(page)).toBeFocused();
+  await release(page, 'speech_models');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+  await expect(copySoundSwitch(page)).toBeFocused();
+});
+
+test('choosing an installed speech model radio persists across reopening Settings', async ({ page }) => {
+  await openSettings(page);
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+  await expect(modelCard(page, 'whisper-large-v3-turbo')).toHaveClass(/\bon\b/);
+
+  await modelRadio(page, 'parakeet-tdt-0.6b-v3').click();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
+  await expect(modelCard(page, 'parakeet-tdt-0.6b-v3')).toHaveClass(/\bon\b/);
+  await expect
+    .poll(async () => ((await saved(page)).at(-1) as { speechModel?: string } | undefined)?.speechModel)
+    .toBe('parakeet-tdt-0.6b-v3');
+
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await button(page, 'Settings').click();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeFocused();
+});
+
+test('a retargeted model becomes checked only after verified promotion, including pending 100%, failure and explicit retry', async ({
+  page,
+}) => {
+  await openSettings(page, { fail: 'download' });
+  const qwenCard = modelCard(page, 'qwen3-asr-1.7b');
+  const qwenRadio = modelRadio(page, 'qwen3-asr-1.7b');
+  const whisperRadio = modelRadio(page, 'whisper-large-v3-turbo');
+
+  await expect(whisperRadio).toBeChecked();
+  await expect(qwenRadio).toBeDisabled();
+
+  // Retarget via Download button: clears previous check, fails at step 3, leaves Qwen disabled and unchecked.
+  await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+  await expect(alert(page)).toHaveText('Could not download the speech model: the connection was reset.');
+  await expect(whisperRadio).not.toBeChecked();
+  await expect(qwenRadio).toBeDisabled();
+  await expect(qwenRadio).not.toBeChecked();
+  const retryBtn = modal(page).getByRole('button', { name: 'Retry download', exact: true });
+  await expect(retryBtn).toBeVisible();
+
+  // Explicit retry refuses cleanly if engine reports ModelBusy, then succeeds once idle.
+  await page.evaluate(() => {
+    window.__mockBridge?.setSpeechBusy(true);
+  });
+  await retryBtn.click();
+  await expect(alert(page)).toHaveText('The speech model is busy.');
+  await page.evaluate(() => {
+    window.__mockBridge?.setSpeechBusy(false);
+  });
+
+  // Explicit retry uses act('downloadModel') (no extra settingsSet) and holds at 100% before verification.
+  const savedBeforeRetry = (await saved(page)).length;
+  await hold(page, 'download_verify');
+  await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+  const bar = qwenCard.getByRole('progressbar', { name: 'Downloading Qwen3-ASR 1.7B' });
+  await expect(bar).toHaveAttribute('aria-valuenow', '100');
+  await expect(qwenCard.locator('.pct')).toHaveText('100%');
+  await expect(qwenRadio).toBeDisabled();
+  await expect(qwenRadio).not.toBeChecked();
+  expect((await saved(page)).length).toBe(savedBeforeRetry);
+  expect(await page.evaluate(() => [...(window.__mockBridge?.acts ?? [])])).toContain('downloadModel');
+
+  // Releasing verification promotes Qwen: radio enables and checks.
+  await release(page, 'download_verify');
+  await expect(bar).toHaveCount(0);
+  await expect(qwenRadio).toBeEnabled();
+  await expect(qwenRadio).toBeChecked();
+  await expect(qwenCard).toHaveClass(/\bon\b/);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test('retrying a failed missing effective model via its card Download button calls downloadModel', async ({ page }) => {
+  await openSettings(page, { fail: 'download' });
+  const qwenCard = modelCard(page, 'qwen3-asr-1.7b');
+  await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+  await expect(alert(page)).toHaveText('Could not download the speech model: the connection was reset.');
+  const savedBefore = (await saved(page)).length;
+  await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+  await expect(modelRadio(page, 'qwen3-asr-1.7b')).toBeChecked();
+  expect((await saved(page)).length).toBe(savedBefore);
+  expect(await page.evaluate(() => [...(window.__mockBridge?.acts ?? [])])).toContain('downloadModel');
+});
+
+test('Settings disables speech model switching while recording, paused, transcribing or downloading, and handles engine ModelBusy after an idle start', async ({
+  page,
+}) => {
+  await open(page);
+  await press(page, 'New', 'Record');
+  await button(page, 'Settings').click();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
+  await expect(modelCard(page, 'qwen3-asr-1.7b').getByRole('button')).toBeDisabled();
+  await expect(splitSelect(page)).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await press(page, 'Pause');
+  await button(page, 'Settings').click();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
+
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await press(page, 'Resume');
+  await hold(page, 'transcribe');
+  await press(page, 'Done');
+  await button(page, 'Settings').click();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
+  await release(page, 'transcribe');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeEnabled();
+
+  // Engine ModelBusy refusal after an apparently idle start keeps the saved model unchanged.
+  await page.evaluate(() => {
+    window.__mockBridge?.setSpeechBusy(true);
+  });
+  await modelRadio(page, 'parakeet-tdt-0.6b-v3').click();
+  await expect(alert(page)).toHaveText('The speech model is busy.');
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).not.toBeChecked();
+  await page.evaluate(() => {
+    window.__mockBridge?.setSpeechBusy(false);
+  });
+});
+
+test('model-folder change invalidates verified cards immediately and refreshes from the new folder, and catalog failure recovers via Retry', async ({
+  page,
+}) => {
+  await openSettings(page, { picked: PICKED_MODEL });
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+
+  await page.evaluate((folder) => {
+    window.__mockBridge?.setFolderModels(folder, ['parakeet-tdt-0.6b-v3']);
+  }, PICKED_MODEL);
+  await hold(page, 'speech_models');
+  await modelBrowse(page).click();
+
+  // While the new folder's catalog is loading, previous cards are immediately invalidated.
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
+
+  await release(page, 'speech_models');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeEnabled();
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
+  await expect(modelCard(page, 'whisper-large-v3-turbo').getByRole('button', { name: /Download Whisper/ })).toBeVisible();
+  await modelRadio(page, 'parakeet-tdt-0.6b-v3').click();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+
+  // Recoverable catalog load error keeps comparison facts usable with unavailable actions until Retry succeeds.
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await page.evaluate(() => {
+    window.__mockBridge?.setFail('speech_models');
+  });
+  await button(page, 'Settings').click();
+  await expect(alert(page)).toHaveText('Mock failure: speech_models');
+  await expect(modelCard(page, 'parakeet-tdt-0.6b-v3').locator('.facts dd').first()).toHaveText('6.3 in 100 words');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
+  await expect(speechGroup(page).getByRole('button')).toHaveCount(0);
+
+  await page.evaluate(() => {
+    window.__mockBridge?.setFail(null);
+  });
+  await modal(page).getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(alert(page)).toHaveCount(0);
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeEnabled();
 });

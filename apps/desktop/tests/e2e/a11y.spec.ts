@@ -296,6 +296,36 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    test('the settings modal with speech model download in progress', async ({ page }) => {
+      await open(page);
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await hold(page, 'download');
+      const dialog = page.getByRole('dialog', { name: 'Settings' });
+      await dialog.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+      await expect(dialog.getByRole('progressbar', { name: 'Downloading Qwen3-ASR 1.7B' })).toBeVisible();
+      await expectNoViolations(page);
+      await release(page, 'download');
+    });
+
+    test('the settings modal with speech model download failed', async ({ page }) => {
+      await open(page, { fail: 'download' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Settings' });
+      await dialog.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+      await expect(dialog.getByRole('alert')).toHaveText('Could not download the speech model: the connection was reset.');
+      await expect(dialog.getByRole('button', { name: 'Retry download', exact: true })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('the settings modal with speech model catalog load failure', async ({ page }) => {
+      await open(page, { fail: 'speech_models' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Settings' });
+      await expect(dialog.getByRole('alert')).toHaveText('Mock failure: speech_models');
+      await expect(dialog.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
     test('the settings modal over a recording', async ({ page }) => {
       await open(page);
       await press(page, 'New', 'Record');

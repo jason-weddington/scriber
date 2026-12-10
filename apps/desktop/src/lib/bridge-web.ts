@@ -9,7 +9,7 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   type CaptureObservation,
 } from './browser-capture';
-import type { Action, InputDevices, LibraryEntry, Phase, Settings, Snapshot } from './types';
+import type { Action, InputDevices, LibraryEntry, Phase, Settings, Snapshot, SpeechModelsInfo } from './types';
 
 export const WEB_ENDPOINT_KEY = 'scriber.web.endpoint';
 export const WEB_TOKEN_KEY = 'scriber.web.token';
@@ -592,6 +592,10 @@ export class WebBridge {
 
   async settingsSet(settings: Settings): Promise<Settings> {
     return (await this.callWithId<Settings>('settings_set', { settings })).promise;
+  }
+
+  async speechModels(): Promise<SpeechModelsInfo> {
+    return (await this.callWithId<SpeechModelsInfo>('speech_models', {})).promise;
   }
 
   async ollamaModels(): Promise<string[]> {

@@ -47,12 +47,11 @@ mod tests {
                     timing: Timing::Timed,
                     hints: HintSupport::Vocabulary,
                     tradeoffs: TradeoffNotes {
-                        accuracy: "High accuracy on everyday and long dictations with timed phrases."
-                            .to_string(),
-                        size_memory: "Smallest download and lowest memory footprint.".to_string(),
-                        speed: "Fastest local decoding on supported GPUs.".to_string(),
-                        languages: "Covers 25 European languages.".to_string(),
-                        licence: "CC-BY-4.0 licence with attribution.".to_string(),
+                        accuracy: "6.3 in 100 words".to_string(),
+                        size_memory: "0.7 GB, 1.1 GB".to_string(),
+                        speed: "2.5× Whisper".to_string(),
+                        languages: "25 European".to_string(),
+                        licence: "CC BY 4.0".to_string(),
                     },
                 },
                 SpeechModelSpec {
@@ -69,12 +68,11 @@ mod tests {
                     timing: Timing::Untimed,
                     hints: HintSupport::VocabularyAndContext,
                     tradeoffs: TradeoffNotes {
-                        accuracy: "Highest recognition accuracy with vocabulary and recent-context hints; returns untimed text."
-                            .to_string(),
-                        size_memory: "Largest download and highest memory footprint.".to_string(),
-                        speed: "Moderate decoding speed; faster than Whisper on GPU.".to_string(),
-                        languages: "Covers 30 languages.".to_string(),
-                        licence: "Apache-2.0 permissive licence.".to_string(),
+                        accuracy: "5.6 in 100 words".to_string(),
+                        size_memory: "2.2 GB, 2.9 GB".to_string(),
+                        speed: "0.6× Whisper".to_string(),
+                        languages: "30".to_string(),
+                        licence: "Apache 2.0".to_string(),
                     },
                 },
                 SpeechModelSpec {
@@ -91,12 +89,11 @@ mod tests {
                     timing: Timing::Timed,
                     hints: HintSupport::InitialPrompt,
                     tradeoffs: TradeoffNotes {
-                        accuracy: "Reliable general-purpose accuracy with timed phrases and initial prompt hints."
-                            .to_string(),
-                        size_memory: "Medium download and moderate memory footprint.".to_string(),
-                        speed: "Baseline decoding speed across GPU and CPU backends.".to_string(),
-                        languages: "Covers 99 languages.".to_string(),
-                        licence: "MIT permissive licence.".to_string(),
+                        accuracy: "7.8 in 100 words".to_string(),
+                        size_memory: "0.9 GB, 1.0 GB".to_string(),
+                        speed: "Baseline".to_string(),
+                        languages: "99".to_string(),
+                        licence: "MIT".to_string(),
                     },
                 },
             ],
@@ -111,21 +108,48 @@ mod tests {
 
     #[test]
     fn model_ids_filenames_sources_and_tradeoffs_are_consistent() {
-        for (model, id, filename) in [
+        for (model, id, filename, languages, licence, tradeoffs) in [
             (
                 SpeechModel::ParakeetTdt06bV3,
                 "parakeet-tdt-0.6b-v3",
                 "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                "25 European languages",
+                "CC-BY-4.0",
+                TradeoffNotes {
+                    accuracy: "6.3 in 100 words".to_string(),
+                    size_memory: "0.7 GB, 1.1 GB".to_string(),
+                    speed: "2.5× Whisper".to_string(),
+                    languages: "25 European".to_string(),
+                    licence: "CC BY 4.0".to_string(),
+                },
             ),
             (
                 SpeechModel::Qwen3Asr17b,
                 "qwen3-asr-1.7b",
                 "Qwen3-ASR-1.7B-Q8_0.gguf",
+                "30 languages",
+                "Apache-2.0",
+                TradeoffNotes {
+                    accuracy: "5.6 in 100 words".to_string(),
+                    size_memory: "2.2 GB, 2.9 GB".to_string(),
+                    speed: "0.6× Whisper".to_string(),
+                    languages: "30".to_string(),
+                    licence: "Apache 2.0".to_string(),
+                },
             ),
             (
                 SpeechModel::WhisperLargeV3Turbo,
                 "whisper-large-v3-turbo",
                 "whisper-large-v3-turbo-Q8_0.gguf",
+                "99 languages",
+                "MIT",
+                TradeoffNotes {
+                    accuracy: "7.8 in 100 words".to_string(),
+                    size_memory: "0.9 GB, 1.0 GB".to_string(),
+                    speed: "Baseline".to_string(),
+                    languages: "99".to_string(),
+                    licence: "MIT".to_string(),
+                },
             ),
         ] {
             assert_eq!(model.id(), id, "{id}: id");
@@ -135,6 +159,8 @@ mod tests {
 
             let spec = model.spec();
             assert_eq!(spec.filename, filename, "{id}: spec filename");
+            assert_eq!(spec.languages, languages, "{id}: top-level languages");
+            assert_eq!(spec.licence, licence, "{id}: top-level licence");
             assert_eq!(
                 model.source(),
                 Source {
@@ -157,27 +183,8 @@ mod tests {
                 "{id}: spec source_with_url matches model source_with_url"
             );
 
-            // Qualitative trade-off notes cover all five required dimensions.
-            assert!(
-                spec.tradeoffs.accuracy.to_lowercase().contains("accuracy"),
-                "{id}: accuracy note"
-            );
-            assert!(
-                spec.tradeoffs.size_memory.to_lowercase().contains("memory"),
-                "{id}: size/memory note"
-            );
-            assert!(
-                !spec.tradeoffs.speed.is_empty(),
-                "{id}: speed note is populated"
-            );
-            assert!(
-                spec.tradeoffs.languages.contains(&spec.languages),
-                "{id}: languages note"
-            );
-            assert!(
-                spec.tradeoffs.licence.contains(&spec.licence),
-                "{id}: licence note"
-            );
+            // Exact Settings comparison facts across all five dimensions.
+            assert_eq!(spec.tradeoffs, tradeoffs, "{id}: exact tradeoffs");
         }
 
         assert_eq!(SpeechModel::from_id(""), None, "empty id is unknown");

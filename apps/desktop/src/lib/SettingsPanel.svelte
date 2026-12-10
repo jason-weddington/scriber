@@ -1,34 +1,35 @@
 <script lang="ts">
   // The settings, grouped into Speech model, Vocabulary, Recording, Local AI
-  // and About (in web mode: Recording, Local AI and About, plus Server).
-  // Speech model holds the speech model folder (where the speech models are
-  // downloaded and read, so apps can share one copy); Vocabulary holds the
-  // vocabulary file (the glossary that steers transcription) and the learned
-  // vocabulary file (the terms learning remembers), each shown as its name,
-  // the full path as tooltip and accessible description, with Browse… on all
-  // three and Open in Text Editor on the two text files (which creates it
-  // empty when missing); Recording holds the silence split, "Split into parts
-  // at a pause" (Off, 1.5 s, 2.5 s or 4 s; a saved value outside those four is
-  // shown first, so it is never lost), the global shortcuts and the "Play a
-  // sound when the transcript is copied" switch; Local AI holds the two
-  // switches, each followed by its model (post-processing and library titles).
-  // The models are chosen from the ones Ollama has installed, listed each time
-  // the modal opens (`models` is null while the listing is in flight). While
-  // listing, and when Ollama cannot be reached, each dropdown shows only its
-  // saved model and is disabled; once listed, a saved model that is not
-  // installed is still shown, marked "(not installed)". When Ollama is down
-  // one note says so, with the reason on hover. The switches stay enabled in
-  // every state, so local AI can always be turned off. Nothing else shows
-  // status about Ollama: a cleanup that fails leaves Whisper's text, and a
-  // summary simply replaces the excerpt when it lands. About shows
-  // "Scriber <version>" (or "Scriber" when the version cannot be read) and
-  // opens Notices in the same dialog.
+  // and About (in web mode: Speech model, Recording, Local AI and About, plus Server).
+  // Speech model holds the multi-engine speech model cards and (on desktop) the
+  // speech model folder (where the speech models are downloaded and read, so
+  // apps can share one copy); Vocabulary holds the vocabulary file (the glossary
+  // that steers transcription) and the learned vocabulary file (the terms
+  // learning remembers), each shown as its name, the full path as tooltip and
+  // accessible description, with Browse… on all three and Open in Text Editor on
+  // the two text files (which creates it empty when missing); Recording holds the
+  // silence split, "Split into parts at a pause" (Off, 1.5 s, 2.5 s or 4 s; a
+  // saved value outside those four is shown first, so it is never lost), the
+  // global shortcuts and the "Play a sound when the transcript is copied"
+  // switch; Local AI holds the two switches, each followed by its model
+  // (post-processing and library titles). The models are chosen from the ones
+  // Ollama has installed, listed each time the modal opens (`models` is null
+  // while the listing is in flight). While listing, and when Ollama cannot be
+  // reached, each dropdown shows only its saved model and is disabled; once
+  // listed, a saved model that is not installed is still shown, marked
+  // "(not installed)". When Ollama is down one note says so, with the reason
+  // on hover. The switches stay enabled in every state, so local AI can always
+  // be turned off. Nothing else shows status about Ollama: a cleanup that fails
+  // leaves Whisper's text, and a summary simply replaces the excerpt when it
+  // lands. About shows "Scriber <version>" (or "Scriber" when the version cannot
+  // be read) and opens Notices in the same dialog.
   import { tick, untrack } from 'svelte';
 
+  import EngineChoice from './EngineChoice.svelte';
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
   import Icon from './Icon.svelte';
   import Notices from './Notices.svelte';
-  import type { Settings } from './types';
+  import type { Download, Settings, SpeechModelId, SpeechModelSpec } from './types';
 
   interface Props {
     settings: Settings;
@@ -38,11 +39,24 @@
     ollamaDown: boolean;
     ollamaReason: string;
     version: string;
+    speechModels: SpeechModelSpec[];
+    speechInstalled: SpeechModelId[];
+    speechCatalogReady: boolean;
+    speechCatalogLoading: boolean;
+    speechCatalogError: string | null;
+    effectiveModel: SpeechModelId | null;
+    download: Download | null;
+    modelError: string | null;
+    speechBusy: boolean;
     web?: boolean;
     settingsReady?: boolean;
     effectiveOrigin?: string;
     initialFocus?: 'default' | 'connect';
     onconnect?: () => void;
+    onselectspeechmodel: (id: SpeechModelId) => void;
+    ondownloadspeechmodel: (id: SpeechModelId) => void;
+    onretryspeechmodels: () => void;
+    onretrydownload: () => void;
     onsummaries: (on: boolean) => void;
     oncleanup: (on: boolean) => void;
     onsummarymodel: (name: string) => void;
@@ -67,11 +81,24 @@
     ollamaDown,
     ollamaReason,
     version,
+    speechModels,
+    speechInstalled,
+    speechCatalogReady,
+    speechCatalogLoading,
+    speechCatalogError,
+    effectiveModel,
+    download,
+    modelError,
+    speechBusy,
     web = false,
     settingsReady = true,
     effectiveOrigin = '',
     initialFocus = 'default',
     onconnect,
+    onselectspeechmodel,
+    ondownloadspeechmodel,
+    onretryspeechmodels,
+    onretrydownload,
     onsummaries,
     oncleanup,
     onsummarymodel,
@@ -89,7 +116,6 @@
   }: Props = $props();
 
   let dialog = $state<HTMLDialogElement>();
-  let path = $state<HTMLInputElement>();
   let silenceSplit = $state<HTMLSelectElement>();
   let connectButton = $state<HTMLButtonElement>();
   let noticesButton = $state<HTMLButtonElement>();
@@ -98,19 +124,32 @@
   let armed = $state<'toggle' | 'pause' | null>(null);
   let refusal = $state<string | null>(null);
   let showNotices = $state(false);
+  // True only after an ordinary open fell back to #silence-split while fresh
+  // speech-model data was still loading, until focus leaves or data arrives.
+  let pendingFallbackFocus = $state(false);
   // What each button shows: the saved shortcut as glyphs, or the capture's prompt.
   const shown = $derived(armed === 'toggle' ? 'Press a shortcut…' : shortcutGlyphs(settings.toggleShortcut));
   const pauseShown = $derived(armed === 'pause' ? 'Press a shortcut…' : settings.pauseShortcut === '' ? 'None' : shortcutGlyphs(settings.pauseShortcut));
+  const alertText = $derived(error ?? refusal ?? speechCatalogError ?? modelError);
+  const showCatalogRetry = $derived(error === null && refusal === null && speechCatalogError !== null);
+  const showDownloadRetry = $derived(
+    error === null && refusal === null && speechCatalogError === null && modelError !== null && download === null,
+  );
   // Whether the press that led to a click began on the overlay, so that a
   // drag from inside the modal released on the overlay does not close it.
   let pressedBackdrop = false;
   let closingProgrammatically = false;
   let wasOpen = false;
 
+  function checkedSpeechRadio(): HTMLInputElement | null {
+    return dialog?.querySelector<HTMLInputElement>('input[type="radio"][name="speech-model"]:checked:not(:disabled)') ?? null;
+  }
+
   /** Synchronously closes the native modal without firing the user-dismissal callback. */
   export function closeDialog(): void {
     wasOpen = false;
     showNotices = false;
+    pendingFallbackFocus = false;
     if (dialog?.open) {
       closingProgrammatically = true;
       dialog.close();
@@ -120,6 +159,7 @@
   $effect(() => {
     if (!open || wasOpen) return;
     wasOpen = true;
+    pendingFallbackFocus = false;
     if (dialog !== undefined && !dialog.open) {
       dialog.showModal();
     }
@@ -127,14 +167,30 @@
     if (target === 'connect' && connectButton !== undefined) {
       connectButton.focus();
     } else {
-      // The heading row comes first, but the settings themselves are what opens.
-      (path ?? silenceSplit)?.focus();
+      const ready = untrack(() => speechCatalogReady);
+      const checked = ready ? checkedSpeechRadio() : null;
+      if (checked !== null) {
+        checked.focus();
+      } else {
+        silenceSplit?.focus();
+        if (!ready && silenceSplit !== undefined && document.activeElement === silenceSplit) {
+          pendingFallbackFocus = true;
+        }
+      }
     }
+  });
+
+  $effect(() => {
+    if (!open || showNotices || !pendingFallbackFocus || !speechCatalogReady) return;
+    pendingFallbackFocus = false;
+    if (silenceSplit === undefined || document.activeElement !== silenceSplit) return;
+    checkedSpeechRadio()?.focus();
   });
 
   function handleDialogClose(): void {
     wasOpen = false;
     showNotices = false;
+    pendingFallbackFocus = false;
     if (closingProgrammatically) {
       closingProgrammatically = false;
       return;
@@ -206,8 +262,18 @@
   {#if showNotices}
     <Notices onclose={() => { void closeNotices(); }} />
   {:else}
+  <h3 class="section">Speech model</h3>
+  <EngineChoice
+    models={speechModels}
+    installed={speechInstalled}
+    catalogReady={speechCatalogReady}
+    {effectiveModel}
+    {download}
+    disabled={speechBusy}
+    onselect={onselectspeechmodel}
+    ondownload={ondownloadspeechmodel}
+  />
   {#if !web}
-    <h3 class="section">Speech model</h3>
     <div class="vocabulary" role="group" aria-label="Speech model folder">
       <span class="caption" aria-hidden="true">Speech model folder</span>
       <div class="row">
@@ -219,7 +285,7 @@
     <div class="vocabulary" role="group" aria-label="Vocabulary file">
       <span class="caption" aria-hidden="true">Vocabulary file</span>
       <div class="row">
-        <input readonly bind:this={path} aria-label="Vocabulary file" value={fileName(settings.vocabulary)} title={settings.vocabulary} />
+        <input readonly aria-label="Vocabulary file" value={fileName(settings.vocabulary)} title={settings.vocabulary} />
         <button type="button" onclick={onbrowse}>Browse…</button>
         <button type="button" onclick={onopenvocabulary}>Open in Text Editor</button>
       </div>
@@ -239,6 +305,9 @@
     id="silence-split"
     bind:this={silenceSplit}
     disabled={!settingsReady}
+    onblur={() => {
+      pendingFallbackFocus = false;
+    }}
     onchange={(e) => {
       onsilencesplit(Number(e.currentTarget.value));
     }}
@@ -395,9 +464,14 @@
     </div>
   {/if}
   <div class="status-row">
-    <p class="note" class:visually-hidden={error !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Start Ollama, then reopen Settings.' : ''}</p>
-    {#if error !== null || refusal !== null}
-      <p class="error" role="alert" title={error ?? refusal}>{error ?? refusal}</p>
+    <p class="note" class:visually-hidden={alertText !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Start Ollama, then reopen Settings.' : ''}</p>
+    {#if alertText !== null}
+      <p class="error" role="alert" title={alertText}>{alertText}</p>
+    {/if}
+    {#if showCatalogRetry}
+      <button type="button" class="row-action" disabled={speechCatalogLoading} onclick={onretryspeechmodels}>Retry</button>
+    {:else if showDownloadRetry}
+      <button type="button" class="row-action" disabled={speechBusy} onclick={onretrydownload}>Retry download</button>
     {/if}
   </div>
   <h3 class="section">About</h3>
@@ -407,6 +481,7 @@
       type="button"
       bind:this={noticesButton}
       onclick={() => {
+        pendingFallbackFocus = false;
         showNotices = true;
       }}
     >

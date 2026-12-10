@@ -108,3 +108,39 @@ export interface InputDevices {
   /** Every other input device's name, sorted case-insensitively. */
   others: string[];
 }
+
+/** Whether a speech model emits timed phrases or untimed text. */
+export type Timing = 'timed' | 'untimed';
+
+/** What hint inputs a speech model accepts. */
+export type HintSupport = 'initialPrompt' | 'vocabulary' | 'vocabularyAndContext';
+
+/** Short Settings comparison facts for a speech model. */
+export interface TradeoffNotes {
+  accuracy: string;
+  sizeMemory: string;
+  speed: string;
+  languages: string;
+  licence: string;
+}
+
+/** Static catalog entry for one speech recognition model. */
+export interface SpeechModelSpec {
+  id: SpeechModelId;
+  name: string;
+  filename: string;
+  bytes: number;
+  sha256: string;
+  url: string;
+  languages: string;
+  licence: string;
+  timing: Timing;
+  hints: HintSupport;
+  tradeoffs: TradeoffNotes;
+}
+
+/** The speech model catalog and the caller-verified installed subset. */
+export interface SpeechModelsInfo {
+  models: SpeechModelSpec[];
+  installed: SpeechModelId[];
+}

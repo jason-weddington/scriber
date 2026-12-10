@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use scriber_engine::{
     Action, Clipboard, Engine, EngineConfig, EngineError, Event, InputDevices, LibraryEntry, Phase,
-    PortError, Settings, Snapshot, fail, menubar,
+    PortError, Settings, Snapshot, SpeechModelsInfo, fail, menubar,
 };
 use tauri::image::Image;
 use tauri::menu::{
@@ -43,7 +43,7 @@ impl Clipboard for SystemClipboard {
 #[expect(clippy::unreachable, reason = "macro expansion")]
 #[rustfmt::skip]
 mod commands {
-    use super::{Action, AppHandle, Engine, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown, Snapshot, State, menubar};
+    use super::{Action, AppHandle, Engine, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown, Snapshot, SpeechModelsInfo, State, menubar};
 
     /// `dictation_state`: the session as it stands (never an error).
     #[tauri::command]
@@ -82,6 +82,9 @@ mod commands {
     /// `learned_vocabulary_open`: opens the learned list in the default text editor.
     #[tauri::command]
     pub(crate) async fn learned_vocabulary_open(engine: State<'_, Engine>) -> Result<(), String> { engine.open_learned_vocabulary().map_err(|e| e.to_string()) }
+    /// `speech_models`: the speech model catalog and verified installed IDs.
+    #[tauri::command]
+    pub(crate) async fn speech_models(engine: State<'_, Engine>) -> Result<SpeechModelsInfo, String> { Ok(engine.model_status().speech_models_info()) }
     /// `ollama_models`: the installed text models, sorted.
     #[tauri::command]
     pub(crate) async fn ollama_models(engine: State<'_, Engine>) -> Result<Vec<String>, String> { engine.ollama_models().map_err(|e| e.to_string()) }
@@ -433,7 +436,7 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 )]
 pub fn run() -> Result<(), tauri::Error> {
     #[rustfmt::skip]
-    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::vocabulary_open, commands::learned_vocabulary_open, commands::ollama_models, commands::input_devices];
+    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::vocabulary_open, commands::learned_vocabulary_open, commands::speech_models, commands::ollama_models, commands::input_devices];
     let mut builder = tauri::Builder::default()
         // First, so a second launch focuses the open window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {

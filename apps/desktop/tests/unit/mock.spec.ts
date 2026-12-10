@@ -631,21 +631,21 @@ test('the model folder is kept like the engine keeps it', async () => {
 });
 
 type ModelInternals = {
-  modelPresent: boolean;
   received: number | null;
   modelError(): string | null;
 };
 
 test('the missing-model sentence names the resolved model folder, and follows a change', async () => {
-  const mock = new Mock('?model=download');
+  const mock = new Mock('?model=download&hold=download');
   const internals = mock as unknown as ModelInternals;
-  internals.modelPresent = false;
   internals.received = null;
   expect(internals.modelError()).toBe(modelMissing(`${DEFAULT_MODEL_FOLDER}/whisper-large-v3-turbo-Q8_0.gguf`));
   await mock.settingsSet({ ...(await mock.settingsGet()), modelFolder: '/x/models', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT });
   expect(internals.modelError()).toBe(modelMissing('/x/models/whisper-large-v3-turbo-Q8_0.gguf'));
   await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'qwen3-asr-1.7b', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT });
+  internals.received = null;
   expect(internals.modelError()).toBe(modelMissing('/x/models/Qwen3-ASR-1.7B-Q8_0.gguf'));
+  mock.handle.release('download');
 });
 
 test('the model folder panel picks ?picked=, a default, or nothing, and fails on request', async () => {
@@ -1367,7 +1367,7 @@ test('speechModel normalizes, resolves CPU policy, refuses while busy, and advan
   expect(seen[1]?.effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
 
   // Omitting speechModel at runtime defaults to Automatic when changing back from a recognized ID.
-  await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'qwen3-asr-1.7b' });
+  await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' });
   const current = await mock.settingsGet();
   const withoutSpeechModel = Object.fromEntries(
     Object.entries(current).filter(([k]) => k !== 'speechModel'),
@@ -1417,4 +1417,61 @@ test('speechModel normalizes, resolves CPU policy, refuses while busy, and advan
   expect(failing.snapshot().revision).toBe(failRev);
   expect(failing.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
   expect(failSeen).toEqual([]);
+});
+
+test('speechModels matches the canonical speechModelsInfo fixture, filters verified IDs and supports Eager retarget, failure and retry via downloadModel', async () => {
+  const mock = new Mock('');
+  expect(await mock.speechModels()).toEqual(shapes.speechModelsInfo);
+  expect(mock.handle.speechModelListings).toBe(1);
+
+  // Non-catalog or duplicate IDs are filtered and ordered deterministically.
+  mock.handle.setSpeechModels(['whisper-large-v3-turbo', 'bogus-id', 'parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+  expect((await mock.speechModels()).installed).toEqual(['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+
+  // Failing speech_models and recovering via setFail.
+  mock.handle.setFail('speech_models');
+  await expect(mock.speechModels()).rejects.toThrow('Mock failure: speech_models');
+  mock.handle.setFail(null);
+  expect((await mock.speechModels()).installed).toEqual(['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+
+  // Eager retarget to missing Qwen fails on attempt 1 (?fail=download), stays unverified, and retries via downloadModel.
+  const retrying = new Mock('?fail=download');
+  const saved = await retrying.settingsSet({ ...(await retrying.settingsGet()), speechModel: 'qwen3-asr-1.7b' });
+  expect(saved.speechModel).toBe('qwen3-asr-1.7b');
+  expect(retrying.snapshot().effectiveModel).toBe('qwen3-asr-1.7b');
+  expect(retrying.snapshot().download?.model).toBe('qwen3-asr-1.7b');
+  await finished(retrying);
+  expect(retrying.snapshot().modelError).toBe(downloadFailed(DOWNLOAD_REASON));
+  expect((await retrying.speechModels()).installed).toEqual(['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+
+  // Hold at 100% before verified promotion: Qwen remains unverified until download_verify releases.
+  retrying.handle.hold('download_verify');
+  const retrySnap = await retrying.act('downloadModel', '');
+  expect(retrySnap.download).toEqual({
+    model: 'qwen3-asr-1.7b',
+    receivedBytes: 0,
+    totalBytes: CATALOG_MODELS['qwen3-asr-1.7b'].bytes,
+  });
+  for (let i = 0; i < 40 && retrying.snapshot().download?.receivedBytes !== CATALOG_MODELS['qwen3-asr-1.7b'].bytes; i++) {
+    await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_STEP_MS));
+  }
+  expect(retrying.snapshot().download?.receivedBytes).toBe(CATALOG_MODELS['qwen3-asr-1.7b'].bytes);
+  expect((await retrying.speechModels()).installed).toEqual(['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+  retrying.handle.release('download_verify');
+  await finished(retrying);
+  expect(retrying.snapshot().modelError).toBeNull();
+  expect((await retrying.speechModels()).installed).toEqual([
+    'parakeet-tdt-0.6b-v3',
+    'qwen3-asr-1.7b',
+    'whisper-large-v3-turbo',
+  ]);
+
+  // Folder switch updates installed models when configured, and setSpeechBusy refuses switches and downloadModel.
+  retrying.handle.setFolderModels('/shared/models', ['parakeet-tdt-0.6b-v3']);
+  await retrying.settingsSet({ ...(await retrying.settingsGet()), modelFolder: '/shared/models' });
+  expect((await retrying.speechModels()).installed).toEqual(['parakeet-tdt-0.6b-v3']);
+  retrying.handle.setSpeechBusy(true);
+  await expect(retrying.settingsSet({ ...(await retrying.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' })).rejects.toThrow(MODEL_BUSY);
+  await expect(retrying.act('downloadModel', '')).rejects.toThrow(MODEL_BUSY);
+  retrying.handle.setSpeechBusy(false);
 });

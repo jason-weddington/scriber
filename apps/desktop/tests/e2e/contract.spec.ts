@@ -13,6 +13,8 @@ import { open } from './helpers';
 // renamed, an argument added or an event renamed on one side fails here.
 
 const LIB_RS = resolve(process.cwd(), 'src-tauri/src/lib.rs');
+const FIXTURE = resolve(process.cwd(), '../../crates/scriber-core/tests/fixtures/bridge-shapes.json');
+const SPEECH_MODELS_INFO = (JSON.parse(readFileSync(FIXTURE, 'utf8')) as { speechModelsInfo: unknown }).speechModelsInfo;
 
 function camel(snake: string): string {
   return snake.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -223,6 +225,7 @@ const CALLS: Call[] = [
   },
   { fn: 'vocabularyOpen', args: [], command: 'vocabulary_open', sent: {} },
   { fn: 'learnedVocabularyOpen', args: [], command: 'learned_vocabulary_open', sent: {} },
+  { fn: 'speechModels', args: [], command: 'speech_models', sent: {} },
   { fn: 'ollamaModels', args: [], command: 'ollama_models', sent: {} },
   { fn: 'inputDevices', args: [], command: 'input_devices', sent: {} },
 ];
@@ -280,7 +283,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
 
   test('every bridge function sends the right command with exactly the Rust argument keys', async ({ page }) => {
     await open(page);
-    const sent = await page.evaluate(async ([calls, snapshot]) => {
+    const { log: sent, speechModelsResult } = await page.evaluate(async ([calls, snapshot, speechModelsFixture]) => {
       const url = '/src/lib/bridge.ts';
       const bridge = (await import(/* @vite-ignore */ url)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       const log: { command: string; args: Record<string, unknown> | undefined }[] = [];
@@ -288,6 +291,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       // What the stubbed open panel answers: a file, then a cancel.
       let picked: string | null = '/picked/terms.txt';
       let fullscreen: boolean | 'reject' | Promise<boolean> = true;
+      let speechModelsResult: unknown = null;
       const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
       w.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
@@ -295,6 +299,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
           log.push({ command, args });
           if (command === 'plugin:window|is_fullscreen') return fullscreen === 'reject' ? Promise.reject(new Error('gone')) : Promise.resolve(fullscreen);
           if (command === 'plugin:dialog|open') return Promise.resolve(picked);
+          if (command === 'speech_models') return Promise.resolve(speechModelsFixture);
           return Promise.resolve(command === 'plugin:app|version' ? '9.9.9' : null);
         },
         transformCallback: (cb: (e: unknown) => void) => {
@@ -303,7 +308,10 @@ test.describe('bridge.ts against the Rust command signatures', () => {
         },
       };
       try {
-        for (const c of calls) await bridge[c.fn]?.(...c.args);
+        for (const c of calls) {
+          const result = await bridge[c.fn]?.(...c.args);
+          if (c.command === 'speech_models') speechModelsResult = result;
+        }
         const chosen = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
         picked = null;
         const cancelled = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
@@ -349,8 +357,8 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       } finally {
         delete w.__TAURI_INTERNALS__;
       }
-      return log;
-    }, [CALLS, SNAPSHOT] as const);
+      return { log, speechModelsResult };
+    }, [CALLS, SNAPSHOT, SPEECH_MODELS_INFO] as const);
 
     const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen'].includes(c.command));
     expect(commandCalls.map((c) => c.command)).toEqual(CALLS.map((c) => c.command));
@@ -362,6 +370,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       expect(Object.keys(args).sort(), `${call.command}: argument keys`).toEqual(keys);
       expect(args, `${call.command}: argument values`).toEqual(call.sent);
     }
+    expect(speechModelsResult).toEqual(SPEECH_MODELS_INFO);
 
     // Nothing in Rust is left without a bridge function.
     expect([...rust.keys()].sort()).toEqual([...new Set(CALLS.map((c) => c.command))].sort());

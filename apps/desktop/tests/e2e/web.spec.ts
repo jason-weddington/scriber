@@ -7,7 +7,7 @@ import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 
 import type { WebObservation } from '../../src/lib/bridge-web';
-import type { Action, LibraryEntry, Phase, Settings, Snapshot } from '../../src/lib/types';
+import type { Action, LibraryEntry, Phase, Settings, Snapshot, SpeechModelsInfo } from '../../src/lib/types';
 
 import { expect, test } from './fixtures';
 import { button, expectNoShift, press, status } from './helpers';
@@ -30,6 +30,7 @@ interface BridgeShapes {
   snapshotDownloading: Snapshot;
   libraryEntry: LibraryEntry;
   settings: Settings;
+  speechModelsInfo: SpeechModelsInfo;
 }
 
 const SHAPES = JSON.parse(readFileSync(FIXTURES_PATH, 'utf8')) as BridgeShapes;
@@ -620,6 +621,7 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           libraryGet: (id: string) => Promise<string>;
           settingsGet: () => Promise<Settings>;
           settingsSet: (s: Settings) => Promise<Settings>;
+          speechModels: () => Promise<SpeechModelsInfo>;
           ollamaModels: () => Promise<string[]>;
           inputDevices: () => Promise<{ defaultDevice: string | null; others: string[] }>;
           windowFullscreen: () => Promise<boolean>;
@@ -644,6 +646,7 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
         const libText = await b.libraryGet(shapes.libraryEntry.id);
         const gotSettings = await b.settingsGet();
         const savedSettings = await b.settingsSet({ ...gotSettings, libraryWidth: 280 });
+        const speechModels = await b.speechModels();
         const models = await b.ollamaModels();
 
         const rejected: Record<string, string> = {};
@@ -680,6 +683,7 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           libText,
           gotSettings,
           savedSettings,
+          speechModels,
           models,
           rejected,
           acceptPhase: acceptSnap.phase,
@@ -701,6 +705,10 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
     expect(matrix.libText).toBe('Archived transcript body.');
     expect(matrix.gotSettings).toEqual(SHAPES.settings);
     expect(matrix.savedSettings.libraryWidth).toBe(280);
+    expect(matrix.speechModels).toEqual(SHAPES.speechModelsInfo);
+    expect(
+      server.log.some((entry) => entry.kind === 'rpc' && entry.call === 'speech_models' && entry.argKeys.length === 0 && entry.ok),
+    ).toBe(true);
     expect(matrix.models).toEqual(['gemma3:4b', 'qwen3.8:27b-mlx']);
     expect(matrix.rejected).toEqual({
       vocabulary_open: 'Not available in the web app.',
@@ -2652,7 +2660,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await button(page, 'Settings').click();
         const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
         await expect(settingsDialog).toBeVisible();
-        await expect(settingsDialog.locator('h3.section')).toHaveText(['Recording', 'Local AI', 'About']);
+        await expect(settingsDialog.locator('h3.section')).toHaveText(['Speech model', 'Recording', 'Local AI', 'About']);
         await expect(settingsDialog.getByText('Scriber 0.12.0-web-standin')).toBeVisible();
         await expectNoAxeViolations(page);
 
@@ -4056,5 +4064,386 @@ test('iPhone Home Screen launch uses the existing 16px .band inset', async ({ pa
     expect((await button(page, 'Library').boundingBox())?.x).toBe(16);
   } finally {
     await server.close();
+  }
+});
+
+// ---- Multi-engine speech model cards in built-web Settings ------------------
+
+test('built-web Settings covers cold focus, installed switch, and inline download with failure, retry and 100% verification gate', async ({
+  page,
+}) => {
+  let holdSpeechModels = true;
+  const heldSpeechReplies: Array<() => void> = [];
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    installedSpeechModels: ['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo'],
+    onCall: (ctx) => {
+      if (ctx.call === 'speech_models' && holdSpeechModels) {
+        heldSpeechReplies.push(() => {
+          ctx.replyOk({
+            models: SHAPES.speechModelsInfo.models,
+            installed: server.getInstalledSpeechModels(),
+          });
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  try {
+    await openWeb(page, server.url);
+    await expect(status(page)).toHaveText('Click New to start a dictation.');
+
+    // Cold open: while speech_models is held, fallback focus sits on #silence-split and cards are unavailable.
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const split = dialog.getByLabel('Split into parts at a pause');
+    const whisperRadio = dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]');
+    const parakeetRadio = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]');
+    const qwenCard = dialog.locator('.engine[data-model="qwen3-asr-1.7b"]');
+    const qwenRadio = qwenCard.locator('input[type="radio"]');
+
+    await expect(dialog).toBeVisible();
+    await expect(split).toBeFocused();
+    await expect(whisperRadio).toBeDisabled();
+    await expect.poll(() => heldSpeechReplies.length).toBe(1);
+    expect(server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models')).toHaveLength(0);
+
+    // Releasing cold catalog transfers focus to the checked verified radio.
+    holdSpeechModels = false;
+    heldSpeechReplies.shift()?.();
+    await expect(whisperRadio).toBeChecked();
+    await expect(whisperRadio).toBeFocused();
+    await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);
+
+    // Installed switch: Parakeet becomes checked and triggers one identity-transition catalog refresh.
+    const speechCountBeforeSwitch = server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length;
+    await parakeetRadio.click();
+    await expect(parakeetRadio).toBeChecked();
+    await expect(whisperRadio).not.toBeChecked();
+    await expect
+      .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length)
+      .toBe(speechCountBeforeSwitch + 1);
+
+    // Inline download of missing Qwen: retarget clears Parakeet, renders progress on Qwen only, fails, retries via downloadModel, holds at 100%, then promotes.
+    await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
+    const bar = qwenCard.getByRole('progressbar', { name: 'Downloading Qwen3-ASR 1.7B' });
+    await expect(bar).toHaveAttribute('aria-valuenow', '0');
+    await expect(parakeetRadio).not.toBeChecked();
+    await expect(parakeetRadio).toBeDisabled();
+    await expect(qwenRadio).toBeDisabled();
+    await expect(qwenRadio).not.toBeChecked();
+
+    server.emitDownloadProgress('qwen3-asr-1.7b', Math.floor(2_185_030_624 * 0.5));
+    await expect(bar).toHaveAttribute('aria-valuenow', '50');
+    server.failDownload('connection reset');
+    await expect(dialog.getByRole('alert')).toHaveText('Could not download the speech model: connection reset.');
+    await expect(qwenRadio).toBeDisabled();
+    await expect(qwenRadio).not.toBeChecked();
+
+    const settingsSavesBeforeRetry = server.log.filter((e) => e.kind === 'rpc' && e.call === 'settings_set').length;
+    await dialog.getByRole('button', { name: 'Retry download', exact: true }).click();
+    await expect(bar).toHaveAttribute('aria-valuenow', '0');
+    expect(server.log.filter((e) => e.kind === 'rpc' && e.call === 'settings_set').length).toBe(settingsSavesBeforeRetry);
+    expect(server.log.some((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'downloadModel')).toBe(true);
+
+    // At 100% before verified completion, Qwen stays disabled and unchecked.
+    server.emitDownloadProgress('qwen3-asr-1.7b', 2_185_030_624);
+    await expect(bar).toHaveAttribute('aria-valuenow', '100');
+    await expect(qwenRadio).toBeDisabled();
+    await expect(qwenRadio).not.toBeChecked();
+
+    // Terminal completion refreshes verified catalog and promotes Qwen.
+    const speechCountBeforePromote = server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length;
+    server.completeDownload('qwen3-asr-1.7b');
+    await expect(qwenRadio).toBeEnabled();
+    await expect(qwenRadio).toBeChecked();
+    await expect(qwenCard).toHaveClass(/\bon\b/);
+    await expect
+      .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length)
+      .toBe(speechCountBeforePromote + 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test('overlapping full Settings saves and an observed remote model switch preserve unrelated edits and the latest requestedModel', async ({
+  page,
+}) => {
+  const sentSettings: Settings[] = [];
+  const heldSettingsSaves: Array<() => void> = [];
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    onCall: (ctx) => {
+      if (ctx.call === 'settings_set') {
+        const sent = structuredClone(ctx.args.settings as Settings);
+        sentSettings.push(sent);
+        if (sentSettings.length === 1) {
+          heldSettingsSaves.push(() => {
+            server.setSettings(sent);
+            ctx.replyOk(sent);
+          });
+          return true;
+        }
+      }
+      return false;
+    },
+  });
+
+  try {
+    await openWeb(page, server.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const split = dialog.getByLabel('Split into parts at a pause');
+    const cleanup = dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' });
+    await expect(dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]')).toBeChecked();
+
+    // 1. Start first Settings write (silenceSplitMs: 2500), held on the server.
+    await split.selectOption('2500');
+    await expect.poll(() => sentSettings.length).toBe(1);
+    expect(sentSettings[0]?.silenceSplitMs).toBe(2500);
+    expect(sentSettings[0]?.speechModel).toBe('');
+
+    // 2. While first save is in flight, observe a remote switch to Parakeet AND make a second local edit (cleanup: true).
+    const remoteSnap = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3' as const,
+      effectiveModel: 'parakeet-tdt-0.6b-v3' as const,
+    };
+    server.setSnapshot(remoteSnap);
+    server.broadcastEvent('dictation-changed', remoteSnap);
+    await expect(dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]')).toBeChecked();
+
+    await cleanup.click();
+    await expect(cleanup).toBeChecked();
+    // Serialized: second save waits for the first save to settle.
+    await page.waitForTimeout(50);
+    expect(sentSettings.length).toBe(1);
+
+    // 3. First save replies with earlier cleanup: false and speechModel: ''.
+    //    Newer local cleanup edit stays checked, and second save composes both accepted silenceSplitMs and remote requestedModel!
+    heldSettingsSaves.shift()?.();
+    await expect.poll(() => sentSettings.length).toBe(2);
+    await expect(cleanup).toBeChecked();
+    expect(sentSettings[1]).toMatchObject({
+      silenceSplitMs: 2500,
+      cleanup: true,
+      speechModel: 'parakeet-tdt-0.6b-v3',
+    });
+
+    // 4. Observe remote reset back to Automatic (requestedModel: null -> speechModel: '') before another unrelated edit.
+    const autoSnap = {
+      ...server.getSnapshot(),
+      revision: server.getSnapshot().revision + 1,
+      requestedModel: null,
+      effectiveModel: 'whisper-large-v3-turbo' as const,
+    };
+    server.setSnapshot(autoSnap);
+    server.broadcastEvent('dictation-changed', autoSnap);
+    await expect(dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]')).toBeChecked();
+
+    // Also cover a failed rollback-on-failure speechModel write while an unrelated edit is queued behind it.
+    let failNextSpeechSave = true;
+    let releaseQueuedSave: (() => void) | null = null;
+    server.setOnCall((ctx) => {
+      if (ctx.call === 'settings_set') {
+        const sent = structuredClone(ctx.args.settings as Settings);
+        sentSettings.push(sent);
+        if (failNextSpeechSave) {
+          failNextSpeechSave = false;
+          releaseQueuedSave = () => {
+            ctx.replyErr('The speech model is busy.');
+          };
+          return true;
+        }
+      }
+      return false;
+    });
+    await dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]').click();
+    await expect.poll(() => releaseQueuedSave !== null).toBe(true);
+    await dialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' }).click();
+    (releaseQueuedSave as (() => void) | null)?.();
+    await expect.poll(() => sentSettings.length).toBe(4);
+    expect(sentSettings[3]).toMatchObject({
+      silenceSplitMs: 2500,
+      cleanup: true,
+      summaries: false,
+      speechModel: '',
+    });
+    await expect(dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]')).toBeChecked();
+  } finally {
+    await server.close();
+  }
+});
+
+test('App renders only the current verified catalog across delayed replies, rebind, origin switch and catalog failure/retry', async ({
+  page,
+}) => {
+  const heldA: Array<{ reply: (installed: ('parakeet-tdt-0.6b-v3' | 'qwen3-asr-1.7b' | 'whisper-large-v3-turbo')[]) => void; fail: (msg: string) => void }> = [];
+  let holdModeA = false;
+  let failNextSpeechA = false;
+  const serverA = await startStandInServer({
+    distDir: testDistDir,
+    version: '0.12.0-origin-a',
+    initialSettings: { ...makeDefaultSettings(), speechModel: 'parakeet-tdt-0.6b-v3' },
+    installedSpeechModels: ['parakeet-tdt-0.6b-v3'],
+    onCall: (ctx) => {
+      if (ctx.call === 'speech_models') {
+        if (failNextSpeechA) {
+          failNextSpeechA = false;
+          ctx.replyErr('Catalog unavailable.');
+          return true;
+        }
+        if (holdModeA) {
+          heldA.push({
+            reply: (installed) => {
+              ctx.replyOk({ models: SHAPES.speechModelsInfo.models, installed });
+            },
+            fail: (msg) => {
+              ctx.replyErr(msg);
+            },
+          });
+          return true;
+        }
+      }
+      return false;
+    },
+  });
+
+  const heldB: Array<() => void> = [];
+  let holdModeB = true;
+  const serverB = await startStandInServer({
+    distDir: testDistDir,
+    version: '0.12.0-origin-b',
+    initialSettings: { ...makeDefaultSettings(), speechModel: 'whisper-large-v3-turbo' },
+    installedSpeechModels: ['whisper-large-v3-turbo'],
+    onCall: (ctx) => {
+      if (ctx.call === 'speech_models' && holdModeB) {
+        heldB.push(() => {
+          ctx.replyOk({
+            models: SHAPES.speechModelsInfo.models,
+            installed: serverB.getInstalledSpeechModels(),
+          });
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  try {
+    await attachWebTestHook(page, { reconnectMs: 80 });
+    await openWeb(page, serverA.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const parakeetRadio = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]');
+    const whisperRadio = dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]');
+
+    await expect(parakeetRadio).toBeChecked();
+    await expect(whisperRadio).toBeDisabled();
+    expect(serverA.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models')).toHaveLength(1);
+
+    // 1. Out-of-order delayed replies across identity transitions: superseded earlier success and error replies are both discarded.
+    holdModeA = true;
+    const snap1 = {
+      ...serverA.getSnapshot(),
+      revision: serverA.getSnapshot().revision + 1,
+      requestedModel: 'whisper-large-v3-turbo' as const,
+      effectiveModel: 'whisper-large-v3-turbo' as const,
+    };
+    serverA.setSnapshot(snap1);
+    serverA.broadcastEvent('dictation-changed', snap1);
+    await expect.poll(() => heldA.length).toBe(1);
+
+    const snap2 = {
+      ...serverA.getSnapshot(),
+      revision: serverA.getSnapshot().revision + 1,
+      requestedModel: 'qwen3-asr-1.7b' as const,
+      effectiveModel: 'qwen3-asr-1.7b' as const,
+    };
+    serverA.setSnapshot(snap2);
+    serverA.broadcastEvent('dictation-changed', snap2);
+    await expect.poll(() => heldA.length).toBe(2);
+
+    const snap3 = {
+      ...serverA.getSnapshot(),
+      revision: serverA.getSnapshot().revision + 1,
+      requestedModel: 'parakeet-tdt-0.6b-v3' as const,
+      effectiveModel: 'parakeet-tdt-0.6b-v3' as const,
+    };
+    serverA.setSnapshot(snap3);
+    serverA.broadcastEvent('dictation-changed', snap3);
+    await expect.poll(() => heldA.length).toBe(3);
+
+    // Reply #3 settles first; stale success #1 and stale error #2 arrive later and are both discarded.
+    const first = heldA.shift();
+    const second = heldA.shift();
+    const third = heldA.shift();
+    third?.reply(['parakeet-tdt-0.6b-v3', 'whisper-large-v3-turbo']);
+    await expect(parakeetRadio).toBeChecked();
+    await expect(whisperRadio).toBeEnabled();
+    first?.reply([]);
+    second?.fail('Stale catalog error');
+    await page.waitForTimeout(40);
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await expect(parakeetRadio).toBeChecked();
+    await expect(whisperRadio).toBeEnabled();
+
+    // 2. Same-origin rebind while Settings is open: old cards become unavailable immediately during rebind, 1 request sent.
+    const speechCountBeforeRebind = serverA.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length;
+    serverA.setInstalledSpeechModels(['parakeet-tdt-0.6b-v3']);
+    serverA.disconnectAll(1001, 'rebind test');
+    await expect.poll(() => heldA.length).toBe(1);
+    await expect(parakeetRadio).toBeDisabled();
+    await expect(parakeetRadio).not.toBeChecked();
+    await expect(whisperRadio).toBeDisabled();
+    holdModeA = false;
+    heldA.shift()?.reply(['parakeet-tdt-0.6b-v3']);
+    await expect(parakeetRadio).toBeChecked();
+    await expect(whisperRadio).toBeDisabled();
+    expect(serverA.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length).toBe(speechCountBeforeRebind + 1);
+
+    // 3. Catalog load failure keeps comparison facts usable with fixed-row error and Retry recovery.
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    failNextSpeechA = true;
+    await button(page, 'Settings').click();
+    await expect(dialog.getByRole('alert')).toHaveText('Catalog unavailable.');
+    await expect(dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] .facts dd').first()).toHaveText('6.3 in 100 words');
+    await expect(parakeetRadio).toBeDisabled();
+    await expect(parakeetRadio).not.toBeChecked();
+    await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    await expect(parakeetRadio).toBeChecked();
+
+    // 4. Origin switch to Server B via Connect with Server B's speech_models held:
+    //    old Origin A cards stay unavailable until Origin B replies, and exactly one request is sent on Origin B.
+    await dialog.getByRole('button', { name: 'Connect', exact: true }).click();
+    const connectDialog = page.getByRole('dialog', { name: 'Connect' });
+    await expect(connectDialog).toBeVisible();
+    await connectDialog.getByLabel('Server URL').fill(serverB.url);
+    await connectDialog.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectDialog).toBeHidden();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Connect', exact: true })).toBeFocused();
+    await expect.poll(() => heldB.length).toBe(1);
+    await expect(parakeetRadio).toBeDisabled();
+    await expect(parakeetRadio).not.toBeChecked();
+    await expect(whisperRadio).toBeDisabled();
+    await expect(whisperRadio).not.toBeChecked();
+
+    // Release Origin B's verified catalog: only Whisper is installed and checked; focus remains on Connect.
+    holdModeB = false;
+    heldB.shift()?.();
+    await expect(whisperRadio).toBeChecked();
+    await expect(parakeetRadio).toBeDisabled();
+    await expect(dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"]').getByRole('button', { name: /Download Parakeet/ })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Connect', exact: true })).toBeFocused();
+    expect(serverB.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models')).toHaveLength(1);
+  } finally {
+    await serverA.close();
+    await serverB.close();
   }
 });
