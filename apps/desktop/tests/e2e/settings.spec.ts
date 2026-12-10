@@ -1100,15 +1100,67 @@ test('ordinary-open focus falls back to Close while loading, transfers on arriva
   expect(await settingsScrollTop(page)).toBe(midLoadScroll);
 });
 
-test('choosing an installed speech model radio persists across reopening Settings', async ({ page }) => {
-  await openSettings(page);
-  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
-  await expect(modelCard(page, 'whisper-large-v3-turbo')).toHaveClass(/\bon\b/);
+async function clickCenter(page: Page, target: ReturnType<Page['locator']>): Promise<void> {
+  await target.scrollIntoViewIfNeeded();
+  const box = await target.boundingBox();
+  expect(box).not.toBeNull();
+  if (box === null) throw new Error('missing target bounding box');
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+}
 
-  await modelRadio(page, 'parakeet-tdt-0.6b-v3').click();
-  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
-  await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
-  await expect(modelCard(page, 'parakeet-tdt-0.6b-v3')).toHaveClass(/\bon\b/);
+test('choosing an installed speech model card persists across reopening Settings', async ({ page }) => {
+  await openSettings(page);
+  const parakeetCard = modelCard(page, 'parakeet-tdt-0.6b-v3');
+  const parakeetRadio = modelRadio(page, 'parakeet-tdt-0.6b-v3');
+  const qwenCard = modelCard(page, 'qwen3-asr-1.7b');
+  const qwenRadio = modelRadio(page, 'qwen3-asr-1.7b');
+  const whisperCard = modelCard(page, 'whisper-large-v3-turbo');
+  const whisperRadio = modelRadio(page, 'whisper-large-v3-turbo');
+
+  await expect(whisperRadio).toBeChecked();
+  await expect(whisperCard).toHaveClass(/\bon\b/);
+  await expect(parakeetRadio).toHaveAccessibleName('Parakeet TDT 0.6B v3 NVIDIA');
+  await expect(qwenRadio).toHaveAccessibleName('Qwen3-ASR 1.7B Qwen');
+  await expect(whisperRadio).toHaveAccessibleName('Whisper large-v3-turbo OpenAI');
+
+  // Stretched hit area with pointer cursor appears only on available cards.
+  const parakeetAfter = await parakeetCard.locator('.pick').evaluate((el) => {
+    const s = getComputedStyle(el, '::after');
+    return { content: s.content, cursor: s.cursor };
+  });
+  expect(parakeetAfter).toEqual({ content: '""', cursor: 'pointer' });
+  const qwenAfterContent = await qwenCard.locator('.pick').evaluate((el) => getComputedStyle(el, '::after').content);
+  expect(qwenAfterContent).toBe('none');
+
+  // Clicking the summary line (.line) on installed Parakeet selects it.
+  await clickCenter(page, parakeetCard.locator('.line'));
+  await expect(parakeetRadio).toBeChecked();
+  await expect(whisperRadio).not.toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
+  await expect(whisperCard).not.toHaveClass(/\bon\b/);
+  await expect
+    .poll(async () => ((await saved(page)).at(-1) as { speechModel?: string } | undefined)?.speechModel)
+    .toBe('parakeet-tdt-0.6b-v3');
+
+  // Clicking the comparison facts (.facts) on installed Whisper selects it.
+  await clickCenter(page, whisperCard.locator('.facts'));
+  await expect(whisperRadio).toBeChecked();
+  await expect(parakeetRadio).not.toBeChecked();
+  await expect(whisperCard).toHaveClass(/\bon\b/);
+  await expect(parakeetCard).not.toHaveClass(/\bon\b/);
+  await expect
+    .poll(async () => ((await saved(page)).at(-1) as { speechModel?: string } | undefined)?.speechModel)
+    .toBe('whisper-large-v3-turbo');
+
+  // Clicking inside the card padding on installed Parakeet selects it, and reopening preserves the last choice.
+  await parakeetCard.scrollIntoViewIfNeeded();
+  const parakeetBox = await parakeetCard.boundingBox();
+  expect(parakeetBox).not.toBeNull();
+  if (parakeetBox === null) throw new Error('missing Parakeet card bounding box');
+  await page.mouse.click(parakeetBox.x + 6, parakeetBox.y + parakeetBox.height - 5);
+  await expect(parakeetRadio).toBeChecked();
+  await expect(whisperRadio).not.toBeChecked();
+  await expect(parakeetCard).toHaveClass(/\bon\b/);
   await expect
     .poll(async () => ((await saved(page)).at(-1) as { speechModel?: string } | undefined)?.speechModel)
     .toBe('parakeet-tdt-0.6b-v3');
@@ -1116,8 +1168,8 @@ test('choosing an installed speech model radio persists across reopening Setting
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await button(page, 'Settings').click();
-  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
-  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeFocused();
+  await expect(parakeetRadio).toBeChecked();
+  await expect(parakeetRadio).toBeFocused();
 });
 
 test('a retargeted model becomes checked only after verified promotion, including pending 100%, failure and explicit retry', async ({
@@ -1130,6 +1182,14 @@ test('a retargeted model becomes checked only after verified promotion, includin
 
   await expect(whisperRadio).toBeChecked();
   await expect(qwenRadio).toBeDisabled();
+
+  // Clicking the body of the missing Qwen card does nothing (no overlay, no settings_set).
+  const savedBeforeBodyClick = await saved(page);
+  await qwenCard.locator('.line').click();
+  expect(await saved(page)).toEqual(savedBeforeBodyClick);
+  await expect(whisperRadio).toBeChecked();
+  await expect(qwenRadio).toBeDisabled();
+  await expect(qwenRadio).not.toBeChecked();
 
   // Retarget via Download button: clears previous check, fails at step 3, leaves Qwen disabled and unchecked.
   await qwenCard.getByRole('button', { name: /Download Qwen3-ASR 1\.7B/ }).click();
@@ -1194,6 +1254,13 @@ test('Settings disables speech model switching while recording, paused, transcri
   await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
   await expect(modelCard(page, 'qwen3-asr-1.7b').getByRole('button')).toBeDisabled();
   await expect(closeButton(page)).toBeFocused();
+
+  // Clicking the body of an otherwise installed card while recording does nothing.
+  const savedBeforeRecordingClick = await saved(page);
+  await modelCard(page, 'parakeet-tdt-0.6b-v3').locator('.line').click();
+  expect(await saved(page)).toEqual(savedBeforeRecordingClick);
+  await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).not.toBeChecked();
 
   await page.keyboard.press('Escape');
   await nextFrame(page);

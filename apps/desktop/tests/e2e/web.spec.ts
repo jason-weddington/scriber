@@ -4607,7 +4607,12 @@ test.describe('mobile web Settings speech model optimistic tap', () => {
       await expect(whisperRadio).toBeChecked();
       await expect(whisperCard).toHaveClass(/\bon\b/);
 
-      await parakeetRadio.tap();
+      const parakeetLine = parakeetCard.locator('.line');
+      await parakeetLine.scrollIntoViewIfNeeded();
+      const box = await parakeetLine.boundingBox();
+      expect(box).not.toBeNull();
+      if (box === null) throw new Error('missing Parakeet .line bounding box');
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
       await expect.poll(() => heldSaves.length).toBe(1);
       // Before settings_set resolves, mobile tap already moved checked state and .engine.on highlight.
       await expect(parakeetRadio).toBeChecked();

@@ -181,6 +181,7 @@
   }
 
   .engine {
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -204,11 +205,20 @@
     cursor: pointer;
   }
 
+  .pick:not(.unavailable)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    cursor: pointer;
+  }
+
   .pick.unavailable {
     cursor: default;
   }
 
   .pick input {
+    position: relative;
+    z-index: 1;
     margin: 0;
     accent-color: var(--accent);
     align-self: center;
@@ -236,6 +246,11 @@
     gap: 8px;
     min-width: 132px;
     min-height: 26px;
+  }
+
+  .act button {
+    position: relative;
+    z-index: 1;
   }
 
   button.small {
