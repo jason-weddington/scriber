@@ -541,10 +541,11 @@ mod tests {
             .port();
         let mut c = config(&dir);
         c.model = ModelSource::Catalog;
-        let _prev = c.catalog_mirrors.insert(
-            SpeechModel::WhisperLargeV3Turbo,
-            format!("http://127.0.0.1:{port}/m"),
-        );
+        for model in SpeechModel::ALL {
+            let _prev = c
+                .catalog_mirrors
+                .insert(model, format!("http://127.0.0.1:{port}/m"));
+        }
         let (tx, rx) = mpsc::channel();
         let _engine = Engine::open(c, events(Mutex::new(tx)));
         let failed = until(&rx, |s| s.model_error.is_some()).unwrap();
@@ -4558,9 +4559,13 @@ mod tests {
     fn native_open_managed_download_stays_cold_and_enforces_catalog_mirror_verification() {
         let dl_dir = TempDir::new().unwrap();
         let (port, hits, stop_probe, probe) = spawn_http_model_probe();
-        let mirror_url = format!("http://127.0.0.1:{port}/whisper-large-v3-turbo-Q8_0.gguf");
-        let mut mirrors = BTreeMap::new();
-        let _prev = mirrors.insert(SpeechModel::WhisperLargeV3Turbo, mirror_url);
+        let mirrors: BTreeMap<SpeechModel, String> = SpeechModel::ALL
+            .into_iter()
+            .map(|model| {
+                let spec = model.spec();
+                (model, format!("http://127.0.0.1:{port}/{}", spec.filename))
+            })
+            .collect();
         let (tx, rx) = mpsc::channel();
         let engine_dl = Engine::open(
             EngineConfig {
@@ -4576,18 +4581,26 @@ mod tests {
             0,
             "managed catalog open never hits HTTP automatically"
         );
-        let expected_path = dl_dir
-            .path()
-            .join("models/whisper-large-v3-turbo-Q8_0.gguf");
+        let status = engine_dl.model_status();
+        let effective_model = status.effective_model;
+        assert!(
+            matches!(
+                effective_model,
+                SpeechModel::ParakeetTdt06bV3 | SpeechModel::WhisperLargeV3Turbo
+            ),
+            "fresh-install catalog open auto-selects Parakeet on GPU or Whisper on CPU: {effective_model:?}"
+        );
+        let spec = effective_model.spec();
+        let expected_path = dl_dir.path().join("models").join(&spec.filename);
         let mut missing_map = BTreeMap::new();
         for m in SpeechModel::ALL {
             let _prev_state = missing_map.insert(m, ModelInstallState::Missing);
         }
         assert_eq!(
-            engine_dl.model_status(),
+            status,
             ModelStatus {
                 requested_model: None,
-                effective_model: SpeechModel::WhisperLargeV3Turbo,
+                effective_model,
                 catalog_install_state: missing_map,
                 missing_path: Some(expected_path.display().to_string()),
                 loaded: false,
@@ -4601,7 +4614,7 @@ mod tests {
             "settings available immediately while cold"
         );
 
-        // Mirror overrides only URL and still enforces the pinned 886_381_728-byte catalog size.
+        // Mirror overrides only URL and still enforces the selected model's pinned catalog size.
         let _started = engine_dl.download_model().unwrap();
         let failed = until(&rx, |s| s.download.is_none()).unwrap();
         assert_eq!(
@@ -4609,12 +4622,13 @@ mod tests {
             1,
             "explicit download_model fetched once from mirror URL"
         );
+        let expected_size_error = format!("4 of {} bytes", spec.bytes);
         assert!(
             failed
                 .model_error
                 .as_deref()
-                .is_some_and(|e| e.contains("4 of 886381728 bytes")),
-            "mirror preserved pinned catalog byte length: {:?}",
+                .is_some_and(|e| e.contains(&expected_size_error)),
+            "mirror preserved pinned catalog byte length ({expected_size_error}): {:?}",
             failed.model_error
         );
         assert!(
