@@ -480,6 +480,10 @@ function modal(page: Page) {
   return page.getByRole('dialog', { name: 'Settings' });
 }
 
+function closeButton(page: Page) {
+  return modal(page).getByRole('button', { name: 'Close', exact: true });
+}
+
 function settingsBody(page: Page) {
   return modal(page).locator('.settings-body');
 }
@@ -1033,13 +1037,13 @@ test('Speech model cards display catalog names, publishers, summaries and five c
   expect((groupBox?.y ?? 0) + (groupBox?.height ?? 0)).toBeLessThanOrEqual(folderBox?.y ?? 0);
 });
 
-test('ordinary-open focus falls back to silence split while loading, transfers on arrival, preserves user-moved focus, and supports keyboard navigation', async ({
+test('ordinary-open focus falls back to Close while loading, transfers on arrival, preserves user-moved focus, and supports keyboard navigation', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 520, height: 380 });
   await open(page, { hold: 'speech_models' });
   await button(page, 'Settings').click();
-  await expect(splitSelect(page)).toBeFocused();
+  await expect(closeButton(page)).toBeFocused();
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
   expect(await settingsBody(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
@@ -1064,12 +1068,12 @@ test('ordinary-open focus falls back to silence split while loading, transfers o
   await hold(page, 'speech_models');
   const beforeCoalesce = await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0);
   await button(page, 'Settings').click();
-  await expect(splitSelect(page)).toBeFocused();
+  await expect(closeButton(page)).toBeFocused();
   expect(await settingsScrollTop(page)).toBe(0);
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await button(page, 'Settings').click();
-  await expect(splitSelect(page)).toBeFocused();
+  await expect(closeButton(page)).toBeFocused();
   expect(await settingsScrollTop(page)).toBe(0);
   expect(await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0)).toBe(beforeCoalesce + 1);
   await copySoundSwitch(page).focus();
@@ -1078,12 +1082,12 @@ test('ordinary-open focus falls back to silence split while loading, transfers o
   await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
   await expect(copySoundSwitch(page)).toBeFocused();
 
-  // Reopen after scrolling down, then scroll mid-load while #silence-split keeps focus: release preserves the user's scroll offset.
+  // Reopen after scrolling down, then scroll mid-load while Close keeps focus: release preserves the user's scroll offset.
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await hold(page, 'speech_models');
   await button(page, 'Settings').click();
-  await expect(splitSelect(page)).toBeFocused();
+  await expect(closeButton(page)).toBeFocused();
   expect(await settingsScrollTop(page)).toBe(0);
   await settingsBody(page).evaluate((el) => {
     el.scrollTop = 120;
@@ -1189,7 +1193,7 @@ test('Settings disables speech model switching while recording, paused, transcri
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
   await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeDisabled();
   await expect(modelCard(page, 'qwen3-asr-1.7b').getByRole('button')).toBeDisabled();
-  await expect(splitSelect(page)).toBeFocused();
+  await expect(closeButton(page)).toBeFocused();
 
   await page.keyboard.press('Escape');
   await nextFrame(page);

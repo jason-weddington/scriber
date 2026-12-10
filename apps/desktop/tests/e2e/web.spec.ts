@@ -4095,26 +4095,60 @@ test('built-web Settings covers cold focus, installed switch, and inline downloa
     await openWeb(page, server.url);
     await expect(status(page)).toHaveText('Click New to start a dictation.');
 
-    // Cold open: while speech_models is held, fallback focus sits on #silence-split and cards are unavailable.
+    // Observe every focus event on #silence-split from before opening Settings through catalog settlement.
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __silenceSplitFocusCount?: number;
+        __removeSilenceSplitFocusListener?: () => void;
+      };
+      w.__silenceSplitFocusCount = 0;
+      const onFocus = (event: FocusEvent): void => {
+        if (event.target instanceof Element && event.target.id === 'silence-split') {
+          w.__silenceSplitFocusCount = (w.__silenceSplitFocusCount ?? 0) + 1;
+        }
+      };
+      document.addEventListener('focus', onFocus, true);
+      w.__removeSilenceSplitFocusListener = () => {
+        document.removeEventListener('focus', onFocus, true);
+      };
+    });
+
+    // Cold open: while speech_models is held, fallback focus sits on Close and cards are unavailable.
     await button(page, 'Settings').click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
-    const split = dialog.getByLabel('Split into parts at a pause');
+    const close = dialog.getByRole('button', { name: 'Close', exact: true });
     const whisperRadio = dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]');
     const parakeetRadio = dialog.locator('.engine[data-model="parakeet-tdt-0.6b-v3"] input[type="radio"]');
     const qwenCard = dialog.locator('.engine[data-model="qwen3-asr-1.7b"]');
     const qwenRadio = qwenCard.locator('input[type="radio"]');
 
     await expect(dialog).toBeVisible();
-    await expect(split).toBeFocused();
+    await expect(close).toBeFocused();
     await expect(whisperRadio).toBeDisabled();
     await expect.poll(() => heldSpeechReplies.length).toBe(1);
     expect(server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models')).toHaveLength(0);
+    expect(
+      await page.evaluate(() => (window as unknown as { __silenceSplitFocusCount?: number }).__silenceSplitFocusCount),
+    ).toBe(0);
 
-    // Releasing cold catalog transfers focus to the checked verified radio.
-    holdSpeechModels = false;
-    heldSpeechReplies.shift()?.();
-    await expect(whisperRadio).toBeChecked();
-    await expect(whisperRadio).toBeFocused();
+    // Releasing cold catalog transfers focus to the checked verified radio without shifting the dialog.
+    await expectNoShift(page, dialog, async () => {
+      holdSpeechModels = false;
+      heldSpeechReplies.shift()?.();
+      await expect(whisperRadio).toBeChecked();
+      await expect(whisperRadio).toBeFocused();
+    });
+    expect(
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __silenceSplitFocusCount?: number;
+          __removeSilenceSplitFocusListener?: () => void;
+        };
+        const count = w.__silenceSplitFocusCount ?? -1;
+        w.__removeSilenceSplitFocusListener?.();
+        return count;
+      }),
+    ).toBe(0);
     await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);
 
     // Installed switch: Parakeet becomes checked and triggers one identity-transition catalog refresh.
@@ -4163,6 +4197,88 @@ test('built-web Settings covers cold focus, installed switch, and inline downloa
     await expect
       .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models').length)
       .toBe(speechCountBeforePromote + 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test('built-web Settings keeps Close focused after an empty-installed catalog reply with no checked enabled radio', async ({
+  page,
+}) => {
+  let holdSpeechModels = true;
+  const heldSpeechReplies: Array<() => void> = [];
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    installedSpeechModels: [],
+    onCall: (ctx) => {
+      if (ctx.call === 'speech_models' && holdSpeechModels) {
+        heldSpeechReplies.push(() => {
+          ctx.replyOk({
+            models: SHAPES.speechModelsInfo.models,
+            installed: server.getInstalledSpeechModels(),
+          });
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+
+  try {
+    await openWeb(page, server.url);
+    await expect(status(page)).toHaveText('Click New to start a dictation.');
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __silenceSplitFocusCount?: number;
+        __removeSilenceSplitFocusListener?: () => void;
+      };
+      w.__silenceSplitFocusCount = 0;
+      const onFocus = (event: FocusEvent): void => {
+        if (event.target instanceof Element && event.target.id === 'silence-split') {
+          w.__silenceSplitFocusCount = (w.__silenceSplitFocusCount ?? 0) + 1;
+        }
+      };
+      document.addEventListener('focus', onFocus, true);
+      w.__removeSilenceSplitFocusListener = () => {
+        document.removeEventListener('focus', onFocus, true);
+      };
+    });
+
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const close = dialog.getByRole('button', { name: 'Close', exact: true });
+    const speechGroup = dialog.getByRole('radiogroup', { name: 'Speech model', exact: true });
+
+    await expect(dialog).toBeVisible();
+    await expect(close).toBeFocused();
+    await expect.poll(() => heldSpeechReplies.length).toBe(1);
+    expect(server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models')).toHaveLength(0);
+
+    // Release the empty-installed catalog and wait for the RPC and card actions to settle.
+    await expectNoShift(page, dialog, async () => {
+      holdSpeechModels = false;
+      heldSpeechReplies.shift()?.();
+      await expect
+        .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'speech_models' && e.ok).length)
+        .toBe(1);
+      await expect(speechGroup.getByRole('button')).toHaveCount(3);
+    });
+
+    await expect(close).toBeFocused();
+    await expect(dialog.locator('input[type="radio"][name="speech-model"]:checked:not(:disabled)')).toHaveCount(0);
+    await expect(dialog.locator('input[type="radio"][name="speech-model"]:not(:disabled)')).toHaveCount(0);
+    expect(
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __silenceSplitFocusCount?: number;
+          __removeSilenceSplitFocusListener?: () => void;
+        };
+        const count = w.__silenceSplitFocusCount ?? -1;
+        w.__removeSilenceSplitFocusListener?.();
+        return count;
+      }),
+    ).toBe(0);
   } finally {
     await server.close();
   }

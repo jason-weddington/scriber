@@ -117,7 +117,7 @@
 
   let dialog = $state<HTMLDialogElement>();
   let settingsBody = $state<HTMLDivElement>();
-  let silenceSplit = $state<HTMLSelectElement>();
+  let closeButton = $state<HTMLButtonElement>();
   let connectButton = $state<HTMLButtonElement>();
   let noticesButton = $state<HTMLButtonElement>();
   // Which shortcut button is capturing the next key press, and why the last
@@ -125,8 +125,8 @@
   let armed = $state<'toggle' | 'pause' | null>(null);
   let refusal = $state<string | null>(null);
   let showNotices = $state(false);
-  // True only after an ordinary open fell back to #silence-split while fresh
-  // speech-model data was still loading, until focus leaves or data arrives.
+  // True only after an ordinary open fell back to the header Close button while
+  // fresh speech-model data was still loading, until focus leaves or data arrives.
   let pendingFallbackFocus = $state(false);
   // What each button shows: the saved shortcut as glyphs, or the capture's prompt.
   const shown = $derived(armed === 'toggle' ? 'Press a shortcut…' : shortcutGlyphs(settings.toggleShortcut));
@@ -176,8 +176,8 @@
       if (checked !== null) {
         checked.focus({ preventScroll: true });
       } else {
-        silenceSplit?.focus({ preventScroll: true });
-        if (!ready && silenceSplit !== undefined && document.activeElement === silenceSplit) {
+        closeButton?.focus({ preventScroll: true });
+        if (!ready && closeButton !== undefined && document.activeElement === closeButton) {
           pendingFallbackFocus = true;
         }
       }
@@ -187,7 +187,7 @@
   $effect(() => {
     if (!open || showNotices || !pendingFallbackFocus || !speechCatalogReady) return;
     pendingFallbackFocus = false;
-    if (silenceSplit === undefined || document.activeElement !== silenceSplit) return;
+    if (closeButton === undefined || document.activeElement !== closeButton) return;
     checkedSpeechRadio()?.focus({ preventScroll: true });
   });
 
@@ -255,6 +255,10 @@
       type="button"
       class="icon quiet"
       aria-label="Close"
+      bind:this={closeButton}
+      onblur={() => {
+        pendingFallbackFocus = false;
+      }}
       onclick={() => {
         dialog?.close();
       }}
@@ -307,11 +311,7 @@
   <label for="silence-split">Split into parts at a pause</label>
   <select
     id="silence-split"
-    bind:this={silenceSplit}
     disabled={!settingsReady}
-    onblur={() => {
-      pendingFallbackFocus = false;
-    }}
     onchange={(e) => {
       onsilencesplit(Number(e.currentTarget.value));
     }}
