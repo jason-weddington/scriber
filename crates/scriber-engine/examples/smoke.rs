@@ -6,7 +6,7 @@
 //! `scripts/smoke.sh` makes the WAV and runs this from the repo root:
 //!
 //! ```sh
-//! cargo run --release -p scriber-engine --example smoke -- <model.bin> <speech.wav>
+//! cargo run --release -p scriber-engine --example smoke -- <model.gguf> <speech.wav>
 //! ```
 
 use std::io::Write;
@@ -17,17 +17,19 @@ use scriber_core::transcript::{
     is_silent, kept_transcription, phantom, phrase_audio, trim_trailing_silence,
 };
 use scriber_core::vocabulary::prompt;
-use scriber_engine::{Phrase, TranscribeHint, Transcriber, Transcription, Whisper};
+use scriber_engine::{
+    Phrase, SpeechModel, SpeechRuntime, TranscribeHint, Transcriber, Transcription,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: smoke <model.bin> <speech.wav>";
+    let usage = "usage: smoke <model.gguf> <speech.wav>";
     let (model, wav) = (args.next().ok_or(usage)?, args.next().ok_or(usage)?);
     let samples = decode_wav(&std::fs::read(wav)?)?;
     let seconds = f64::from(u32::try_from(samples.len())?) / 16_000.0;
     let trimmed = trim_trailing_silence(&samples);
     let trimmed_seconds = f64::from(u32::try_from(trimmed.len())?) / 16_000.0;
-    let whisper = Whisper::new(model.into());
+    let runtime = SpeechRuntime::new(SpeechModel::WhisperLargeV3Turbo, model.into(), None);
     let mut out = std::io::stdout();
     writeln!(
         out,
@@ -36,12 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let load = Instant::now();
-    whisper.warm()?;
+    runtime.warm()?;
     let load = load.elapsed();
     writeln!(out, "warm-up (model load, as at launch): {load:.2?}")?;
 
     let first = Instant::now();
-    let heard = whisper.transcribe(trimmed, &TranscribeHint::default())?;
+    let heard = runtime.transcribe(trimmed, &TranscribeHint::default())?;
     let first = first.elapsed();
     writeln!(
         out,
@@ -63,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..TranscribeHint::default()
         };
         let start = Instant::now();
-        let again = whisper.transcribe(trimmed, &hint)?;
+        let again = runtime.transcribe(trimmed, &hint)?;
         let elapsed = start.elapsed();
         writeln!(out, "{label}: {elapsed:.2?}")?;
         print_transcription(&mut out, trimmed, &again)?;

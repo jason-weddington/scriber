@@ -13,13 +13,13 @@ mod tests {
         AudioDecode, Causality, Common, Config, Decisions, DecodeParams, Decoded, ExtractError,
         FeaturesReport, InputKind, InputMode, InputSegmentTiming, Manifest, Mode, PieceDecision,
         PlannedPiece, Provenance, RecordingStatus, Repeat, SegmentFile, SegmentInput, SegmentM0,
-        SileroOut, Span, Stage2Output, Status, Thresholds, VadRun, VadSettings, WHISPER_RS_VERSION,
-        afconvert_args, assemble_pieces, build_prompt, build_segment, causality, check_contiguous,
-        check_phrases, check_spans, chunk_ranges, compare_repeat, f32_wav_header, features_report,
-        file_name, needs_decode, now_rfc3339, offset_spans, parse_config, plan_pieces,
-        prefix_lengths, provenance, read_f32_wav, recording_m0, recording_name, resolve_input,
-        samples_to_seconds, seconds_to_samples, segment_m0, segment_wav_names, sha256_hex,
-        stage2_report, window_rms_max, write_f32_wav,
+        SileroOut, Span, Stage2Output, Status, TRANSCRIBE_CPP_VERSION, Thresholds, VadRun,
+        VadSettings, afconvert_args, assemble_pieces, build_prompt, build_segment, causality,
+        check_contiguous, check_phrases, check_spans, chunk_ranges, compare_repeat, f32_wav_header,
+        features_report, file_name, needs_decode, now_rfc3339, offset_spans, parse_config,
+        plan_pieces, prefix_lengths, provenance, read_f32_wav, recording_m0, recording_name,
+        resolve_input, samples_to_seconds, seconds_to_samples, segment_m0, segment_wav_names,
+        sha256_hex, stage2_report, window_rms_max, write_f32_wav,
     };
     use scriber_engine::{DetailedPhrase, DetailedToken, Phrase};
     use serde_json::{Value, json};
@@ -38,21 +38,16 @@ mod tests {
     fn dp(text: &str, start: usize, end: usize) -> DetailedPhrase {
         DetailedPhrase {
             phrase: ph(text, start, end),
-            no_speech_probability: 0.25,
             tokens: vec![
                 DetailedToken {
                     id: 50_364,
-                    special: true,
                     text: "[_TT_0]".to_string(),
-                    probability: 0.5,
-                    log_probability: -0.75,
+                    p: None,
                 },
                 DetailedToken {
                     id: 2_000,
-                    special: false,
                     text: text.to_string(),
-                    probability: 0.875,
-                    log_probability: -0.125,
+                    p: Some(0.875),
                 },
             ],
         }
@@ -260,11 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn the_whisper_rs_version_matches_the_lockfile() {
+    fn the_transcribe_cpp_version_matches_the_lockfile() {
         let lock = include_str!("../../../Cargo.lock");
-        let pinned = format!("name = \"whisper-rs\"\nversion = \"{WHISPER_RS_VERSION}\"");
+        let pinned = format!("name = \"transcribe-cpp\"\nversion = \"{TRANSCRIBE_CPP_VERSION}\"");
         assert!(lock.contains(&pinned), "Cargo.lock locks {pinned}");
-        assert_eq!(WHISPER_RS_VERSION, "0.16.0", "the pinned version");
+        assert_eq!(TRANSCRIBE_CPP_VERSION, "0.6.0", "the pinned version");
     }
 
     #[test]
@@ -1354,11 +1349,6 @@ mod tests {
         }
     }
 
-    fn with_nsp(mut d: DetailedPhrase, p: f32) -> DetailedPhrase {
-        d.no_speech_probability = p;
-        d
-    }
-
     #[test]
     fn no_gating_joins_each_input_segment_like_production() {
         let plan = plan_pieces(&[32_000, 16_000], None).unwrap();
@@ -1654,7 +1644,7 @@ mod tests {
         let timeline = quiet(300);
         let first = decoded(vec![dp(" a", 0, 5)], 1);
         let same = first.clone();
-        let other = decoded(vec![with_nsp(dp(" a", 0, 5), 0.5)], 1);
+        let other = decoded(vec![dp(" b", 0, 5)], 1);
         let decodes = [first.clone(), Decoded::default(), first.clone()];
         let on = assemble_pieces(
             &plan,
@@ -1679,12 +1669,11 @@ mod tests {
         .unwrap();
         assert_eq!(differing.repeat_all_equal, Some(false), "one differs");
         assert_eq!(
-            differing.pieces[2]
-                .repeat
-                .as_ref()
-                .unwrap()
-                .no_speech_probability_max_abs_diff,
-            Some(0.25),
+            differing.pieces[2].repeat,
+            Some(Repeat {
+                text_equal: false,
+                segment_count_equal: true,
+            }),
             "shows the difference"
         );
         let off = assemble_pieces(&plan, &timeline, &decodes, None).unwrap();
@@ -1702,28 +1691,17 @@ mod tests {
 
     // ---- repeat comparison -----------------------------------------------------------
 
-    fn three(probs: [f32; 3]) -> Decoded {
-        decoded(
-            vec![
-                with_nsp(dp(" a", 0, 1), probs[0]),
-                with_nsp(dp(" b", 1, 2), probs[1]),
-                with_nsp(dp(" c", 2, 3), probs[2]),
-            ],
-            1,
-        )
+    fn three() -> Decoded {
+        decoded(vec![dp(" a", 0, 1), dp(" b", 1, 2), dp(" c", 2, 3)], 1)
     }
 
     #[test]
     fn comparing_repeats() {
-        let a = three([0.0, 0.0, 0.0]);
+        let a = three();
         let r1 = compare_repeat(&a, &a.clone());
         assert_eq!(
-            (
-                r1.text_equal,
-                r1.no_speech_probability_max_abs_diff,
-                r1.segment_count_equal
-            ),
-            (true, Some(0.0), true),
+            (r1.text_equal, r1.segment_count_equal),
+            (true, true),
             "identical"
         );
         assert!(r1.all_equal(), "identical is all equal");
@@ -1732,42 +1710,16 @@ mod tests {
         text.phrases[1].phrase.text = " B".into();
         let r2 = compare_repeat(&a, &text);
         assert_eq!(
-            (
-                r2.text_equal,
-                r2.no_speech_probability_max_abs_diff,
-                r2.segment_count_equal
-            ),
-            (false, Some(0.0), true),
+            (r2.text_equal, r2.segment_count_equal),
+            (false, true),
             "one character"
         );
         assert!(!r2.all_equal(), "text differs");
 
-        let r3 = compare_repeat(&a, &three([0.0, 0.25, 0.0]));
-        assert_eq!(r3.no_speech_probability_max_abs_diff, Some(0.25), "middle");
-        assert!(!r3.all_equal(), "probability differs");
-        assert_eq!(
-            compare_repeat(&three([0.125, 0.5, 0.25]), &three([0.0, 0.0, 0.0]))
-                .no_speech_probability_max_abs_diff,
-            Some(0.5),
-            "max, not sum or first or last"
-        );
-        assert_eq!(
-            compare_repeat(&three([0.0, 0.5, 0.0]), &three([0.0, 0.0, 0.0]))
-                .no_speech_probability_max_abs_diff,
-            Some(0.5),
-            "negative direction is absolute"
-        );
-        assert_eq!(
-            compare_repeat(&three([0.0, 0.0, 0.0]), &three([0.0, 0.5, 0.0]))
-                .no_speech_probability_max_abs_diff,
-            Some(0.5),
-            "absolute"
-        );
-
         let fewer = decoded(a.phrases[..2].to_vec(), 1);
         let r4 = compare_repeat(&a, &fewer);
-        assert_eq!(r4.no_speech_probability_max_abs_diff, None, "counts differ");
         assert!(!r4.segment_count_equal, "count flag");
+        assert!(!r4.all_equal(), "fewer segments is not all equal");
         let one_phrase = decoded(vec![dp(" ab", 0, 1)], 1);
         let two = decoded(vec![dp(" a", 0, 1), dp("b", 1, 2)], 1);
         assert!(
@@ -1782,33 +1734,9 @@ mod tests {
 
         let r6 = compare_repeat(&Decoded::default(), &Decoded::default());
         assert_eq!(
-            (
-                r6.text_equal,
-                r6.no_speech_probability_max_abs_diff,
-                r6.segment_count_equal
-            ),
-            (true, Some(0.0), true),
+            (r6.text_equal, r6.segment_count_equal),
+            (true, true),
             "both empty"
-        );
-        let nan = compare_repeat(
-            &decoded(vec![with_nsp(dp("a", 0, 1), f32::NAN)], 1),
-            &decoded(vec![with_nsp(dp("a", 0, 1), 0.0)], 1),
-        );
-        assert!(
-            nan.no_speech_probability_max_abs_diff.unwrap().is_nan(),
-            "NaN"
-        );
-        assert!(!nan.all_equal(), "NaN is not equal");
-        let nan_later = compare_repeat(
-            &decoded(vec![dp("a", 0, 1), with_nsp(dp("a", 1, 2), f32::NAN)], 1),
-            &decoded(vec![dp("a", 0, 1), dp("a", 1, 2)], 1),
-        );
-        assert!(
-            nan_later
-                .no_speech_probability_max_abs_diff
-                .unwrap()
-                .is_nan(),
-            "NaN after a number"
         );
     }
 
@@ -1816,10 +1744,9 @@ mod tests {
     fn all_equal_needs_every_field() {
         let ok = Repeat {
             text_equal: true,
-            no_speech_probability_max_abs_diff: Some(0.0),
             segment_count_equal: true,
         };
-        assert!(ok.all_equal(), "all three");
+        assert!(ok.all_equal(), "both true");
         let text = Repeat {
             text_equal: false,
             ..ok.clone()
@@ -1828,29 +1755,12 @@ mod tests {
             segment_count_equal: false,
             ..ok.clone()
         };
-        let diff = Repeat {
-            no_speech_probability_max_abs_diff: Some(0.125),
-            ..ok.clone()
-        };
-        let none = Repeat {
-            no_speech_probability_max_abs_diff: None,
-            ..ok.clone()
-        };
-        for (r, what) in [
-            (text, "text"),
-            (count, "count"),
-            (diff, "diff"),
-            (none, "none"),
-        ] {
+        for (r, what) in [(text, "text"), (count, "count")] {
             assert!(!r.all_equal(), "{what}");
         }
         assert_keys(
             &serde_json::to_value(&ok).unwrap(),
-            &[
-                "text_equal",
-                "no_speech_probability_max_abs_diff",
-                "segment_count_equal",
-            ],
+            &["text_equal", "segment_count_equal"],
             "repeat keys",
         );
     }
@@ -2038,11 +1948,6 @@ mod tests {
         assert_eq!(bits(hello.t0_s), bits(0.0), "t0");
         assert_eq!(bits(hello.t1_s), bits(2.0), "t1");
         assert_eq!(hello.text, " Hello.", "text");
-        assert_eq!(
-            hello.no_speech_probability.to_bits(),
-            0.25f32.to_bits(),
-            "nsp"
-        );
         assert!(!hello.silent, "loud phrase");
         assert!(!hello.phantom, "not a phantom");
         assert_eq!(hello.rms_max.to_bits(), 0.5f32.to_bits(), "phrase rms");
@@ -2050,10 +1955,12 @@ mod tests {
         let t = &hello.tokens[0];
         assert_eq!(t.text, "[_TT_0]", "token text");
         assert_eq!(t.id, 50_364, "token id");
-        assert!(t.special, "special");
-        assert_eq!(t.probability.to_bits(), 0.5f32.to_bits(), "p");
-        assert_eq!(t.log_probability.to_bits(), (-0.75f32).to_bits(), "plog");
-        assert!(!hello.tokens[1].special, "a text token");
+        assert_eq!(t.p, None, "unavailable token p is None");
+        assert_eq!(
+            hello.tokens[1].p.map(f32::to_bits),
+            Some(0.875f32.to_bits()),
+            "finite token p is preserved"
+        );
         let thanks = &s.trimmed.phrases[1];
         assert_eq!(thanks.index, 1, "second index");
         assert!(thanks.silent, "silent phrase");
@@ -2134,8 +2041,9 @@ mod tests {
         Common {
             input: kind.label(),
             provenance: provenance_fixture(),
-            whisper_rs_version: WHISPER_RS_VERSION,
-            model_file: "ggml.bin".into(),
+            transcribe_cpp_version: TRANSCRIBE_CPP_VERSION,
+            runtime_backend: "metal".into(),
+            model_file: "whisper-large-v3-turbo-Q8_0.gguf".into(),
             model_sha256: "00".into(),
             audio_file: kind.audio_file(),
             audio_sha256: "11".into(),
@@ -2300,11 +2208,7 @@ mod tests {
         assert_eq!(v["repeat_all_equal"], true, "key");
         assert_keys(
             &v["segments"][0]["repeat"],
-            &[
-                "text_equal",
-                "no_speech_probability_max_abs_diff",
-                "segment_count_equal",
-            ],
+            &["text_equal", "segment_count_equal"],
             "repeat",
         );
         let off = report_of(std::slice::from_ref(&base), false).unwrap();
@@ -2334,12 +2238,7 @@ mod tests {
 
         let texted = decoded(vec![dp(" Other.", 0, 16_000)], 5);
         let counted = decoded(vec![dp(" Again.", 0, 8_000), dp("", 8_000, 16_000)], 5);
-        let probable = decoded(vec![with_nsp(dp(" Again.", 0, 16_000), 0.5)], 5);
-        for (second, what) in [
-            (texted, "text"),
-            (counted, "count"),
-            (probable, "probability"),
-        ] {
+        for (second, what) in [(texted, "text"), (counted, "count")] {
             let differs =
                 report_of(&[same.clone(), with_repeat(base.clone(), second)], true).unwrap();
             assert_eq!(differs.repeat_all_equal, Some(false), "{what}");
@@ -2415,12 +2314,14 @@ mod tests {
         );
         assert_eq!(t.trailing_padding, TRAILING_PADDING, "padding");
         let d = DecodeParams::new(Some("p".into()));
-        assert_eq!(d.strategy, "beam_search", "strategy");
-        assert_eq!(d.beam_size, 5, "beam");
-        assert_eq!(d.patience.to_bits(), (-1.0f32).to_bits(), "patience");
         assert_eq!(d.language, "en", "language");
-        assert!(d.suppress_nst, "nst");
         assert_eq!(d.prompt.as_deref(), Some("p"), "prompt");
+        let d_none = DecodeParams::new(None);
+        assert_eq!(
+            serde_json::to_value(&d_none).unwrap(),
+            json!({"language": "en", "prompt": null}),
+            "DecodeParams serializes None prompt as null"
+        );
         let m4a = AudioDecode::new(vec!["-f".into(), "WAVE".into()], 10);
         assert_eq!(m4a.tool.as_deref(), Some("/usr/bin/afconvert"), "tool");
         assert_eq!(m4a.args, ["-f", "WAVE"], "args");
@@ -2489,11 +2390,12 @@ mod tests {
 
     // ---- shapes ----------------------------------------------------------------------
 
-    const COMMON_KEYS: [&str; 13] = [
+    const COMMON_KEYS: [&str; 14] = [
         "input",
         "scriber_commit",
         "scriber_dirty",
-        "whisper_rs_version",
+        "transcribe_cpp_version",
+        "runtime_backend",
         "model_file",
         "model_sha256",
         "audio_file",
@@ -2505,16 +2407,8 @@ mod tests {
         "decisions",
     ];
 
-    const PHRASE_KEYS: [&str; 9] = [
-        "index",
-        "t0_s",
-        "t1_s",
-        "text",
-        "no_speech_probability",
-        "silent",
-        "phantom",
-        "rms_max",
-        "tokens",
+    const PHRASE_KEYS: [&str; 8] = [
+        "index", "t0_s", "t1_s", "text", "silent", "phantom", "rms_max", "tokens",
     ];
 
     #[test]
@@ -2541,7 +2435,7 @@ mod tests {
         )
         .unwrap();
         let v = serde_json::to_value(&r).unwrap();
-        let mut top: Vec<&str> = COMMON_KEYS[..12].to_vec();
+        let mut top: Vec<&str> = COMMON_KEYS[..13].to_vec();
         top.extend([
             "thresholds",
             "segment_count",
@@ -2560,7 +2454,8 @@ mod tests {
         assert_keys(&v, &top, "top");
         assert_eq!(v["input"], "segment-wavs", "input");
         assert_eq!(v["prompt_matches_production"], false, "prompt flag");
-        assert_eq!(v["whisper_rs_version"], "0.16.0", "version");
+        assert_eq!(v["transcribe_cpp_version"], "0.6.0", "version");
+        assert_eq!(v["runtime_backend"], "metal", "runtime backend");
         assert_keys(
             &v["audio_segment_files"][0],
             &["file", "sha256", "samples"],
@@ -2571,22 +2466,11 @@ mod tests {
             &["tool", "args", "samples", "sample_rate"],
             "audio_decode",
         );
-        assert_keys(
-            &v["decode"],
-            &[
-                "strategy",
-                "beam_size",
-                "patience",
-                "language",
-                "suppress_nst",
-                "prompt",
-            ],
-            "decode",
-        );
+        assert_keys(&v["decode"], &["language", "prompt"], "decode");
         assert_eq!(v["decode"]["prompt"], "prompt", "prompt");
         assert_eq!(
             v["decode"],
-            json!({"strategy": "beam_search", "beam_size": 5, "patience": -1.0, "language": "en", "suppress_nst": true, "prompt": "prompt"}),
+            json!({"language": "en", "prompt": "prompt"}),
             "decode values"
         );
         assert_keys(
@@ -2605,8 +2489,18 @@ mod tests {
         assert_keys(&v["trimmed"]["phrases"][2], &rec_phrase, "trimmed phrase");
         assert_keys(
             &v["untrimmed"]["phrases"][0]["tokens"][0],
-            &["text", "id", "special", "probability", "log_probability"],
+            &["text", "id", "p"],
             "token",
+        );
+        assert_eq!(
+            v["untrimmed"]["phrases"][0]["tokens"][0],
+            json!({"text": "[_TT_0]", "id": 50_364, "p": null}),
+            "unavailable token p serializes as null"
+        );
+        assert_eq!(
+            v["untrimmed"]["phrases"][0]["tokens"][1],
+            json!({"text": " Hello.", "id": 2_000, "p": 0.875}),
+            "finite token p serializes as number"
         );
         assert_keys(
             &v["m0"],
@@ -2835,11 +2729,7 @@ mod tests {
         assert_eq!(on["repeat_all_equal"], true, "all equal");
         assert_keys(
             &on["pieces"][0]["repeat"],
-            &[
-                "text_equal",
-                "no_speech_probability_max_abs_diff",
-                "segment_count_equal",
-            ],
+            &["text_equal", "segment_count_equal"],
             "piece repeat",
         );
         assert!(
@@ -2945,7 +2835,7 @@ mod tests {
         assert_keys(&v["pieces"][0]["phrases"][0], &stage2_phrase, "phrase");
         assert_keys(
             &v["pieces"][0]["phrases"][0]["tokens"][0],
-            &["text", "id", "special", "probability", "log_probability"],
+            &["text", "id", "p"],
             "stage-2 token",
         );
         assert_eq!(v["pieces"][0]["trim_end_s"], 0.5, "trim");
@@ -3308,7 +3198,7 @@ mod tests {
                 "mode",
                 "scriber_commit",
                 "scriber_dirty",
-                "whisper_rs_version",
+                "transcribe_cpp_version",
                 "model_file",
                 "model_sha256",
                 "config",
@@ -3325,7 +3215,7 @@ mod tests {
         assert_eq!(v["model_sha256"], "00", "sha");
         assert_eq!(v["started_at"], "2026-11-02T00:00:00Z", "start");
         assert_eq!(v["finished_at"], "2026-11-02T00:01:00Z", "finish");
-        assert_eq!(v["whisper_rs_version"], "0.16.0", "version");
+        assert_eq!(v["transcribe_cpp_version"], "0.6.0", "version");
         assert_eq!(v["config"]["input"], "auto", "config echoed");
         assert!(v["config"]["silero"].is_null(), "config nulls");
         assert_eq!(v["config"]["repeat_decode"], false, "repeat off");

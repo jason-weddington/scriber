@@ -679,13 +679,23 @@ export async function startStandInServer(options) {
             const nextSettings = /** @type {Settings} */ (/** @type {unknown} */ (structuredClone(args.settings)));
             const nextRequested = parseSpeechModel(nextSettings.speechModel);
             nextSettings.speechModel = nextRequested ?? '';
-            settings = nextSettings;
             const changed = nextRequested !== snapshot.requestedModel;
+            const busy =
+              snapshot.phase === 'recording' ||
+              snapshot.phase === 'paused' ||
+              snapshot.phase === 'transcribing' ||
+              snapshot.download !== null;
+            if (changed && busy) {
+              replyErr('The speech model is busy.');
+              return;
+            }
+            settings = nextSettings;
             if (changed) {
               snapshot = {
                 ...snapshot,
                 revision: snapshot.revision + 1,
                 requestedModel: nextRequested,
+                effectiveModel: nextRequested ?? 'whisper-large-v3-turbo',
               };
             }
             replyOk(settings);

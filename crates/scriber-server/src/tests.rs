@@ -349,7 +349,7 @@ async fn model_folder_startup_persistence_preservation_and_download() {
 
     let model_bytes = b"fake-whisper-model-bytes".to_vec();
     let sha = format!("{:x}", Sha256::digest(&model_bytes));
-    let expected_model_file = env_models.join("ggml-large-v3-turbo.bin");
+    let expected_model_file = env_models.join("whisper-large-v3-turbo-Q8_0.gguf");
     let bundle = FakeEngineBundle {
         transcriber: FakeTranscriber {
             model: Some(expected_model_file.clone()),
@@ -359,11 +359,12 @@ async fn model_folder_startup_persistence_preservation_and_download() {
             body: model_bytes.clone(),
             opens: Arc::new(AtomicU32::new(0)),
         },
-        model_source: Some(ModelSource::Download(Source {
-            url: "https://fake.invalid/model.bin".to_string(),
+        model_source: Some(ModelSource::Catalog),
+        download_source: Some(Source {
+            url: "https://fake.invalid/whisper-large-v3-turbo-Q8_0.gguf".to_string(),
             bytes: u64::try_from(model_bytes.len()).unwrap(),
             sha256: sha,
-        })),
+        }),
         ollama_url: None,
     };
 
@@ -764,12 +765,18 @@ fn production_engine_config_and_cli_entry() {
 
     let mut local_cfg = production_engine_config(
         dir.path().join("local-data"),
-        ModelSource::Local(dir.path().join("absent-model.bin")),
+        ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: dir.path().join("absent-model.gguf"),
+        },
         StreamRecorder::new(),
     );
     assert_eq!(
         local_cfg.model,
-        ModelSource::Local(dir.path().join("absent-model.bin")),
+        ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: dir.path().join("absent-model.gguf"),
+        },
         "custom model source preserved in EngineConfig"
     );
     local_cfg.lexicon = LexiconSource::None;
@@ -830,6 +837,13 @@ fn production_engine_config_and_cli_entry() {
     }
 }
 
+fn local_absent_model(dir: &TempDir) -> ModelSource {
+    ModelSource::Local {
+        model: SpeechModel::WhisperLargeV3Turbo,
+        path: dir.path().join("absent.gguf"),
+    }
+}
+
 #[test]
 fn runtime_wrapper_and_os_signals() {
     let dir = TempDir::new().unwrap();
@@ -841,7 +855,7 @@ fn runtime_wrapper_and_os_signals() {
         data_dir: dir.path().join("rt-data"),
         model_folder: None,
         web_dir: dir.path().join("web"),
-        model_source: ModelSource::Local(dir.path().join("absent.bin")),
+        model_source: local_absent_model(&dir),
     };
     let prod_err = run_production(rt_cfg.clone(), rt_diag).unwrap_err();
     assert_eq!(
@@ -3572,4 +3586,93 @@ async fn server_startup_model_folder_override_preserves_dropped_speech_model_dia
         "startup dropped record preserved across SCRIBER_MODEL_FOLDER rewrite"
     );
     let _rep_drop = srv_drop.stop("signal").await;
+}
+
+#[tokio::test]
+async fn settings_set_rejects_speech_model_change_while_busy_over_websocket() {
+    let dir = TempDir::new().unwrap();
+    let cfg = base_config(
+        &dir,
+        dir.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    let mut srv = TestServer::start(cfg, FakeEngineBundle::default(), Arc::new(NoopHooks)).await;
+    let mut c1 = TestWsClient::connect(srv.addr).await;
+    let (_h1, _boot) = c1.hello(TEST_TOKEN).await;
+
+    let (_new, _) = c1
+        .call(1, "dictation_act", json!({ "action": "new", "text": "" }))
+        .await;
+    let (rec, _) = c1
+        .call(
+            2,
+            "dictation_act",
+            json!({ "action": "record", "text": "" }),
+        )
+        .await;
+    assert_eq!(rec["ok"]["phase"], json!("recording"), "recording started");
+    let busy_rev = rec["ok"]["revision"].as_u64().unwrap();
+
+    let (get_rep, _) = c1.call(3, "settings_get", json!({})).await;
+    let mut next_settings: Settings = serde_json::from_value(get_rep["ok"].clone()).unwrap();
+    next_settings.speech_model = "parakeet-tdt-0.6b-v3".to_string();
+
+    let (busy_reply, _) = c1
+        .call(4, "settings_set", json!({ "settings": next_settings }))
+        .await;
+    assert_eq!(
+        busy_reply["err"],
+        json!("The speech model is busy."),
+        "busy settings_set rejected with ModelBusy sentence"
+    );
+
+    let (state_during, _) = c1.call(5, "dictation_state", json!({})).await;
+    assert_eq!(
+        state_during["ok"]["revision"],
+        json!(busy_rev),
+        "busy refusal did not advance revision"
+    );
+    assert_eq!(
+        state_during["ok"]["requestedModel"],
+        json!(null),
+        "busy refusal kept requestedModel unchanged"
+    );
+    let (settings_after_busy, _) = c1.call(6, "settings_get", json!({})).await;
+    assert_eq!(
+        settings_after_busy["ok"]["speechModel"],
+        json!(""),
+        "busy refusal did not write settings.json"
+    );
+
+    // Once discarded (idle/ready), the same settings_set succeeds and advances revision.
+    let (disc, _) = c1
+        .call(
+            7,
+            "dictation_act",
+            json!({ "action": "discard", "text": "" }),
+        )
+        .await;
+    let ready_rev = disc["ok"]["revision"].as_u64().unwrap();
+    let (idle_rep, _) = c1
+        .call(8, "settings_set", json!({ "settings": next_settings }))
+        .await;
+    assert_eq!(
+        idle_rep["ok"]["speechModel"],
+        json!("parakeet-tdt-0.6b-v3"),
+        "idle settings_set accepted"
+    );
+    let (state_after, _) = c1.call(9, "dictation_state", json!({})).await;
+    assert_eq!(
+        state_after["ok"]["revision"],
+        json!(ready_rev + 1),
+        "idle change advanced revision once"
+    );
+    assert_eq!(
+        state_after["ok"]["requestedModel"],
+        json!("parakeet-tdt-0.6b-v3"),
+        "idle change updated requestedModel"
+    );
+
+    drop(c1);
+    let _rep = srv.stop("signal").await;
 }

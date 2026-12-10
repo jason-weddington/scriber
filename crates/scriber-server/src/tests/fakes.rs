@@ -14,7 +14,7 @@ use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Cleaner, Clock, Downloader, Encoder, Engine, EngineConfig, Event, LexiconSource,
-    LocalTime, ModelSource, Phrase, PortError, SpeechModel, StreamRecorder, Summarizer,
+    LocalTime, ModelSource, Phrase, PortError, Source, SpeechModel, StreamRecorder, Summarizer,
     TranscribeHint, Transcriber, Transcription, Warmer,
 };
 use serde_json::Value;
@@ -225,6 +225,7 @@ pub(crate) struct FakeEngineBundle {
     pub(crate) transcriber: FakeTranscriber,
     pub(crate) downloader: FakeDownloader,
     pub(crate) model_source: Option<ModelSource>,
+    pub(crate) download_source: Option<Source>,
     pub(crate) ollama_url: Option<String>,
 }
 
@@ -250,23 +251,23 @@ impl FakeEngineBundle {
         }
         let transcriber = self.transcriber.clone();
         let downloader = self.downloader.clone();
-        Engine::with_adapters(
-            config,
-            move |level| {
-                recorder.with_level(level);
-                Adapters {
-                    recorder: Box::new(recorder),
-                    transcriber: Box::new(transcriber),
-                    downloader: Box::new(downloader),
-                    clock: Box::new(FakeClock),
-                    encoder: Box::new(FakeEncoder),
-                    summarizer: Box::new(FakeSummarizer),
-                    cleaner: Box::new(FakeCleaner),
-                    warmer: Arc::new(FakeWarmer),
-                }
-            },
-            events,
-        )
+        let make = move |level| {
+            recorder.with_level(level);
+            Adapters {
+                recorder: Box::new(recorder),
+                transcriber: Box::new(transcriber),
+                downloader: Box::new(downloader),
+                clock: Box::new(FakeClock),
+                encoder: Box::new(FakeEncoder),
+                summarizer: Box::new(FakeSummarizer),
+                cleaner: Box::new(FakeCleaner),
+                warmer: Arc::new(FakeWarmer),
+            }
+        };
+        match self.download_source.clone() {
+            Some(source) => Engine::with_adapters_and_source(config, source, make, events),
+            None => Engine::with_adapters(config, make, events),
+        }
     }
 }
 

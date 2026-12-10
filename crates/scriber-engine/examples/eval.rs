@@ -12,9 +12,8 @@
 //! schemas) lives in `scriber_engine::eval` (`src/eval.rs`), which the gate
 //! holds to 100% line coverage and zero surviving mutants. This file only
 //! handles process I/O, platform audio decoding (`afconvert` on macOS,
-//! `ffmpeg` on Linux), constructing `Whisper` (or a future `SpeechRuntime`)
-//! and optional `vad_spans`, and writing `<out>/predictions.jsonl` plus
-//! `<out>/manifest.json`.
+//! `ffmpeg` on Linux), constructing `SpeechRuntime` and optional `vad_spans`,
+//! and writing `<out>/predictions.jsonl` plus `<out>/manifest.json`.
 //!
 //! # Exit codes
 //!
@@ -36,7 +35,7 @@ use scriber_engine::eval::{
     parse_cli, parse_dataset, resolve_provenance, run_eval, sha256_file, sha256_reader,
 };
 use scriber_engine::extract::{VadSettings, file_name, now_rfc3339, read_f32_wav};
-use scriber_engine::{Whisper, vad_spans};
+use scriber_engine::{SpeechModel, SpeechRuntime, vad_spans};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -182,10 +181,11 @@ fn run(cli: CliArgs) -> Result<u8, Failure> {
             fs::File::open(silero_path).map_err(|e| format!("{}: {e}", silero_path.display()))?;
     }
 
-    let whisper = match cli.gpu_device {
-        Some(device) => Whisper::with_gpu_device(cli.model.clone(), device)?,
-        None => Whisper::new(cli.model.clone()),
-    };
+    let runtime = SpeechRuntime::new(
+        cli.model_id.unwrap_or(SpeechModel::WhisperLargeV3Turbo),
+        cli.model.clone(),
+        cli.gpu_device,
+    );
 
     fs::create_dir_all(&cli.out).map_err(|e| format!("{}: {e}", cli.out.display()))?;
 
@@ -210,8 +210,8 @@ fn run(cli: CliArgs) -> Result<u8, Failure> {
         vad_settings: default_vad_settings(),
     };
 
-    let result = run_eval(&dataset, &meta, &whisper, &mut effects);
-    let _unloaded = whisper.unload();
+    let result = run_eval(&dataset, &meta, &runtime, &mut effects);
+    let _unloaded = runtime.unload();
     let output = result?;
 
     let predictions_path = cli.out.join("predictions.jsonl");

@@ -14,7 +14,7 @@ test('the download shows its progress, keeps Record off, then gets out of the wa
   const progress = page.getByRole('progressbar');
   await expect(progress).toHaveAttribute('value', '0');
   await expect(page.locator('.download-text')).toHaveText(
-    'Downloading the speech model: 0% (0 B of 1.6 GB).',
+    'Downloading the speech model: 0% (0 B of 886 MB).',
   );
   await expect(button(page, 'Record')).toBeDisabled();
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -30,8 +30,8 @@ test('the progress moves step by step', async ({ page }) => {
   await expect(page.getByRole('progressbar')).toHaveAttribute('value', '0');
   await release(page, 'download');
   await hold(page, 'download');
-  await expect(page.getByRole('progressbar')).toHaveAttribute('value', '24');
-  await expect(page.locator('.download-text')).toContainText('24% (406 MB of 1.6 GB)');
+  await expect(page.getByRole('progressbar')).toHaveAttribute('value', '25');
+  await expect(page.locator('.download-text')).toContainText('25% (222 MB of 886 MB)');
   await release(page, 'download');
 });
 

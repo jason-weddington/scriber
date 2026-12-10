@@ -146,12 +146,16 @@ mod tests {
             );
 
             // Mirror override keeps pinned size and SHA-256.
-            let mirror = Source {
-                url: format!("https://mirror.example.test/{filename}"),
-                ..model.source()
-            };
+            let mirror_url = format!("https://mirror.example.test/{filename}");
+            let mirror = model.source_with_url(mirror_url.clone());
+            assert_eq!(mirror.url, mirror_url, "{id}: mirror overrides URL");
             assert_eq!(mirror.bytes, spec.bytes, "{id}: mirror keeps bytes");
             assert_eq!(mirror.sha256, spec.sha256, "{id}: mirror keeps sha256");
+            assert_eq!(
+                spec.source_with_url(mirror_url),
+                mirror,
+                "{id}: spec source_with_url matches model source_with_url"
+            );
 
             // Qualitative trade-off notes cover all five required dimensions.
             assert!(

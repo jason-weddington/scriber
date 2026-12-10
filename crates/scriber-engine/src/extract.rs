@@ -23,11 +23,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::encode::AFCONVERT;
-use crate::whisper::{BEAM_PATIENCE, BEAM_SIZE, DetailedPhrase, LANGUAGE};
+use crate::speech_runtime::DetailedPhrase;
 
-/// The whisper-rs version the extractor decodes with, as locked in
+/// The `transcribe-cpp` version the extractor decodes with, as locked in
 /// `Cargo.lock` (a test keeps the two equal).
-pub const WHISPER_RS_VERSION: &str = "0.16.0";
+pub const TRANSCRIBE_CPP_VERSION: &str = "0.6.0";
+
+/// The forced decode language.
+pub const LANGUAGE: &str = "en";
 
 /// Samples per second of every PCM the extractor handles.
 pub const RATE: u32 = 16_000;
@@ -955,24 +958,19 @@ pub fn assemble_pieces(
 }
 
 /// How a second decode of the same audio compares with the first.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Repeat {
     /// The decodes' phrase texts, concatenated untrimmed, are byte-equal.
     pub text_equal: bool,
-    /// The largest absolute difference between corresponding phrases'
-    /// no-speech probabilities; `None` when the phrase counts differ.
-    pub no_speech_probability_max_abs_diff: Option<f64>,
     /// Both decodes have as many phrases.
     pub segment_count_equal: bool,
 }
 
 impl Repeat {
-    /// The decodes agree on text, phrase count and every probability.
+    /// The decodes agree on text and phrase count.
     #[must_use]
     pub fn all_equal(&self) -> bool {
-        self.text_equal
-            && self.segment_count_equal
-            && self.no_speech_probability_max_abs_diff == Some(0.0)
+        self.text_equal && self.segment_count_equal
     }
 }
 
@@ -985,26 +983,9 @@ pub fn compare_repeat(first: &Decoded, second: &Decoded) -> Repeat {
             .map(|p| p.phrase.text.as_str())
             .collect::<String>()
     };
-    let segment_count_equal = first.phrases.len() == second.phrases.len();
-    let diffs: Vec<f64> = first
-        .phrases
-        .iter()
-        .zip(&second.phrases)
-        .map(|(a, b)| {
-            (f64::from(a.no_speech_probability) - f64::from(b.no_speech_probability)).abs()
-        })
-        .collect();
-    let no_speech_probability_max_abs_diff = segment_count_equal.then(|| {
-        if diffs.iter().any(|d| d.is_nan()) {
-            f64::NAN
-        } else {
-            diffs.into_iter().fold(0.0, f64::max)
-        }
-    });
     Repeat {
         text_equal: text(first) == text(second),
-        no_speech_probability_max_abs_diff,
-        segment_count_equal,
+        segment_count_equal: first.phrases.len() == second.phrases.len(),
     }
 }
 
@@ -1017,15 +998,11 @@ pub struct TokenOut {
     pub text: String,
     /// The token id.
     pub id: i32,
-    /// A special token.
-    pub special: bool,
-    /// Its probability.
-    pub probability: f32,
-    /// Its log probability.
-    pub log_probability: f32,
+    /// Per-token probability when finite and available, otherwise `None`.
+    pub p: Option<f32>,
 }
 
-/// One reported Whisper phrase.
+/// One reported phrase.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PhraseOut {
     /// Its index within its input segment's decode.
@@ -1036,8 +1013,6 @@ pub struct PhraseOut {
     pub t1_s: f64,
     /// Its text.
     pub text: String,
-    /// Whisper's no-speech probability.
-    pub no_speech_probability: f32,
     /// Its own audio is silent at [`SILENCE_RMS`].
     pub silent: bool,
     /// [`phantom`] on the audio it was decoded from.
@@ -1236,7 +1211,6 @@ fn phrases_out(
                 t0_s: samples_to_seconds(offset.saturating_add(d.phrase.start))?,
                 t1_s: samples_to_seconds(offset.saturating_add(d.phrase.end))?,
                 text: d.phrase.text.clone(),
-                no_speech_probability: d.no_speech_probability,
                 silent: is_silent(own),
                 phantom: phantom(pcm, &d.phrase),
                 rms_max: window_rms_max(own),
@@ -1246,9 +1220,7 @@ fn phrases_out(
                     .map(|t| TokenOut {
                         text: t.text.clone(),
                         id: t.id,
-                        special: t.special,
-                        probability: t.probability,
-                        log_probability: t.log_probability,
+                        p: t.p.filter(|v| v.is_finite()),
                     })
                     .collect(),
             })
@@ -1359,33 +1331,21 @@ impl AudioDecode {
     }
 }
 
-/// The decode parameters, as whisper.rs sets them.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// The decode parameters passed to `transcribe-cpp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DecodeParams {
-    /// Always `beam_search`.
-    pub strategy: &'static str,
-    /// The beam width.
-    pub beam_size: i32,
-    /// The beam patience.
-    pub patience: f32,
     /// The forced language.
     pub language: &'static str,
-    /// Non-speech tokens are suppressed.
-    pub suppress_nst: bool,
-    /// The initial prompt.
+    /// The initial prompt, or `None` when unset.
     pub prompt: Option<String>,
 }
 
 impl DecodeParams {
-    /// The production decode parameters with `prompt`.
+    /// The decode parameters with `prompt`.
     #[must_use]
     pub fn new(prompt: Option<String>) -> Self {
         Self {
-            strategy: "beam_search",
-            beam_size: BEAM_SIZE,
-            patience: BEAM_PATIENCE,
             language: LANGUAGE,
-            suppress_nst: true,
             prompt,
         }
     }
@@ -1460,8 +1420,11 @@ pub struct Common {
     /// The provenance.
     #[serde(flatten)]
     pub provenance: Provenance,
-    /// [`WHISPER_RS_VERSION`].
-    pub whisper_rs_version: &'static str,
+    /// [`TRANSCRIBE_CPP_VERSION`].
+    pub transcribe_cpp_version: &'static str,
+    /// The actual native backend bound to the loaded model (e.g. `"metal"`,
+    /// `"vulkan"`, `"cpu"`).
+    pub runtime_backend: String,
     /// The speech model's file name.
     pub model_file: String,
     /// Its SHA-256.
@@ -1996,8 +1959,8 @@ pub struct Manifest {
     /// The provenance.
     #[serde(flatten)]
     pub provenance: Provenance,
-    /// [`WHISPER_RS_VERSION`].
-    pub whisper_rs_version: &'static str,
+    /// [`TRANSCRIBE_CPP_VERSION`].
+    pub transcribe_cpp_version: &'static str,
     /// The speech model's file name.
     pub model_file: String,
     /// Its SHA-256.
@@ -2032,7 +1995,7 @@ impl Manifest {
         Self {
             mode: config.mode,
             provenance,
-            whisper_rs_version: WHISPER_RS_VERSION,
+            transcribe_cpp_version: TRANSCRIBE_CPP_VERSION,
             model_file: model.0,
             model_sha256: model.1,
             ok_count: count(Status::Ok),

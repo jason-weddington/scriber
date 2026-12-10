@@ -18,7 +18,7 @@
 //!
 //! # Repeat decode
 //!
-//! With `repeat_decode`, each input segment's untrimmed PCM (features; the trimmed decode is not repeated) or each non-skipped piece (stage2) is decoded a second time with identical parameters. Each such segment or piece then has `repeat`: `{"text_equal": bool, "no_speech_probability_max_abs_diff": f64 or null (null when the Whisper segment counts differ), "segment_count_equal": bool}`, and the recording has `repeat_all_equal`: bool. Without it, no `repeat` fields appear.
+//! With `repeat_decode`, each input segment's untrimmed PCM (features; the trimmed decode is not repeated) or each non-skipped piece (stage2) is decoded a second time with identical parameters. Each such segment or piece then has `repeat`: `{"text_equal": bool, "segment_count_equal": bool}`, and the recording has `repeat_all_equal`: bool. Without it, no `repeat` fields appear.
 //!
 //! # Exit codes
 //!
@@ -34,9 +34,9 @@
 //!
 //! The unit is the input segment, as in production: each part is checked with `is_silent`, trimmed by `trim_trailing_silence`, transcribed and passed through `kept_text`, and the parts' texts are joined with `transcript::join`. Per recording it writes `<name>.json`, and for each input segment k (0-based, four digits) `<name>.segKKKK.untrimmed.wav` (the decoded PCM) and `<name>.segKKKK.trimmed.wav` (after production's trailing trim, exactly what production hands Whisper), plus `<name>.untrimmed.wav` and `<name>.trimmed.wav`, the segments concatenated in order (for a single-file input these equal the seg0000 files byte for byte). Every WAV is 16 kHz mono 32-bit IEEE float; an empty PCM is a 44-byte header. Whisper decodes each segment's untrimmed and trimmed PCM separately with the production parameters (beam search 5, patience -1, English, non-speech tokens suppressed, the prompt below); an empty PCM is not decoded. The JSON reports, per segment and joined per recording, every phrase with its times, text, no-speech probability, silence and phantom flags, window RMS and every token (text, id, special, probability, log probability), and production's M0 outcome: whether the segment is skipped as silent, which phrases `kept_text` keeps, which last phrase is dropped as a phantom, whether `keep` rejected the text, and the text before cleanup. Cleanup (Ollama) never runs.
 //!
-//! With `silero`, each setting runs whisper.cpp's standalone `WhisperVadContext` on the recording's concatenated untrimmed PCM (max speech duration, samples overlap, threads and GPU at whisper-rs's defaults) and the spans are written in seconds, with the Silero model's SHA-256. whisper.cpp reports VAD times in centiseconds.
+//! With `silero`, each setting runs `transcribe-cpp`'s `VadSession` on the recording's concatenated untrimmed PCM and the spans are written in seconds, with the Silero model's SHA-256.
 //!
-//! Causality (`silero.causality`, first recording and first setting only): `WhisperVadContext` resets its LSTM state on every `segments_from_samples` call (the vendored whisper.cpp's `whisper_vad_detect_speech` clears it), so there is no stateful streaming API; re-running on growing prefixes is the only causal use available. The extractor runs it on prefixes at 2.0 s steps (the last is the whole recording) and calls the result causal (`causal` = `prefix_stable`) when, for every prefix of length L, the prefix's spans ending before L - 1 s pair one to one, sorted by start, with the offline spans ending before L - 1 s, every boundary within 0.05 s. As a side measurement it also runs consecutive independent 1.0 s chunks, offsets their spans onto the timeline, merges gaps of at most 0.05 s and compares them with all offline spans (`chunks_match_offline`). `verdict` states the outcome in one sentence. No result is claimed here: the lead runs it on the Mac.
+//! Causality (`silero.causality`, first recording and first setting only): `VadSession::run` scores from a fresh state on every call; the extractor runs it on prefixes at 2.0 s steps (the last is the whole recording) and calls the result causal (`causal` = `prefix_stable`) when, for every prefix of length L, the prefix's spans ending before L - 1 s pair one to one, sorted by start, with the offline spans ending before L - 1 s, every boundary within 0.05 s. As a side measurement it also runs consecutive independent 1.0 s chunks, offsets their spans onto the timeline, merges gaps of at most 0.05 s and compares them with all offline spans (`chunks_match_offline`). `verdict` states the outcome in one sentence. No result is claimed here: the lead runs it on the Mac.
 //!
 //! # Mode `stage2`
 //!
@@ -44,7 +44,7 @@
 //!
 //! # Provenance and prompt
 //!
-//! `scriber_commit` is the `SCRIBER_COMMIT` environment variable when set and non-empty (then `scriber_dirty` is null), else `git rev-parse HEAD` in this crate's directory, with `scriber_dirty` from `git status --porcelain`; with neither, the run fails with exit 1. `whisper_rs_version` is pinned and checked against Cargo.lock by a test. Model and audio SHA-256s are streamed in 64 KiB chunks.
+//! `scriber_commit` is the `SCRIBER_COMMIT` environment variable when set and non-empty (then `scriber_dirty` is null), else `git rev-parse HEAD` in this crate's directory, with `scriber_dirty` from `git status --porcelain`; with neither, the run fails with exit 1. `transcribe_cpp_version` is pinned and checked against Cargo.lock by a test. Model and audio SHA-256s are streamed in 64 KiB chunks.
 //!
 //! The prompt is `vocabulary::prompt` of the configured vocabulary file, or none. Production instead builds Whisper's initial prompt through `vocabulary::prompt_for_budget` from the user glossary (or caller-ranked vocabulary when an embedder uses `set_ranked_terms`), and no prompt and the style sentence alone give different output, so every report says `prompt_matches_production: false`.
 //!
@@ -60,14 +60,14 @@ use scriber_core::audio::decode_wav;
 use scriber_core::transcript::trim_trailing_silence;
 use scriber_engine::extract::{
     AudioDecode, Common, Config, DecodeParams, Decoded, InputKind, Manifest, Mode, RecordingStatus,
-    SegmentFile, SegmentInput, SileroOut, Span, Status, VadRun, WHISPER_RS_VERSION, afconvert_args,
-    assemble_pieces, build_prompt, build_segment, causality, check_contiguous, check_spans,
-    chunk_ranges, features_report, file_name, needs_decode, now_rfc3339, offset_spans,
+    SegmentFile, SegmentInput, SileroOut, Span, Status, TRANSCRIBE_CPP_VERSION, VadRun,
+    afconvert_args, assemble_pieces, build_prompt, build_segment, causality, check_contiguous,
+    check_spans, chunk_ranges, features_report, file_name, needs_decode, now_rfc3339, offset_spans,
     parse_config, plan_pieces, prefix_lengths, provenance, read_f32_wav, recording_name,
     resolve_input, samples_to_seconds, segment_wav_names, sha256_hex, stage2_report, write_f32_wav,
 };
 use scriber_engine::extract::{Provenance, VadSettings};
-use scriber_engine::{AFCONVERT, Whisper, vad_spans};
+use scriber_engine::{AFCONVERT, SpeechModel, SpeechRuntime, TranscribeHint, vad_spans};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -77,9 +77,10 @@ struct Run {
     provenance: Provenance,
     model_file: String,
     model_sha256: String,
+    runtime_backend: String,
     silero_sha256: Option<String>,
     prompt: Option<String>,
-    whisper: Whisper,
+    runtime: SpeechRuntime,
     out: PathBuf,
 }
 
@@ -171,9 +172,16 @@ fn setup() -> Result<Run, Failure> {
     };
     let out = PathBuf::from(&config.output_dir);
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let runtime = SpeechRuntime::new(
+        SpeechModel::WhisperLargeV3Turbo,
+        PathBuf::from(&config.model),
+        None,
+    );
+    let runtime_backend = runtime.runtime_backend()?;
     Ok(Run {
         model_file: file_name(&config.model),
-        whisper: Whisper::new(PathBuf::from(&config.model)),
+        runtime,
+        runtime_backend,
         prompt: build_prompt(vocabulary.as_deref()),
         config,
         provenance,
@@ -289,7 +297,8 @@ fn common(run: &Run, loaded: &Loaded) -> Common {
     Common {
         input: loaded.kind.label(),
         provenance: run.provenance.clone(),
-        whisper_rs_version: WHISPER_RS_VERSION,
+        transcribe_cpp_version: TRANSCRIBE_CPP_VERSION,
+        runtime_backend: run.runtime_backend.clone(),
         model_file: run.model_file.clone(),
         model_sha256: run.model_sha256.clone(),
         audio_file: loaded.kind.audio_file(),
@@ -326,9 +335,11 @@ fn decode(run: &Run, pcm: &[f32]) -> Result<Decoded, Failure> {
         return Ok(Decoded::default());
     }
     let start = Instant::now();
-    let phrases = run
-        .whisper
-        .transcribe_detailed(pcm, run.prompt.as_deref())?;
+    let hint = TranscribeHint {
+        prompt: run.prompt.clone(),
+        ..TranscribeHint::default()
+    };
+    let phrases = run.runtime.transcribe_detailed(pcm, &hint)?;
     Ok(Decoded {
         phrases,
         elapsed_ms: millis(start),

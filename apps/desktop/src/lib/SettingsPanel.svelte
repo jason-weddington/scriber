@@ -1,7 +1,7 @@
 <script lang="ts">
   // The settings, grouped into Speech model, Vocabulary, Recording, Local AI
   // and About (in web mode: Recording, Local AI and About, plus Server).
-  // Speech model holds the speech model folder (where the 1.6 GB model is
+  // Speech model holds the speech model folder (where the speech models are
   // downloaded and read, so apps can share one copy); Vocabulary holds the
   // vocabulary file (the glossary that steers transcription) and the learned
   // vocabulary file (the terms learning remembers), each shown as its name,

@@ -2,7 +2,7 @@
 # Mac exit check, never run by the gate: open the engine on the real model,
 # let it warm up (a Metal context on macOS), shut it down and exit(0) with the
 # engine alive (crates/scriber-engine/examples/exit_check.rs). Without the
-# shutdown, whisper.cpp's Metal device aborts at exit (status 134), which is
+# shutdown, ggml's Metal device aborts at exit (status 134), which is
 # the "Scriber quit unexpectedly" crash. Needs the model (scripts/fetch-model.sh).
 #
 #   scripts/exit-check.sh [--control]
@@ -21,7 +21,7 @@ esac
 
 identifier=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').identifier")
 data=${SCRIBER_DATA_DIR:-"$HOME/Library/Application Support/$identifier"}
-model="$data/models/ggml-large-v3-turbo.bin"
+model="$data/models/whisper-large-v3-turbo-Q8_0.gguf"
 [ -f "$model" ] || { echo "error: no model at $model; run scripts/fetch-model.sh" >&2; exit 1; }
 
 set +e

@@ -138,8 +138,8 @@ mod tests {
                 model_error: None,
                 download: Some(Download {
                     model: SpeechModel::WhisperLargeV3Turbo,
-                    received_bytes: 812_277_637,
-                    total_bytes: 1_624_555_275,
+                    received_bytes: 443_190_864,
+                    total_bytes: 886_381_728,
                 }),
                 library_revision: 0,
                 microphone: None,

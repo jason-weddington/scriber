@@ -6,13 +6,14 @@ mod common;
 #[cfg(test)]
 mod tests {
     use scriber_core::ports::PortError;
+    use scriber_core::speech::SpeechModel;
     use scriber_core::store::{
         LEARNED, LEARNING_LOG, LEARNING_LOG_LINES, MENUBAR_LOG, MENUBAR_LOG_LINES, MODEL_LOG,
         MODEL_LOG_LINES, learned, learned_path, log_learning, log_menubar, log_model, save_learned,
     };
     use scriber_core::store::{
-        MODEL, MODEL_FILE, MODEL_FOLDER, SEGMENTS, STARTED, TRANSCRIPT, VOCABULARY, clear, load,
-        model_folder, model_path, remove_segments, save, save_transcript, segment_index,
+        MODEL_FOLDER, SEGMENTS, STARTED, TRANSCRIPT, VOCABULARY, clear, load, model_folder,
+        model_path_for, model_path_for_in, remove_segments, save, save_transcript, segment_index,
         segment_path, stored, transcript, vocabulary, vocabulary_path,
     };
 
@@ -24,9 +25,7 @@ mod tests {
     fn the_layout_is_pinned() {
         assert_eq!(SEGMENTS, "segments", "folder");
         assert_eq!(VOCABULARY, "vocabulary.txt", "glossary");
-        assert_eq!(MODEL, "models/ggml-large-v3-turbo.bin", "model");
         assert_eq!(MODEL_FOLDER, "models", "model folder");
-        assert_eq!(MODEL_FILE, "ggml-large-v3-turbo.bin", "model file");
         assert_eq!(TRANSCRIPT, "segments/transcript.txt", "transcript");
         assert_eq!(STARTED, "segments/started.txt", "session start");
         assert_eq!(segment_path(7), "segments/segment-0007.wav", "zero-padded");
@@ -406,9 +405,14 @@ mod tests {
         let files = FakeFiles::default();
         assert_eq!(model_folder(&files), "models", "no file");
         assert_eq!(
-            model_path(&files),
-            "models/ggml-large-v3-turbo.bin",
+            model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
+            "models/whisper-large-v3-turbo-Q8_0.gguf",
             "no file"
+        );
+        assert_eq!(
+            model_path_for_in("", SpeechModel::ParakeetTdt06bV3),
+            "models/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            "empty configured folder uses default"
         );
     }
 
@@ -420,25 +424,30 @@ mod tests {
             .unwrap();
         assert_eq!(model_folder(&files), "/x/models", "configured");
         assert_eq!(
-            model_path(&files),
-            "/x/models/ggml-large-v3-turbo.bin",
+            model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
+            "/x/models/whisper-large-v3-turbo-Q8_0.gguf",
             "configured"
         );
         files
             .write("settings.json", br#"{"model_folder":"/x/models/"}"#)
             .unwrap();
         assert_eq!(
-            model_path(&files),
-            "/x/models/ggml-large-v3-turbo.bin",
+            model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
+            "/x/models/whisper-large-v3-turbo-Q8_0.gguf",
             "one slash"
+        );
+        assert_eq!(
+            model_path_for_in("/x/models///", SpeechModel::Qwen3Asr17b),
+            "/x/models/Qwen3-ASR-1.7B-Q8_0.gguf",
+            "multiple trailing slashes normalized"
         );
         files
             .write("settings.json", br#"{"model_folder":"models"}"#)
             .unwrap();
         assert_eq!(model_folder(&files), "models", "relative is the default");
         assert_eq!(
-            model_path(&files),
-            "models/ggml-large-v3-turbo.bin",
+            model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
+            "models/whisper-large-v3-turbo-Q8_0.gguf",
             "relative is the default"
         );
     }

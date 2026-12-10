@@ -95,7 +95,14 @@ import type { Action, Download, InputDevices, LibraryEntry, Phase, Settings, Sna
 /** The catalog speech model IDs recognized by the core. */
 const SPEECH_MODELS: readonly SpeechModelId[] = ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'];
 
-/** The speech model the mock's active transcriber and legacy download report. */
+/** The pinned catalog metadata for each speech model (crates/scriber-core/src/speech.rs). */
+export const CATALOG_MODELS: Readonly<Record<SpeechModelId, { readonly filename: string; readonly bytes: number }>> = {
+  'parakeet-tdt-0.6b-v3': { filename: 'parakeet-tdt-0.6b-v3-Q8_0.gguf', bytes: 739_508_576 },
+  'qwen3-asr-1.7b': { filename: 'Qwen3-ASR-1.7B-Q8_0.gguf', bytes: 2_185_030_624 },
+  'whisper-large-v3-turbo': { filename: 'whisper-large-v3-turbo-Q8_0.gguf', bytes: 886_381_728 },
+};
+
+/** The speech model selected by the mock's default CPU policy under Automatic. */
 export const MOCK_EFFECTIVE_MODEL: SpeechModelId = 'whisper-large-v3-turbo';
 
 /** Parses an exact catalog speech model ID, normalizing empty, omitted or unknown values to null (Automatic). */
@@ -106,8 +113,8 @@ export function parseSpeechModel(value: string | undefined): SpeechModelId | nul
 /** The version the mock reports, so a mock can never pass for the real app. */
 export const MOCK_VERSION = '0.0.0-mock';
 
-/** The model's size, as the core pins it (crates/scriber-core/src/download.rs). */
-export const MODEL_BYTES = 1_624_555_275;
+/** The default CPU speech model's size, as the core pins it (crates/scriber-core/src/speech.rs). */
+export const MODEL_BYTES = 886_381_728;
 
 /** How often the mock's level arrives while recording: the core's 50 ms window. */
 export const LEVEL_MS = 50;
@@ -123,6 +130,7 @@ export const DOWNLOAD_REASON = 'the connection was reset';
 export const COPIED = 'Copied to the clipboard.';
 export const DOWNLOADING = 'The speech model is still downloading.';
 export const NO_DOWNLOAD = 'The speech model is already installed or downloading.';
+export const MODEL_BUSY = 'The speech model is busy.';
 export const NOTHING_HEARD =
   'No speech was heard. If you spoke, check that Scriber may use the microphone in System Settings, Privacy & Security, Microphone.';
 
@@ -650,6 +658,8 @@ export class Mock {
   private modelPresent: boolean;
   /** Bytes received while the model downloads, else null. */
   private received: number | null = null;
+  /** The catalog model targeted by the active download. */
+  private downloadModel: SpeechModelId = MOCK_EFFECTIVE_MODEL;
   private downloadError: string | null = null;
   private downloads = 0;
   private fullscreenOn: boolean;
@@ -767,6 +777,16 @@ export class Mock {
     return MOCK_VERSION;
   }
 
+  /** The catalog model selected by explicit request or default CPU policy. */
+  private effectiveModel(): SpeechModelId {
+    return this.requestedModel ?? MOCK_EFFECTIVE_MODEL;
+  }
+
+  /** Whether recording, transcribing or downloading blocks changing the speech model. */
+  private isBusy(): boolean {
+    return this.phase === 'recording' || this.phase === 'paused' || this.phase === 'transcribing' || this.received !== null;
+  }
+
   snapshot(): Snapshot {
     return {
       revision: this.revision,
@@ -781,7 +801,11 @@ export class Mock {
       download:
         this.received === null
           ? null
-          : ({ model: MOCK_EFFECTIVE_MODEL, receivedBytes: this.received, totalBytes: MODEL_BYTES } satisfies Download),
+          : ({
+              model: this.downloadModel,
+              receivedBytes: this.received,
+              totalBytes: CATALOG_MODELS[this.downloadModel].bytes,
+            } satisfies Download),
       libraryRevision: this.libraryRevision,
       microphone: this.microphone,
       learned: [...this.learned],
@@ -789,14 +813,15 @@ export class Mock {
       rawText: this.phase === 'finished' ? this.raw : null,
       postProcessing: this.phase === 'transcribing' && this.cleaning,
       requestedModel: this.requestedModel,
-      effectiveModel: MOCK_EFFECTIVE_MODEL,
+      effectiveModel: this.effectiveModel(),
     };
   }
 
   /** The core's model_error: why the model is missing, unless it is downloading. */
   private modelError(): string | null {
     if (this.modelPresent || this.received !== null) return null;
-    return this.downloadError === null ? modelMissing(`${this.resolved().modelFolder}/ggml-large-v3-turbo.bin`) : downloadFailed(this.downloadError);
+    const filename = CATALOG_MODELS[this.effectiveModel()].filename;
+    return this.downloadError === null ? modelMissing(`${this.resolved().modelFolder}/${filename}`) : downloadFailed(this.downloadError);
   }
 
   private async gate(name: string): Promise<void> {
@@ -871,6 +896,7 @@ export class Mock {
       settings.modelFolder === '' ? this.settings.modelFolder : settings.modelFolder === DEFAULT_MODEL_FOLDER ? '' : settings.modelFolder;
     const nextRequested = parseSpeechModel(settings.speechModel);
     const prevRequested = this.requestedModel;
+    if (nextRequested !== prevRequested && this.isBusy()) throw new Error(MODEL_BUSY);
     this.requestedModel = nextRequested;
     this.settings = {
       ...settings,
@@ -979,6 +1005,7 @@ export class Mock {
     if (this.failing === action) throw new Error(`Mock failure: ${action}`);
     if (action === 'downloadModel') {
       if (this.modelPresent || this.received !== null) throw new Error(NO_DOWNLOAD);
+      this.downloadModel = this.effectiveModel();
       this.received = 0;
       this.revision += 1;
       void this.download();
@@ -1138,6 +1165,9 @@ export class Mock {
   private async download(): Promise<void> {
     this.downloads += 1;
     const attempt = this.downloads;
+    const target = this.effectiveModel();
+    const totalBytes = CATALOG_MODELS[target].bytes;
+    this.downloadModel = target;
     this.received = 0;
     for (let step = 1; step <= DOWNLOAD_STEPS; step++) {
       await this.gate('download');
@@ -1149,7 +1179,7 @@ export class Mock {
         this.announce();
         return;
       }
-      this.received = Math.floor((MODEL_BYTES * step) / DOWNLOAD_STEPS);
+      this.received = Math.floor((totalBytes * step) / DOWNLOAD_STEPS);
       this.revision += 1;
       this.announce();
     }

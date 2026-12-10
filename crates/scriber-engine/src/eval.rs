@@ -24,6 +24,7 @@ use scriber_core::transcript::{is_silent, kept_transcription, trim_trailing_sile
 use serde::{Deserialize, Serialize};
 
 use crate::extract::VadSettings;
+use crate::speech_runtime::DeviceSelection;
 
 /// Executable name used for external M4A decoding on non-macOS platforms.
 pub const FFMPEG: &str = "ffmpeg";
@@ -42,7 +43,7 @@ Optional:
   --split <name>            Filter cases to exact split: calibration | holdout
   --model-id <id>           Speech model catalog id (default: active transcriber model)
   --variant <label>         Free-form variant label recorded in manifest.json
-  --gpu-device <index>      Non-negative GPU device index
+  --gpu-device <spec>       Compute device selector: <metal|vulkan>@<dddd:bb:dd.f>
   --silero-model <path>     Path to Silero VAD model file
   --no-warmup               Skip pre-run model warmup; mark first successful decode as cold
   -h, --help                Show this help text";
@@ -130,8 +131,8 @@ pub struct CliArgs {
     pub model_id: Option<SpeechModel>,
     /// Optional free-form variant label recorded in `manifest.json`.
     pub variant: Option<String>,
-    /// Optional non-negative GPU device index.
-    pub gpu_device: Option<i32>,
+    /// Optional explicit compute-device selector (`<metal|vulkan>@<dddd:bb:dd.f>`).
+    pub gpu_device: Option<DeviceSelection>,
     /// Optional path to a Silero VAD model file.
     pub silero_model: Option<PathBuf>,
     /// When `true`, skip pre-run warmup and mark the first successful decode as cold.
@@ -168,7 +169,7 @@ fn next_value<'a>(
 ///
 /// Returns [`EvalError::Cli`] on missing required flags (`--dataset`, `--model`,
 /// `--out`), missing or empty flag values, unknown arguments, unsupported
-/// `--split` or `--model-id` values, or invalid/negative `--gpu-device` indices.
+/// `--split` or `--model-id` values, or invalid `--gpu-device` selectors.
 pub fn parse_cli(args: &[&str]) -> Result<CliAction, EvalError> {
     let mut iter = args.iter();
     let mut dataset: Option<PathBuf> = None;
@@ -178,7 +179,7 @@ pub fn parse_cli(args: &[&str]) -> Result<CliAction, EvalError> {
     let mut split: Option<Split> = None;
     let mut model_id: Option<SpeechModel> = None;
     let mut variant: Option<String> = None;
-    let mut gpu_device: Option<i32> = None;
+    let mut gpu_device: Option<DeviceSelection> = None;
     let mut silero_model: Option<PathBuf> = None;
     let mut no_warmup = false;
 
@@ -208,15 +209,8 @@ pub fn parse_cli(args: &[&str]) -> Result<CliAction, EvalError> {
             "--variant" => variant = Some(next_value(&mut iter, "--variant")?.to_string()),
             "--gpu-device" => {
                 let raw = next_value(&mut iter, "--gpu-device")?;
-                let index = raw
-                    .parse::<i32>()
-                    .map_err(|_| EvalError::Cli(format!("invalid GPU device index: {raw}")))?;
-                if index < 0 {
-                    return Err(EvalError::Cli(format!(
-                        "GPU device index must be non-negative: {index}"
-                    )));
-                }
-                gpu_device = Some(index);
+                let selection = DeviceSelection::parse(raw).map_err(EvalError::Cli)?;
+                gpu_device = Some(selection);
             }
             "--silero-model" => {
                 silero_model = Some(PathBuf::from(next_value(&mut iter, "--silero-model")?));

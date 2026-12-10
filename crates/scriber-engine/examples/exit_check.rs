@@ -1,12 +1,12 @@
 //! Mac exit check, never run by the gate: opens the engine on a local model,
 //! waits for the warm-up to load it (a Metal context on macOS), shuts the
 //! engine down and then calls `exit(0)` with the engine still alive. Without
-//! the shutdown, whisper.cpp's Metal device, a C++ static freed at exit,
-//! aborts the process (exit status 134). `scripts/exit-check.sh` runs this
-//! from the repo root and fails unless it exits 0:
+//! the shutdown, ggml's Metal device, a C++ static freed at exit, aborts the
+//! process (exit status 134). `scripts/exit-check.sh` runs this from the repo
+//! root and fails unless it exits 0:
 //!
 //! ```sh
-//! cargo run --release -p scriber-engine --example exit_check -- <model.bin> [--no-shutdown]
+//! cargo run --release -p scriber-engine --example exit_check -- <model.gguf> [--no-shutdown]
 //! ```
 
 use std::io::Write;
@@ -14,14 +14,14 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use scriber_engine::{Engine, EngineConfig, Event, ModelSource};
+use scriber_engine::{Engine, EngineConfig, Event, ModelSource, SpeechModel};
 
 /// How long the warm-up may take to report.
 const WARM_UP: Duration = Duration::from_secs(300);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: exit_check <model.bin> [--no-shutdown]";
+    let usage = "usage: exit_check <model.gguf> [--no-shutdown]";
     let model = args.next().ok_or(usage)?;
     let shutdown = match args.next().as_deref() {
         None => true,
@@ -30,7 +30,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let data = tempfile::TempDir::new()?;
     let mut config = EngineConfig::new(data.path());
-    config.model = ModelSource::Local(model.into());
+    config.model = ModelSource::Local {
+        model: SpeechModel::WhisperLargeV3Turbo,
+        path: model.into(),
+    };
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     // Forward to a channel: never call the engine from the callback.

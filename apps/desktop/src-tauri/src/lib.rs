@@ -484,7 +484,7 @@ pub fn run() -> Result<(), tauri::Error> {
         .invoke_handler(handler)
         .build(tauri::generate_context!())?;
     // The engine is shut down on Exit (Cmd-Q, the menu Quit), which runs before
-    // AppKit's exit(), so the Whisper Metal context is freed first (design.md).
+    // AppKit's exit(), so the speech runtime's Metal context is freed first (design.md).
     app.run(|handle, event| match event {
         tauri::RunEvent::Exit => {
             if let Some(engine) = handle.try_state::<Engine>() {

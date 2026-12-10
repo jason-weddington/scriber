@@ -15,8 +15,8 @@ use scriber_core::cleanup;
 use scriber_core::sync::LoadOnce;
 use scriber_engine::{
     Adapters, Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Engine, EngineConfig,
-    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot, SpeechModel,
-    StreamRecorder, Summarizer, TranscribeHint, Transcriber, Transcription, Warmer,
+    Event, InputDevices, LevelSink, LocalTime, Phrase, PortError, Recorder, Snapshot, Source,
+    SpeechModel, StreamRecorder, Summarizer, TranscribeHint, Transcriber, Transcription, Warmer,
 };
 
 /// How long a test waits for anything.
@@ -451,6 +451,8 @@ impl Drop for DropFlag {
 pub(crate) struct FakeDownloader {
     pub(crate) body: Vec<u8>,
     pub(crate) opens: Arc<AtomicU32>,
+    pub(crate) urls: Arc<Mutex<Vec<String>>>,
+    pub(crate) error: Arc<Mutex<Option<String>>>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     pub(crate) panic_on_open: Arc<AtomicBool>,
 }
@@ -468,7 +470,11 @@ impl FakeDownloader {
 }
 
 impl Downloader for FakeDownloader {
-    fn open(&self, _url: &str) -> Result<Box<dyn Read>, PortError> {
+    fn open(&self, url: &str) -> Result<Box<dyn Read>, PortError> {
+        self.urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(url.to_string());
         let _before = self.opens.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             // A closed gate (the test ended) lets the answer through.
@@ -478,6 +484,14 @@ impl Downloader for FakeDownloader {
             !self.panic_on_open.swap(false, Ordering::SeqCst),
             "test-local download unwind"
         );
+        if let Some(err) = self
+            .error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Err(PortError(err));
+        }
         Ok(Box::new(Cursor::new(self.body.clone())))
     }
 }
@@ -706,6 +720,7 @@ pub(crate) struct Fakes {
     pub(crate) summarizer: FakeSummarizer,
     pub(crate) cleaner: FakeCleaner,
     pub(crate) warmer: FakeWarmer,
+    pub(crate) source: Option<Source>,
 }
 
 impl Fakes {
@@ -757,20 +772,20 @@ impl Fakes {
             self.cleaner.clone(),
         );
         let warmer = self.warmer.clone();
-        let engine = Engine::with_adapters(
-            config,
-            move |level| Adapters {
-                recorder: recorder(level),
-                transcriber: Box::new(transcriber),
-                downloader: Box::new(downloader),
-                clock: Box::new(FakeClock),
-                encoder: Box::new(encoder),
-                summarizer: Box::new(summarizer),
-                cleaner: Box::new(cleaner),
-                warmer: Arc::new(warmer),
-            },
-            events(tx),
-        );
+        let make = move |level| Adapters {
+            recorder: recorder(level),
+            transcriber: Box::new(transcriber),
+            downloader: Box::new(downloader),
+            clock: Box::new(FakeClock),
+            encoder: Box::new(encoder),
+            summarizer: Box::new(summarizer),
+            cleaner: Box::new(cleaner),
+            warmer: Arc::new(warmer),
+        };
+        let engine = match self.source.clone() {
+            Some(source) => Engine::with_adapters_and_source(config, source, make, events(tx)),
+            None => Engine::with_adapters(config, make, events(tx)),
+        };
         (engine, rx)
     }
 }

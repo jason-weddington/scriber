@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::download::Source;
 
-/// Hugging Face base prefix for pinned `resolve/main` downloads, matching
-/// [`crate::download::MODEL_URL`].
+/// Hugging Face base prefix for pinned `resolve/main` downloads.
 const HF_BASE: &str = "https://huggingface.co";
 
 const PARAKEET_REPO: &str = "handy-computer/parakeet-tdt-0.6b-v3-gguf";
@@ -161,11 +160,18 @@ impl SpeechModel {
     }
 
     /// The pinned download [`Source`] for this model. Callers may override
-    /// `url` on the returned `Source` to download from a mirror while keeping
-    /// the pinned size and SHA-256.
+    /// `url` with [`Self::source_with_url`] to download from a mirror while
+    /// keeping the pinned size and SHA-256.
     #[must_use]
     pub fn source(self) -> Source {
         self.spec().source()
+    }
+
+    /// Builds a download [`Source`] for this model whose URL is replaced by
+    /// `url` while keeping the catalog's pinned byte length and SHA-256.
+    #[must_use]
+    pub fn source_with_url(self, url: impl Into<String>) -> Source {
+        self.spec().source_with_url(url)
     }
 }
 
@@ -286,6 +292,17 @@ impl SpeechModelSpec {
     pub fn source(&self) -> Source {
         Source {
             url: self.url.clone(),
+            bytes: self.bytes,
+            sha256: self.sha256.clone(),
+        }
+    }
+
+    /// Builds a download [`Source`] with `url` replacing the default URL while
+    /// keeping this model's pinned byte length and SHA-256.
+    #[must_use]
+    pub fn source_with_url(&self, url: impl Into<String>) -> Source {
+        Source {
+            url: url.into(),
             bytes: self.bytes,
             sha256: self.sha256.clone(),
         }

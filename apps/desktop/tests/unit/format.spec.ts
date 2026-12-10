@@ -259,8 +259,8 @@ test('the download shows whole percent and bytes, and why Record waits', () => {
   expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 1000, totalBytes: 1000 })).toBe(100);
   expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 2000, totalBytes: 1000 })).toBe(100);
   expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 5, totalBytes: 0 })).toBe(0);
-  expect(downloadText({ model: 'whisper-large-v3-turbo', receivedBytes: 680_000_000, totalBytes: 1_624_555_275 })).toBe(
-    'Downloading the speech model: 41% (680 MB of 1.6 GB).',
+  expect(downloadText({ model: 'whisper-large-v3-turbo', receivedBytes: 443_190_864, totalBytes: 886_381_728 })).toBe(
+    'Downloading the speech model: 50% (443 MB of 886 MB).',
   );
 });
 

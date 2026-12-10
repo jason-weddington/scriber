@@ -2,12 +2,12 @@
 //! adapters around it, for any Rust app.
 //!
 //! [`Engine::open`] takes a data folder and a [`ModelSource`], downloads the
-//! speech model when it is missing (reporting progress as [`Event::State`]),
-//! warms it up, and then records, pauses, resumes and stops sessions
-//! transcribed locally by whisper.cpp. Jobs (transcription, warm-up,
-//! download) run on plain named std threads: there is no async runtime and
-//! no Tauri. The Scriber desktop app (`apps/desktop/src-tauri`) is one thin
-//! client over this crate.
+//! selected catalog speech model when it is missing (reporting progress as
+//! [`Event::State`]), warms it up, and then records, pauses, resumes and stops
+//! sessions transcribed locally by `transcribe-cpp`. Jobs (transcription,
+//! warm-up, download) run on plain named std threads: there is no async
+//! runtime and no Tauri. The Scriber desktop app (`apps/desktop/src-tauri`) is
+//! one thin client over this crate.
 //!
 //! With [`EngineConfig::library`] on, every finished session with a
 //! transcript is kept in the data folder's recording library
@@ -60,12 +60,13 @@ mod files;
 mod lexicon;
 mod net;
 mod ollama;
+mod speech_runtime;
 mod stream;
 mod warm;
-mod whisper;
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -75,7 +76,8 @@ use scriber_core::dictation::{Dictation, Job};
 use scriber_core::library;
 use scriber_core::ports::{JobQueue, Library, Ports};
 use scriber_core::settings;
-use scriber_core::store::{LEARNED, MODEL_FOLDER, VOCABULARY};
+use scriber_core::speech::{LanguageSupport, SelectionContext, SpeechModelSpec, select_model};
+use scriber_core::store::{self, LEARNED, MODEL_FOLDER, VOCABULARY};
 use scriber_core::sync::lock;
 use serde::Serialize;
 
@@ -103,32 +105,37 @@ pub use scriber_core::ports::{
     Captured, Cleaner, Clipboard, Clock, Downloader, Encoder, Files, LocalTime, Phrase, PortError,
     Recorder, Summarizer, TranscribeHint, Transcriber, Transcription, fail,
 };
-pub use scriber_core::speech::SpeechModel;
+pub use scriber_core::speech::{SpeechModel, SpeechModelsInfo};
 pub use scriber_core::vocabulary::VocabularyOrder;
+pub use speech_runtime::{
+    ComputeDevice, ComputeDeviceType, DetailedPhrase, DetailedToken, DeviceBackend,
+    DeviceSelection, ModelInstallState, SpeechRuntime, compute_devices, vad_spans,
+};
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
 pub use warm::Warmer;
-pub use whisper::{DetailedPhrase, DetailedToken, Whisper, vad_spans};
 
+use crate::speech_runtime::{LoadedSession, NativeLoader};
 use crate::warm::KeepWarm;
 
 /// Where the speech model comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ModelSource {
-    /// A ggml model file already on disk. Nothing is downloaded, and
-    /// [`Engine::download_model`] is refused with
-    /// [`DictationError::LocalModel`].
-    Local(PathBuf),
-    /// Downloaded into `settings.json`'s `model_folder` (the data folder's
-    /// `models` when unset) when it is missing, and verified against the
-    /// source's size and SHA-256; a mirror only needs its own URL.
-    Download(Source),
-}
-
-impl Default for ModelSource {
-    /// Whisper large-v3-turbo, downloaded from Hugging Face.
-    fn default() -> Self {
-        Self::Download(Source::default())
-    }
+    /// Catalog-managed model downloaded into `settings.json`'s `model_folder`
+    /// (the data folder's `models` when unset) and verified against the pinned
+    /// catalog size and SHA-256.
+    #[default]
+    Catalog,
+    /// A caller-owned local GGUF model file on disk. Authoritative for its
+    /// model identity and path even when absent or when `settings.json`'s
+    /// `speech_model` or `model_folder` changes; never fetched, repaired,
+    /// overwritten or relabeled, and [`Engine::download_model`] is refused
+    /// with [`DictationError::LocalModel`].
+    Local {
+        /// Catalog model family whose hints and timing contract apply.
+        model: SpeechModel,
+        /// Path to the caller-owned local GGUF file.
+        path: PathBuf,
+    },
 }
 
 /// Where the ordinary-word dictionary comes from.
@@ -184,12 +191,20 @@ impl fmt::Debug for OllamaCloudConfig {
 /// How to open an [`Engine`].
 pub struct EngineConfig {
     /// The data folder: the session's audio, its transcript, the default
-    /// glossary (`vocabulary.txt`) and, for [`ModelSource::Download`], the
-    /// model unless `settings.json`'s `model_folder` names another absolute
-    /// folder.
+    /// glossary (`vocabulary.txt`) and, for [`ModelSource::Catalog`], the
+    /// catalog models unless `settings.json`'s `model_folder` names another
+    /// absolute folder.
     pub data_dir: PathBuf,
-    /// Where the speech model comes from.
+    /// Where the speech model comes from (default [`ModelSource::Catalog`]).
     pub model: ModelSource,
+    /// Optional model-scoped URL-only mirror overrides for
+    /// [`ModelSource::Catalog`]. A matching entry replaces only the download
+    /// URL while preserving the pinned catalog size and SHA-256. Ignored for
+    /// [`ModelSource::Local`].
+    pub catalog_mirrors: BTreeMap<SpeechModel, String>,
+    /// Optional explicit compute-device selection (`<backend>@<dddd:bb:dd.f>`).
+    /// `None` uses the native default device.
+    pub device_selection: Option<DeviceSelection>,
     /// Who owns preparing, loading and releasing the speech model (default
     /// [`ModelLifecycle::Eager`]).
     pub model_lifecycle: ModelLifecycle,
@@ -247,6 +262,8 @@ impl EngineConfig {
         Self {
             data_dir: data_dir.into(),
             model: ModelSource::default(),
+            catalog_mirrors: BTreeMap::new(),
+            device_selection: None,
             model_lifecycle: ModelLifecycle::Eager,
             clipboard: None,
             library: false,
@@ -278,34 +295,51 @@ pub enum Event {
     /// when a method answers a snapshot, or on a job (or scriber-split) thread
     /// with the lock held. The callback must never call engine methods that
     /// take the session lock (they would deadlock); [`Engine::model_status`]
-    /// (which takes neither the session lock nor the backend context mutex,
-    /// though presence probing may perform filesystem I/O) and
-    /// [`Engine::set_ollama_cloud_key`] (which takes only the independent
-    /// credential lock) are callback-safe exceptions.
+    /// (which takes neither the session lock nor the backend context mutex and
+    /// performs no I/O) and [`Engine::set_ollama_cloud_key`] (which takes only
+    /// the independent credential lock) are callback-safe exceptions.
     State(Snapshot),
 }
 
-/// Presence and residency of the selected speech model, reported by
-/// [`Engine::model_status`] without taking the session lock or the backend's
-/// context mutex.
+/// Identity, catalog verification, presence and residency of the speech model,
+/// reported by [`Engine::model_status`] without taking the session lock or the
+/// backend's context mutex and without performing I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelStatus {
-    /// The raw path returned by [`Transcriber::missing_model`] when the
-    /// selected speech model file is absent; `None` when the file is
-    /// installed.
+    /// Saved speech model preference; `None` means Automatic.
+    pub requested_model: Option<SpeechModel>,
+    /// Active speech model currently selected by the engine.
+    pub effective_model: SpeechModel,
+    /// Ordered catalog artifact verification states keyed by [`SpeechModel`].
+    /// Under [`ModelSource::Local`] or an injected transcriber, entries are
+    /// [`ModelInstallState::Unchecked`].
+    pub catalog_install_state: BTreeMap<SpeechModel, ModelInstallState>,
+    /// Path of the selected speech model when it is missing or invalid; `None`
+    /// when installed and verified (Catalog) or present (Local).
     pub missing_path: Option<String>,
-    /// Whether the speech model context is currently resident in memory.
+    /// Whether the active speech model context is currently resident in memory.
     pub loaded: bool,
-    /// Whether this engine was opened with a [`ModelSource::Download`] source
-    /// capable of explicit downloads.
+    /// Whether this engine was opened with [`ModelSource::Catalog`].
     pub can_download: bool,
 }
 
 impl ModelStatus {
-    /// Whether the selected speech model file is present on disk.
+    /// Whether the selected speech model file is ready to load.
     #[must_use]
     pub fn is_installed(&self) -> bool {
         self.missing_path.is_none()
+    }
+
+    /// Derives [`SpeechModelsInfo`] from the verified catalog entries.
+    #[must_use]
+    pub fn speech_models_info(&self) -> SpeechModelsInfo {
+        SpeechModelsInfo::new(
+            self.catalog_install_state
+                .iter()
+                .filter_map(|(&model, &state)| {
+                    (state == ModelInstallState::Verified).then_some(model)
+                }),
+        )
     }
 }
 
@@ -456,6 +490,272 @@ impl Drop for ReleaseGuard {
     }
 }
 
+/// Releases the per-engine speech-model switch reservation (`Session::switching`)
+/// on panic unwind; normal paths clear `switching` under the lock and disarm
+/// the guard after dropping the lock.
+struct SwitchGuard {
+    inner: Arc<Inner>,
+    disarmed: bool,
+}
+
+impl SwitchGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut session = lock(&self.inner.session);
+            session.switching = false;
+            self.inner.condvar.notify_all();
+        }
+    }
+}
+
+/// Callback-safe published snapshot of speech-model identity and install state,
+/// protected by its own mutex independent of `session` and backend context locks.
+#[derive(Debug, Clone)]
+struct PublishedModelStatus {
+    requested_model: Option<SpeechModel>,
+    effective_model: SpeechModel,
+    catalog_install_state: BTreeMap<SpeechModel, ModelInstallState>,
+    missing_path: Option<String>,
+}
+
+fn unchecked_catalog_state() -> BTreeMap<SpeechModel, ModelInstallState> {
+    SpeechModel::ALL
+        .into_iter()
+        .map(|model| (model, ModelInstallState::Unchecked))
+        .collect()
+}
+
+/// Shared handle allowing both [`Adapters::transcriber`] and
+/// [`CatalogController`] to reference the same [`SpeechRuntime`].
+struct SharedRuntime(Arc<SpeechRuntime>);
+
+impl Transcriber for SharedRuntime {
+    fn active_model(&self) -> SpeechModel {
+        self.0.active_model()
+    }
+
+    fn missing_model(&self) -> Option<String> {
+        self.0.missing_model()
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.0.is_loaded()
+    }
+
+    fn warm(&self) -> Result<(), PortError> {
+        self.0.warm()
+    }
+
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
+        self.0.transcribe(samples, hint)
+    }
+
+    fn transcribe_loaded(
+        &self,
+        samples: &[f32],
+        hint: &TranscribeHint,
+    ) -> Result<Transcription, PortError> {
+        self.0.transcribe_loaded(samples, hint)
+    }
+
+    fn release(&self) -> bool {
+        self.0.release()
+    }
+
+    fn unload(&self) -> bool {
+        self.0.unload()
+    }
+}
+
+struct CatalogResolution {
+    effective: SpeechModel,
+    path: PathBuf,
+    verified: bool,
+    install_state: BTreeMap<SpeechModel, ModelInstallState>,
+    source: Source,
+}
+
+struct CatalogController {
+    runtime: Arc<SpeechRuntime>,
+    mirrors: BTreeMap<SpeechModel, String>,
+    devices: Arc<dyn Fn() -> Vec<ComputeDevice> + Send + Sync>,
+    device_selection: Option<DeviceSelection>,
+    specs: Arc<dyn Fn(SpeechModel) -> SpeechModelSpec + Send + Sync>,
+}
+
+impl CatalogController {
+    fn scan_folder(
+        &self,
+        files: &DataDir,
+        configured_folder: &str,
+    ) -> BTreeMap<SpeechModel, ModelInstallState> {
+        SpeechModel::ALL
+            .into_iter()
+            .map(|model| {
+                let rel = store::model_path_for_in(configured_folder, model);
+                let path = files.root().join(rel);
+                let spec = (self.specs)(model);
+                let state = speech_runtime::verify_file(&path, spec.bytes, &spec.sha256);
+                (model, state)
+            })
+            .collect()
+    }
+
+    fn source_for(&self, model: SpeechModel) -> Source {
+        let spec = (self.specs)(model);
+        match self.mirrors.get(&model) {
+            Some(url) => spec.source_with_url(url.clone()),
+            None => spec.source(),
+        }
+    }
+
+    fn resolve(&self, files: &DataDir, requested: Option<SpeechModel>) -> CatalogResolution {
+        let configured_folder = settings::load(files).model_folder;
+        let install_state = self.scan_folder(files, &configured_folder);
+        let installed: Vec<SpeechModel> = SpeechModel::ALL
+            .into_iter()
+            .filter(|m| install_state.get(m) == Some(&ModelInstallState::Verified))
+            .collect();
+        let devices = (self.devices)();
+        let backend = speech_runtime::qualify_backend(self.device_selection.as_ref(), &devices);
+        let effective = select_model(
+            requested,
+            &SelectionContext {
+                installed,
+                backend,
+                language: LanguageSupport::ParakeetEuropean,
+            },
+        );
+        let rel = store::model_path_for_in(&configured_folder, effective);
+        let path = files.root().join(rel);
+        let verified = install_state.get(&effective) == Some(&ModelInstallState::Verified);
+        let source = self.source_for(effective);
+        CatalogResolution {
+            effective,
+            path,
+            verified,
+            install_state,
+            source,
+        }
+    }
+}
+
+/// Test-boundary callback invoked when a model file is loaded in
+/// [`CatalogTestEnv`].
+#[doc(hidden)]
+pub type CatalogLoadHook =
+    Arc<dyn Fn(&Path, Option<&ComputeDevice>) -> Result<String, PortError> + Send + Sync>;
+
+type DevicesFn = Arc<dyn Fn() -> Vec<ComputeDevice> + Send + Sync>;
+type SpecsFn = Arc<dyn Fn(SpeechModel) -> SpeechModelSpec + Send + Sync>;
+
+struct OpenEnv {
+    devices: DevicesFn,
+    specs: SpecsFn,
+    downloader: Box<dyn Downloader + Send + Sync>,
+    loader: Option<Arc<dyn NativeLoader>>,
+}
+
+struct OpenRuntime {
+    transcriber: Box<dyn Transcriber + Send + Sync>,
+    catalog: Option<CatalogController>,
+    initial_status: PublishedModelStatus,
+    download_source: Option<Source>,
+}
+
+/// Test-boundary hooks for exercising [`ModelSource::Catalog`] without
+/// full-size GGUF files or GPU hardware.
+#[doc(hidden)]
+pub struct CatalogTestEnv {
+    /// Synthetic compute device registry used for both backend policy
+    /// qualification and explicit [`DeviceSelection`] resolution.
+    pub devices: Vec<ComputeDevice>,
+    /// Synthetic `(bytes, sha256)` overrides per catalog model (preserving
+    /// catalog URLs and `EngineConfig::catalog_mirrors` URL override rules).
+    pub artifact_digests: BTreeMap<SpeechModel, (u64, String)>,
+    /// Downloader adapter used for catalog downloads.
+    pub downloader: Box<dyn Downloader + Send + Sync>,
+    /// Hook invoked when the runtime loads a model file, receiving
+    /// `(path, resolved_device)` and returning the backend name or an error.
+    pub on_load: CatalogLoadHook,
+    /// Hook invoked when a loaded native session is dropped/released.
+    pub on_drop: Arc<dyn Fn() + Send + Sync>,
+}
+
+struct TestLoadedSession {
+    backend: String,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for TestLoadedSession {
+    fn drop(&mut self) {
+        (self.on_drop)();
+    }
+}
+
+impl LoadedSession for TestLoadedSession {
+    fn run(
+        &mut self,
+        _samples: &[f32],
+        _options: &transcribe_cpp::RunOptions,
+    ) -> Result<transcribe_cpp::Transcript, PortError> {
+        Ok(transcribe_cpp::Transcript {
+            text: "ok".to_string(),
+            segments: vec![transcribe_cpp::Segment {
+                t0_ms: 0,
+                t1_ms: 500,
+                text: "ok".to_string(),
+                ..transcribe_cpp::Segment::default()
+            }],
+            ..transcribe_cpp::Transcript::default()
+        })
+    }
+
+    fn backend(&self) -> &str {
+        &self.backend
+    }
+}
+
+struct TestNativeLoader {
+    devices: Vec<ComputeDevice>,
+    on_load: CatalogLoadHook,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl NativeLoader for TestNativeLoader {
+    fn load(
+        &self,
+        path: &Path,
+        selection: Option<&DeviceSelection>,
+    ) -> Result<Box<dyn LoadedSession>, PortError> {
+        let resolved = match selection {
+            Some(sel) => {
+                let idx = speech_runtime::resolve_device_index(sel, &self.devices)?;
+                self.devices.get(idx)
+            }
+            None => speech_runtime::default_device(&self.devices),
+        };
+        let backend = (self.on_load)(path, resolved)?;
+        Ok(Box::new(TestLoadedSession {
+            backend,
+            on_drop: Arc::clone(&self.on_drop),
+        }))
+    }
+}
+
 /// Runs each job on a thread of its own.
 struct Jobs(Weak<Inner>);
 
@@ -496,9 +796,17 @@ impl Jobs {
                     guard.finish();
                 }
                 let mut session = lock(&inner.session);
+                if let Some((dl_model, dl_target)) = outcome.promoted_download() {
+                    inner.record_catalog_promotion(dl_model, dl_target);
+                }
                 let snapshot = session.dictation.complete(outcome, &ports);
                 (inner.events)(Event::State(snapshot));
                 inner.condvar.notify_all();
+                let should_release_stale = inner.take_ready_stale_release(&mut session);
+                drop(session);
+                if should_release_stale {
+                    inner.release_stale_catalog_context();
+                }
             }),
         )
         .map_err(fail)?;
@@ -523,6 +831,25 @@ struct Session {
     /// True while an [`Engine::unload_model`] call holds the release
     /// reservation.
     releasing: bool,
+    /// True while an [`Engine::set_settings`] transition holds the per-engine
+    /// switch reservation across save, release and retarget.
+    switching: bool,
+    /// True when a same-model `model_folder` change occurred while busy and
+    /// the retained old context should be released as soon as admitted work
+    /// drains.
+    pending_stale_release: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LibraryMode {
+    Off,
+    On { summaries: bool },
+}
+
+impl LibraryMode {
+    const fn is_on(self) -> bool {
+        matches!(self, Self::On { .. })
+    }
 }
 
 struct Inner {
@@ -541,12 +868,20 @@ struct Inner {
     /// yet finished. Updated atomically so queue admission under `session` and
     /// spawn-failure/unwind cleanup never relock `session`.
     speech_jobs: AtomicUsize,
-    /// Whether this engine was opened with [`ModelSource::Download`].
+    /// Whether this engine was opened with [`ModelSource::Catalog`].
     can_download: bool,
-    /// Whether finished sessions are kept in the library.
-    library: bool,
-    /// Whether library entries may queue summary jobs.
-    library_summaries: bool,
+    /// Whether [`Engine::model_status`] reads identity and missing path from
+    /// `published_status` directly (true for `Engine::open` Catalog/Local,
+    /// false for `Engine::with_adapters` where the injected transcriber stays
+    /// authoritative).
+    is_runtime_managed: bool,
+    /// Callback-safe published model status, independent of `session` and
+    /// backend context locks.
+    published_status: Mutex<PublishedModelStatus>,
+    /// Active catalog controller when opened with [`ModelSource::Catalog`].
+    catalog: Option<CatalogController>,
+    /// Recording library mode (off, or on with optional summary jobs).
+    library: LibraryMode,
     /// Opens the glossary in the text editor.
     editor: TextEditor,
     /// The Ollama server, for listing its models.
@@ -642,6 +977,44 @@ impl Cleaner for Inner {
 }
 
 impl Inner {
+    fn is_speech_busy(&self, session: &Session) -> bool {
+        session.dictation.speech_model_busy()
+            || session.active_loads > 0
+            || session.releasing
+            || self.speech_jobs.load(Ordering::SeqCst) > 0
+    }
+
+    fn take_ready_stale_release(&self, session: &mut Session) -> bool {
+        if session.pending_stale_release && !self.is_speech_busy(session) {
+            session.pending_stale_release = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_stale_catalog_context(&self) {
+        if let Some(catalog) = &self.catalog {
+            let _released = catalog.runtime.unload_if_stale();
+        }
+    }
+
+    fn record_catalog_promotion(&self, model: SpeechModel, target_rel: &str) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let abs = self.files.root().join(target_rel);
+        if catalog.runtime.mark_catalog_verified(model, &abs) {
+            let mut status = lock(&self.published_status);
+            let _prev = status
+                .catalog_install_state
+                .insert(model, ModelInstallState::Verified);
+            if status.effective_model == model {
+                status.missing_path = None;
+            }
+        }
+    }
+
     fn ports(&self) -> Ports<'_> {
         let a = &self.adapters;
         let files: &dyn Files = &self.files;
@@ -658,11 +1031,11 @@ impl Inner {
             Some(words) => ports.with_lexicon(words),
             None => ports,
         };
-        if self.library {
+        if let LibraryMode::On { summaries } = self.library {
             ports.with_library(Library {
                 clock: &*a.clock,
                 encoder: &*a.encoder,
-                summarizer: self.library_summaries.then_some(&*a.summarizer),
+                summarizer: summaries.then_some(&*a.summarizer),
             })
         } else {
             ports
@@ -727,51 +1100,195 @@ pub struct Engine(Arc<Inner>);
 impl Engine {
     /// Opens the session in `config.data_dir` with the real adapters: the
     /// input device the settings choose (the default one when they choose
-    /// none; or the config's [`StreamRecorder`] when it has one), whisper.cpp
-    /// and HTTPS. A previous session there is recovered: a finished one with
-    /// its transcript, an unfinished one failed and waiting for [`Self::retry`].
-    /// Under [`ModelLifecycle::Eager`] (the default), the model warms up, or
-    /// for [`ModelSource::Download`] downloads first when missing, on a job
-    /// thread; neither waits for the other or for this call. Under
-    /// [`ModelLifecycle::Managed`], open recovers once against the real source
-    /// without queuing a download or warm-up; the application owns residency
-    /// through [`Self::download_model`], [`Self::load_model`] and
-    /// [`Self::unload_model`].
+    /// none; or the config's [`StreamRecorder`] when it has one),
+    /// `transcribe-cpp` and HTTPS. A previous session there is recovered: a
+    /// finished one with its transcript, an unfinished one failed and waiting
+    /// for [`Self::retry`]. Under [`ModelLifecycle::Eager`] (the default), the
+    /// model warms up, or for [`ModelSource::Catalog`] downloads first when
+    /// missing or invalid, on a job thread; neither waits for the other or for
+    /// this call. Under [`ModelLifecycle::Managed`], open recovers once
+    /// against the real source without queuing a download or warm-up; the
+    /// application owns residency through [`Self::download_model`],
+    /// [`Self::load_model`] and [`Self::unload_model`].
     ///
     /// Threading: [`Event::State`] is delivered on the caller's thread with
     /// the session lock held when a method answers a snapshot, and on a job
     /// (or scriber-split) thread with the lock held otherwise, so `events`
     /// must not call engine methods that take the session lock (they would
     /// deadlock); forward the event to a channel instead. [`Self::model_status`]
-    /// (which takes neither the session lock nor the backend context mutex,
-    /// though presence probing may perform filesystem I/O) and
-    /// [`Self::set_ollama_cloud_key`] (which takes only the independent
-    /// credential lock) are safe to call from `events` (even during an active
-    /// decode). [`Event::Level`] is delivered on the audio thread (for a
-    /// [`StreamRecorder`], the thread that calls `push`, before `push` returns)
-    /// and must return quickly; it must not block on the pusher.
+    /// (which takes neither the session lock nor the backend context mutex and
+    /// performs no I/O) and [`Self::set_ollama_cloud_key`] (which takes only
+    /// the independent credential lock) are safe to call from `events` (even
+    /// during an active decode). [`Event::Level`] is delivered on the audio
+    /// thread (for a [`StreamRecorder`], the thread that calls `push`, before
+    /// `push` returns) and must return quickly; it must not block on the
+    /// pusher.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
     ///
-    /// use scriber_engine::{Engine, EngineConfig, ModelSource};
+    /// use scriber_engine::{Engine, EngineConfig, ModelSource, SpeechModel};
     ///
     /// let mut config = EngineConfig::new("/path/to/data");
-    /// config.model = ModelSource::Local("/path/to/ggml-large-v3-turbo.bin".into());
+    /// config.model = ModelSource::Local {
+    ///     model: SpeechModel::WhisperLargeV3Turbo,
+    ///     path: "/path/to/whisper-large-v3-turbo-Q8_0.gguf".into(),
+    /// };
     /// let engine = Engine::open(config, Arc::new(|_event| {}));
     /// # drop(engine);
     /// ```
     pub fn open(config: EngineConfig, events: Arc<dyn Fn(Event) + Send + Sync>) -> Self {
-        let transcriber = match &config.model {
-            ModelSource::Local(path) => Whisper::new(path.clone()),
-            ModelSource::Download(_) => Whisper::in_data_dir(config.data_dir.clone()),
-        };
+        Self::open_internal(config, None, events)
+    }
+
+    /// Test-boundary entry point exercising the real [`Self::open`] catalog
+    /// path with synthetic devices, synthetic verification digests, a fake
+    /// downloader and a fake native loader.
+    #[doc(hidden)]
+    pub fn open_catalog_for_test(
+        config: EngineConfig,
+        env: CatalogTestEnv,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Self {
+        Self::open_internal(config, Some(env), events)
+    }
+
+    fn build_open_env(test_env: Option<CatalogTestEnv>) -> OpenEnv {
+        match test_env {
+            Some(env) => {
+                let devs = env.devices.clone();
+                let devices: DevicesFn = Arc::new(move || devs.clone());
+                let digests = env.artifact_digests;
+                let specs: SpecsFn = Arc::new(move |model| {
+                    let mut spec = model.spec();
+                    if let Some((bytes, sha)) = digests.get(&model) {
+                        spec.bytes = *bytes;
+                        spec.sha256.clone_from(sha);
+                    }
+                    spec
+                });
+                let loader: Arc<dyn NativeLoader> = Arc::new(TestNativeLoader {
+                    devices: env.devices,
+                    on_load: env.on_load,
+                    on_drop: env.on_drop,
+                });
+                OpenEnv {
+                    devices,
+                    specs,
+                    downloader: env.downloader,
+                    loader: Some(loader),
+                }
+            }
+            None => OpenEnv {
+                devices: Arc::new(speech_runtime::compute_devices),
+                specs: Arc::new(SpeechModel::spec),
+                downloader: Box::new(HttpDownloader::default()),
+                loader: None,
+            },
+        }
+    }
+
+    fn build_open_runtime(
+        config: &EngineConfig,
+        files: &DataDir,
+        requested_model: Option<SpeechModel>,
+        devices: DevicesFn,
+        specs: SpecsFn,
+        loader_opt: Option<Arc<dyn NativeLoader>>,
+    ) -> OpenRuntime {
+        match &config.model {
+            ModelSource::Local { model, path } => {
+                let runtime =
+                    SpeechRuntime::new(*model, path.clone(), config.device_selection.clone());
+                let missing_path = (!path.is_file()).then(|| path.display().to_string());
+                OpenRuntime {
+                    transcriber: Box::new(runtime),
+                    catalog: None,
+                    initial_status: PublishedModelStatus {
+                        requested_model,
+                        effective_model: *model,
+                        catalog_install_state: unchecked_catalog_state(),
+                        missing_path,
+                    },
+                    download_source: None,
+                }
+            }
+            ModelSource::Catalog => {
+                let placeholder = Arc::new(SpeechRuntime::new_catalog(
+                    SpeechModel::WhisperLargeV3Turbo,
+                    PathBuf::new(),
+                    false,
+                    config.device_selection.clone(),
+                ));
+                let mut controller = CatalogController {
+                    runtime: placeholder,
+                    mirrors: config.catalog_mirrors.clone(),
+                    devices,
+                    device_selection: config.device_selection.clone(),
+                    specs,
+                };
+                let resolved = controller.resolve(files, requested_model);
+                let runtime = Arc::new(match loader_opt {
+                    Some(loader) => SpeechRuntime::with_catalog_loader(
+                        loader,
+                        resolved.effective,
+                        resolved.path.clone(),
+                        resolved.verified,
+                        config.device_selection.clone(),
+                    ),
+                    None => SpeechRuntime::new_catalog(
+                        resolved.effective,
+                        resolved.path.clone(),
+                        resolved.verified,
+                        config.device_selection.clone(),
+                    ),
+                });
+                controller.runtime = Arc::clone(&runtime);
+                OpenRuntime {
+                    transcriber: Box::new(SharedRuntime(runtime)),
+                    catalog: Some(controller),
+                    initial_status: PublishedModelStatus {
+                        requested_model,
+                        effective_model: resolved.effective,
+                        catalog_install_state: resolved.install_state,
+                        missing_path: (!resolved.verified)
+                            .then(|| resolved.path.display().to_string()),
+                    },
+                    download_source: Some(resolved.source),
+                }
+            }
+        }
+    }
+
+    fn open_internal(
+        config: EngineConfig,
+        test_env: Option<CatalogTestEnv>,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Self {
+        let files = DataDir::new(config.data_dir.clone());
+        let (saved, _) = settings::load_with_speech_model(&files);
+        let requested_model = SpeechModel::from_id(&saved.speech_model);
+        let env = Self::build_open_env(test_env);
+        let open = Self::build_open_runtime(
+            &config,
+            &files,
+            requested_model,
+            env.devices,
+            env.specs,
+            env.loader,
+        );
+
         let data_dir = config.data_dir.clone();
         let ollama_url = config.ollama_url.clone();
         let summary_model = config.summary_model.clone();
         let stream = config.recorder.clone();
-        Self::with_adapters(
+        let transcriber = open.transcriber;
+        let downloader = env.downloader;
+        Self::with_adapters_internal(
             config,
+            open.download_source,
+            open.catalog,
+            Some(open.initial_status),
             move |level| Adapters {
                 recorder: match stream {
                     Some(s) => {
@@ -780,8 +1297,8 @@ impl Engine {
                     }
                     None => Box::new(CpalRecorder::new(level)),
                 },
-                transcriber: Box::new(transcriber),
-                downloader: Box::new(HttpDownloader::default()),
+                transcriber,
+                downloader,
                 clock: Box::new(LocalClock),
                 encoder: Box::new(Afconvert::new(PathBuf::from(AFCONVERT), data_dir)),
                 summarizer: Box::new(Ollama::new(&ollama_url, &summary_model)),
@@ -803,23 +1320,27 @@ impl Engine {
     /// [`Self::open`] over the adapters `make` builds from the level sink it
     /// is given (which reports to `events`). The threading contract is
     /// [`Self::open`]'s: never call session-locking engine methods from
-    /// `events` ([`Self::model_status`] is callback-safe; presence probing may
-    /// perform filesystem I/O). `config.recorder` is ignored here; supply the
-    /// recorder in `make`.
+    /// `events` ([`Self::model_status`] is callback-safe). `config.recorder`
+    /// is ignored here; supply the recorder in `make`. The injected
+    /// transcriber's identity and behavior remain authoritative.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
     ///
     /// use scriber_engine::{
     ///     AFCONVERT, Adapters, Afconvert, CpalRecorder, Engine, EngineConfig, HttpDownloader,
-    ///     LocalClock, Ollama, Whisper,
+    ///     LocalClock, Ollama, SpeechModel, SpeechRuntime,
     /// };
     ///
     /// let engine = Engine::with_adapters(
     ///     EngineConfig::new("/path/to/data"),
     ///     |level| Adapters {
     ///         recorder: Box::new(CpalRecorder::new(level)),
-    ///         transcriber: Box::new(Whisper::new("/path/to/model.bin".into())),
+    ///         transcriber: Box::new(SpeechRuntime::new(
+    ///             SpeechModel::WhisperLargeV3Turbo,
+    ///             "/path/to/whisper-large-v3-turbo-Q8_0.gguf".into(),
+    ///             None,
+    ///         )),
     ///         downloader: Box::new(HttpDownloader::default()),
     ///         clock: Box::new(LocalClock),
     ///         encoder: Box::new(Afconvert::new(AFCONVERT.into(), "/path/to/data".into())),
@@ -836,10 +1357,47 @@ impl Engine {
         make: impl FnOnce(LevelSink) -> Adapters,
         events: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
+        Self::with_adapters_internal(config, None, None, None, make, events)
+    }
+
+    /// Test-boundary variant of [`Self::with_adapters`] supplying a synthetic
+    /// verified [`Source`] for fake-downloader completion tests without
+    /// production digest overrides.
+    #[doc(hidden)]
+    pub fn with_adapters_and_source(
+        config: EngineConfig,
+        source: Source,
+        make: impl FnOnce(LevelSink) -> Adapters,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Self {
+        Self::with_adapters_internal(config, Some(source), None, None, make, events)
+    }
+
+    fn initial_catalog_source(
+        explicit_source: Option<Source>,
+        active: SpeechModel,
+        catalog_mirrors: &BTreeMap<SpeechModel, String>,
+    ) -> Source {
+        explicit_source.unwrap_or_else(|| match catalog_mirrors.get(&active) {
+            Some(url) => active.source_with_url(url.clone()),
+            None => active.source(),
+        })
+    }
+
+    fn with_adapters_internal(
+        config: EngineConfig,
+        explicit_source: Option<Source>,
+        catalog: Option<CatalogController>,
+        runtime_status: Option<PublishedModelStatus>,
+        make: impl FnOnce(LevelSink) -> Adapters,
+        events: Arc<dyn Fn(Event) + Send + Sync>,
+    ) -> Self {
         let adapters = make(level_sink(Arc::clone(&events)));
         let EngineConfig {
             data_dir,
             model,
+            catalog_mirrors,
+            device_selection: _,
             model_lifecycle,
             clipboard,
             library,
@@ -853,7 +1411,16 @@ impl Engine {
             lexicon,
             vocabulary_order,
         } = config;
-        let can_download = matches!(model, ModelSource::Download(_));
+        let can_download = matches!(model, ModelSource::Catalog);
+        let is_runtime_managed = runtime_status.is_some();
+        let files = DataDir::new(data_dir);
+        let (saved, speech_input) = settings::load_with_speech_model(&files);
+        let published = runtime_status.unwrap_or_else(|| PublishedModelStatus {
+            requested_model: SpeechModel::from_id(&saved.speech_model),
+            effective_model: adapters.transcriber.active_model(),
+            catalog_install_state: unchecked_catalog_state(),
+            missing_path: None,
+        });
         let (ollama_cloud_url, ollama_cloud_key) = resolve_ollama_cloud(ollama_cloud);
         let lexicon = match lexicon {
             LexiconSource::Bundled => Some(lexicon::WordList::bundled()),
@@ -862,19 +1429,28 @@ impl Engine {
         };
         let keep_warm = KeepWarm::start(Arc::clone(&adapters.warmer), keep_warm_every);
         let clipboard = clipboard.unwrap_or_else(|| Arc::new(NoClipboard));
+        let library_mode = if library {
+            LibraryMode::On {
+                summaries: library_summaries,
+            }
+        } else {
+            LibraryMode::Off
+        };
         let inner = Arc::new_cyclic(|weak| Inner {
             session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
-            files: DataDir::new(data_dir),
+            files,
             clipboard,
             events,
             queue: Jobs(Weak::clone(weak)),
             shut: AtomicBool::new(false),
             speech_jobs: AtomicUsize::new(0),
             can_download,
-            library,
-            library_summaries,
+            is_runtime_managed,
+            published_status: Mutex::new(published),
+            catalog,
+            library: library_mode,
             editor: TextEditor::new(editor),
             ollama_url,
             ollama_cloud_url,
@@ -891,25 +1467,23 @@ impl Engine {
         // Launched with the lock held, so a job it queues cannot record its
         // outcome in the placeholder session.
         let mut guard = lock(&inner.session);
-        let (_, speech_input) = settings::load_with_speech_model(&inner.files);
+        let active = inner.adapters.transcriber.active_model();
         if speech_input == settings::SpeechModelInput::Dropped {
-            log_dropped_speech_model(
-                &inner.files,
-                "startup",
-                inner.adapters.transcriber.active_model(),
-            );
+            log_dropped_speech_model(&inner.files, "startup", active);
         }
         guard.dictation = match (model_lifecycle, model) {
-            (ModelLifecycle::Eager, ModelSource::Local(_)) => Dictation::launch_local(&ports),
-            (ModelLifecycle::Eager, ModelSource::Download(source)) => {
-                Dictation::launch_from(source, &ports)
-            }
-            (ModelLifecycle::Managed, ModelSource::Local(_)) => {
+            (ModelLifecycle::Eager, ModelSource::Local { .. }) => Dictation::launch_local(&ports),
+            (ModelLifecycle::Eager, ModelSource::Catalog) => Dictation::launch_from(
+                Self::initial_catalog_source(explicit_source, active, &catalog_mirrors),
+                &ports,
+            ),
+            (ModelLifecycle::Managed, ModelSource::Local { .. }) => {
                 Dictation::launch_managed_local(&ports)
             }
-            (ModelLifecycle::Managed, ModelSource::Download(source)) => {
-                Dictation::launch_managed_from(source, &ports)
-            }
+            (ModelLifecycle::Managed, ModelSource::Catalog) => Dictation::launch_managed_from(
+                Self::initial_catalog_source(explicit_source, active, &catalog_mirrors),
+                &ports,
+            ),
         }
         .with_vocabulary_order(vocabulary_order, &ports);
         drop(guard);
@@ -924,28 +1498,40 @@ impl Engine {
         lock(&self.0.session).dictation.snapshot(&self.0.ports())
     }
 
-    /// Presence, residency and download capability of the selected speech
-    /// model. Takes neither the session lock nor the backend context mutex, so
-    /// it is safe to call from an [`Event::State`] callback (even during an
-    /// active decode) and after [`Self::shutdown`]; checking file presence may
-    /// perform filesystem I/O.
+    /// Identity, catalog verification, presence, residency and download
+    /// capability of the speech model. Takes neither the session lock nor the
+    /// backend context mutex, and performs no I/O for [`Self::open`] engines,
+    /// so it is safe to call from an [`Event::State`] callback (even during an
+    /// active decode) and after [`Self::shutdown`].
     #[must_use]
     pub fn model_status(&self) -> ModelStatus {
+        let published = lock(&self.0.published_status).clone();
+        let (effective_model, missing_path) = if self.0.is_runtime_managed {
+            (published.effective_model, published.missing_path)
+        } else {
+            (
+                self.0.adapters.transcriber.active_model(),
+                self.0.adapters.transcriber.missing_model(),
+            )
+        };
         ModelStatus {
-            missing_path: self.0.adapters.transcriber.missing_model(),
+            requested_model: published.requested_model,
+            effective_model,
+            catalog_install_state: published.catalog_install_state,
+            missing_path,
             loaded: self.0.adapters.transcriber.is_loaded(),
             can_download: self.0.can_download,
         }
     }
 
-    /// Waits while an [`Self::unload_model`] reservation is in progress unless
-    /// shutdown intervenes, then refuses [`EngineError::ShutDown`] if shut
-    /// down.
+    /// Waits while an [`Self::unload_model`] or [`Self::set_settings`] switch
+    /// reservation is in progress unless shutdown intervenes, then refuses
+    /// [`EngineError::ShutDown`] if shut down.
     fn wait_through_release<'a>(
         &self,
         mut session: MutexGuard<'a, Session>,
     ) -> Result<MutexGuard<'a, Session>, EngineError> {
-        while session.releasing {
+        while session.releasing || session.switching {
             self.refuse_if_shut()?;
             session = self
                 .0
@@ -1025,13 +1611,13 @@ impl Engine {
     ) -> Result<(), EngineError> {
         match action {
             Action::Record | Action::Resume | Action::Retry => {
-                if session.releasing {
+                if session.releasing || session.switching {
                     return Err(EngineError::ModelBusy);
                 }
             }
             Action::DownloadModel => {
                 let _source = session.dictation.download_source_ready(ports)?;
-                if session.releasing || session.active_loads > 0 {
+                if session.releasing || session.switching || session.active_loads > 0 {
                     return Err(EngineError::ModelBusy);
                 }
             }
@@ -1075,6 +1661,11 @@ impl Engine {
         self.refuse_if_shut()?;
         let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
+        let should_release_stale = self.0.take_ready_stale_release(&mut session);
+        drop(session);
+        if should_release_stale {
+            self.0.release_stale_catalog_context();
+        }
         Ok(snapshot)
     }
 
@@ -1467,9 +2058,9 @@ impl Engine {
     /// returns only once resident context destruction completes.
     ///
     /// On macOS a consumer MUST call this before the process exits.
-    /// whisper.cpp's Metal device is a C++ static freed at exit, and it
+    /// ggml's Metal device is a C++ static freed at exit, and it
     /// aborts the process (`GGML_ASSERT([rsets->data count] == 0)`) while a
-    /// whisper context is still alive. Dropping every `Engine` handle is NOT
+    /// model context is still alive. Dropping every `Engine` handle is NOT
     /// enough, because a job thread may still hold the engine.
     ///
     /// It blocks for at most the one model load, reversible release or
@@ -1490,6 +2081,13 @@ impl Engine {
         let first = !self.0.shut.swap(true, Ordering::SeqCst);
         let paused_recording = first && session.dictation.apply(Action::Pause, "", &ports).is_ok();
         self.0.condvar.notify_all();
+        while session.switching {
+            session = self
+                .0
+                .condvar
+                .wait(session)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         drop(session);
         let freed_model = self.0.adapters.transcriber.unload();
         if first {
@@ -1506,7 +2104,7 @@ impl Engine {
     /// It does not wait for the session.
     #[must_use]
     pub fn library(&self) -> Vec<LibraryEntry> {
-        if self.0.library {
+        if self.0.library.is_on() {
             library::list(&self.0.files)
         } else {
             Vec::new()
@@ -1520,7 +2118,7 @@ impl Engine {
     /// [`EngineError::NotInLibrary`]: the id names no entry, its transcript
     /// is unreadable, or the library is off.
     pub fn library_transcript(&self, id: &str) -> Result<String, EngineError> {
-        if !self.0.library {
+        if !self.0.library.is_on() {
             return Err(EngineError::NotInLibrary);
         }
         library::transcript(&self.0.files, id).ok_or(EngineError::NotInLibrary)
@@ -1619,10 +2217,25 @@ impl Engine {
     ///
     /// # Errors
     ///
+    /// [`EngineError::ModelBusy`]: `speech_model` changed while recording,
+    /// paused, transcribing, downloading, loading, releasing or while a speech
+    /// job (`Warm` / `Segment`) is queued or running;
     /// [`EngineError::Settings`]: the file cannot be written;
     /// [`EngineError::ShutDown`]: the engine has shut down.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "serializes busy checks, settings persistence, unlocked native release/verification, and ordered state publishing"
+    )]
     pub fn set_settings(&self, mut s: Settings) -> Result<Settings, EngineError> {
         let mut session = lock(&self.0.session);
+        while session.switching {
+            self.refuse_if_shut()?;
+            session = self
+                .0
+                .condvar
+                .wait(session)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         self.refuse_if_shut()?;
         let requested = s.model_folder.clone();
         let saved = settings::load(&self.0.files);
@@ -1637,7 +2250,7 @@ impl Engine {
             s.learned_vocabulary = String::new();
         }
         if s.model_folder.is_empty() {
-            s.model_folder = saved.model_folder;
+            s.model_folder = saved.model_folder.clone();
         } else if s.model_folder == self.default_model_folder() {
             s.model_folder = String::new();
         }
@@ -1661,7 +2274,22 @@ impl Engine {
                 None
             }
         };
-        settings::save(&self.0.files, &s).map_err(|e| EngineError::Settings(e.to_string()))?;
+        let preference_changed = requested_model != session.dictation.requested_model();
+        let was_busy = self.0.is_speech_busy(&session);
+        if preference_changed && was_busy {
+            return Err(EngineError::ModelBusy);
+        }
+
+        let new_effective_folder = if Path::new(&s.model_folder).is_absolute() {
+            s.model_folder.clone()
+        } else {
+            String::new()
+        };
+        let folder_changed = new_effective_folder != saved.model_folder;
+
+        if let Err(e) = settings::save(&self.0.files, &s) {
+            return Err(EngineError::Settings(e.to_string()));
+        }
         let answered = self.settings();
         let line = SettingsLine {
             event: "settings",
@@ -1673,6 +2301,104 @@ impl Engine {
         if let Ok(text) = serde_json::to_string(&line) {
             scriber_core::store::log_model(&self.0.files, &text);
         }
+
+        if let Some(catalog) = &self.0.catalog {
+            if preference_changed {
+                session.switching = true;
+                let mut switch_guard = SwitchGuard::new(Arc::clone(&self.0));
+                let old_model = catalog.runtime.active_model();
+                let old_path = catalog.runtime.target_path();
+                drop(session);
+                let resolved = catalog.resolve(&self.0.files, requested_model);
+                let target_changed = resolved.effective != old_model || resolved.path != old_path;
+                if target_changed {
+                    let _freed = self.0.adapters.transcriber.release();
+                }
+                let mut post_switch = lock(&self.0.session);
+                if speech_input == settings::SpeechModelInput::Dropped {
+                    log_dropped_speech_model(&self.0.files, "settings", resolved.effective);
+                }
+                let missing_path =
+                    (!resolved.verified).then(|| resolved.path.display().to_string());
+                if target_changed {
+                    catalog.runtime.retarget_catalog(
+                        resolved.effective,
+                        resolved.path,
+                        resolved.verified,
+                    );
+                }
+                *lock(&self.0.published_status) = PublishedModelStatus {
+                    requested_model,
+                    effective_model: resolved.effective,
+                    catalog_install_state: resolved.install_state,
+                    missing_path,
+                };
+                let ports = self.0.ports();
+                if self.0.shut.load(Ordering::SeqCst) {
+                    let _snap = post_switch
+                        .dictation
+                        .set_requested_model(requested_model, &ports);
+                } else if target_changed {
+                    let snapshot = post_switch.dictation.retarget_speech_model(
+                        requested_model,
+                        resolved.source,
+                        &ports,
+                    );
+                    (self.0.events)(Event::State(snapshot));
+                } else if let Some(snapshot) = post_switch
+                    .dictation
+                    .set_requested_model(requested_model, &ports)
+                {
+                    (self.0.events)(Event::State(snapshot));
+                }
+                post_switch.switching = false;
+                self.0.condvar.notify_all();
+                drop(post_switch);
+                switch_guard.disarmed = true;
+                drop(switch_guard);
+                self.0.keep_warm.refresh(|| self.settings());
+                return Ok(answered);
+            }
+            if folder_changed {
+                session.switching = true;
+                let mut switch_guard = SwitchGuard::new(Arc::clone(&self.0));
+                let current_model = catalog.runtime.active_model();
+                drop(session);
+                let install_state = catalog.scan_folder(&self.0.files, &new_effective_folder);
+                let new_rel = store::model_path_for_in(&new_effective_folder, current_model);
+                let new_path = self.0.files.root().join(new_rel);
+                let new_verified =
+                    install_state.get(&current_model) == Some(&ModelInstallState::Verified);
+                catalog
+                    .runtime
+                    .retarget_catalog(current_model, new_path.clone(), new_verified);
+                {
+                    let mut published = lock(&self.0.published_status);
+                    published.catalog_install_state = install_state;
+                    published.missing_path =
+                        (!new_verified).then(|| new_path.display().to_string());
+                }
+                let mut post_folder = lock(&self.0.session);
+                if speech_input == settings::SpeechModelInput::Dropped {
+                    log_dropped_speech_model(&self.0.files, "settings", current_model);
+                }
+                let release_now = !self.0.is_speech_busy(&post_folder);
+                if !release_now {
+                    post_folder.pending_stale_release = true;
+                }
+                post_folder.switching = false;
+                self.0.condvar.notify_all();
+                drop(post_folder);
+                switch_guard.disarmed = true;
+                drop(switch_guard);
+                if release_now {
+                    self.0.release_stale_catalog_context();
+                }
+                self.0.keep_warm.refresh(|| self.settings());
+                return Ok(answered);
+            }
+        }
+
         if speech_input == settings::SpeechModelInput::Dropped {
             log_dropped_speech_model(
                 &self.0.files,
@@ -1680,12 +2406,15 @@ impl Engine {
                 self.0.adapters.transcriber.active_model(),
             );
         }
-        let ports = self.0.ports();
-        if let Some(snapshot) = session
-            .dictation
-            .set_requested_model(requested_model, &ports)
-        {
-            (self.0.events)(Event::State(snapshot));
+        if preference_changed {
+            lock(&self.0.published_status).requested_model = requested_model;
+            let ports = self.0.ports();
+            if let Some(snapshot) = session
+                .dictation
+                .set_requested_model(requested_model, &ports)
+            {
+                (self.0.events)(Event::State(snapshot));
+            }
         }
         drop(session);
         self.0.keep_warm.refresh(|| self.settings());
@@ -1942,7 +2671,10 @@ mod tests {
         for library_summaries in [true, false] {
             let dir = TempDir::new().unwrap();
             let config = EngineConfig {
-                model: ModelSource::Local(dir.path().join("missing.bin")),
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("missing.gguf"),
+                },
                 library: true,
                 library_summaries,
                 lexicon: LexiconSource::None,
@@ -2022,7 +2754,10 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let config = EngineConfig {
-            model: ModelSource::Local(dir.path().join("missing.bin")),
+            model: ModelSource::Local {
+                model: SpeechModel::WhisperLargeV3Turbo,
+                path: dir.path().join("missing.gguf"),
+            },
             model_lifecycle: super::ModelLifecycle::Managed,
             lexicon: LexiconSource::None,
             ..EngineConfig::new(dir.path())
@@ -2122,7 +2857,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let default_engine = Engine::with_adapters(
             EngineConfig {
-                model: ModelSource::Local(dir.path().join("missing.bin")),
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("missing.gguf"),
+                },
                 model_lifecycle: super::ModelLifecycle::Managed,
                 lexicon: LexiconSource::None,
                 ..EngineConfig::new(dir.path())
@@ -2162,7 +2900,10 @@ mod tests {
 
         let blank_url_engine = Engine::with_adapters(
             EngineConfig {
-                model: ModelSource::Local(dir.path().join("missing.bin")),
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("missing.gguf"),
+                },
                 model_lifecycle: super::ModelLifecycle::Managed,
                 lexicon: LexiconSource::None,
                 ollama_cloud: Some(super::OllamaCloudConfig {
@@ -2188,5 +2929,39 @@ mod tests {
             "blank initial key is normalized to absent"
         );
         let _blank_report = blank_url_engine.shutdown();
+    }
+
+    #[test]
+    fn switch_guard_clears_reservation_on_drop_and_test_session_reports_backend() {
+        let dir = TempDir::new().unwrap();
+        let engine = Engine::with_adapters(
+            EngineConfig {
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            stub_adapters,
+            Arc::new(|_| {}),
+        );
+        assert!(engine.act(super::Action::New, "").is_ok(), "event fires");
+        {
+            super::lock(&engine.0.session).switching = true;
+            let _guard = super::SwitchGuard::new(Arc::clone(&engine.0));
+        }
+        assert!(
+            !super::lock(&engine.0.session).switching,
+            "dropping an active SwitchGuard clears switching without finish_locked"
+        );
+        let _rep = engine.shutdown();
+
+        let session = super::TestLoadedSession {
+            backend: "metal".to_string(),
+            on_drop: Arc::new(|| {}),
+        };
+        assert_eq!(
+            super::speech_runtime::LoadedSession::backend(&session),
+            "metal",
+            "TestLoadedSession reports its configured backend name"
+        );
     }
 }

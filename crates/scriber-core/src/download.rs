@@ -14,23 +14,6 @@ use std::io::ErrorKind;
 use sha2::{Digest, Sha256};
 
 use crate::ports::{Downloader, Files, PortError, fail};
-use crate::store;
-
-/// Where the model is downloaded from.
-pub const MODEL_URL: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
-
-/// The model's size in bytes.
-pub const MODEL_BYTES: u64 = 1_624_555_275;
-
-/// The model's SHA-256, in lowercase hex.
-pub const MODEL_SHA256: &str = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69";
-
-/// `models/ggml-large-v3-turbo.bin.part`: the legacy default model partial
-/// path; kept public so existing callers and docs compile while [`fetch_to`]
-/// reserves an exclusive per-invocation sibling partial through
-/// [`Files::reserve_partial`].
-pub const PARTIAL: &str = "models/ggml-large-v3-turbo.bin.part";
 
 /// Maximum attempts to reserve an exclusive sibling partial before failing.
 const MAX_RESERVE_ATTEMPTS: usize = 256;
@@ -46,17 +29,6 @@ pub struct Source {
     pub sha256: String,
 }
 
-impl Default for Source {
-    /// The speech model.
-    fn default() -> Self {
-        Self {
-            url: MODEL_URL.to_string(),
-            bytes: MODEL_BYTES,
-            sha256: MODEL_SHA256.to_string(),
-        }
-    }
-}
-
 /// The outcome of [`fetch_to_report`], pairing the exclusively reserved
 /// sibling partial path (when reservation succeeded) with the transfer result.
 pub(crate) struct FetchReport {
@@ -66,26 +38,6 @@ pub(crate) struct FetchReport {
     /// `Ok(())` once verified bytes were atomically promoted to the target, or
     /// the failure phrase.
     pub(crate) result: Result<(), String>,
-}
-
-/// Downloads `source` to the model's path ([`store::model_path`]), calling
-/// `progress` with the bytes received each time another whole percent has
-/// arrived. Thin wrapper over [`fetch_to`] for the legacy Whisper `.bin` path;
-/// each invocation exclusively owns its own sibling partial.
-///
-/// # Errors
-///
-/// Why the model is not in place, as a phrase ("it stopped after 10 of 20
-/// bytes"); any partial reserved by this invocation has been deleted
-/// best-effort.
-pub fn fetch(
-    source: &Source,
-    files: &dyn Files,
-    downloader: &dyn Downloader,
-    progress: &dyn Fn(u64),
-) -> Result<(), String> {
-    let target = store::model_path(files);
-    fetch_to(&target, source, files, downloader, progress)
 }
 
 /// Downloads `source` to `target`, calling `progress` with the bytes received

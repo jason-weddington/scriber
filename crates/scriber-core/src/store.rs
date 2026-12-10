@@ -10,7 +10,7 @@
 //! library/<id>/transcript.txt    its transcript
 //! library/<id>/context.json      the embedder's turns, context terms and app terms, when it supplied turns or app terms
 //! library/<id>/audio.m4a         its audio (audio.wav until encoded, or when encoding fails)
-//! models/ggml-large-v3-turbo.bin the speech model (read by the transcriber, not here); the default, overridable in settings.json as model_folder
+//! models/<catalog>.gguf          the catalog speech models (read by the transcriber, not here); the default folder, overridable in settings.json as model_folder
 //! microphone-log.jsonl           which microphone each Record or Resume opened, and each segment's format (newest 200 lines)
 //! learned.txt                    terms learned from the user's corrections, newest first (crate::learn); the default, overridable in settings.json as learned_vocabulary
 //! <learned path>.partial         the learned list while it is being written, before the rename
@@ -114,13 +114,6 @@ pub const VOCABULARY: &str = "vocabulary.txt";
 
 /// The default model folder, in the data folder.
 pub const MODEL_FOLDER: &str = "models";
-
-/// The speech model's file name, inside [`MODEL_FOLDER`].
-pub const MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
-
-/// The speech model: ggml `large-v3-turbo` from the `ggerganov/whisper.cpp`
-/// Hugging Face repository (`scripts/fetch-model.sh` downloads it).
-pub const MODEL: &str = "models/ggml-large-v3-turbo.bin";
 
 /// The path of segment `index`: `segments/segment-0007.wav`.
 #[must_use]
@@ -257,23 +250,17 @@ pub fn model_folder(files: &dyn Files) -> String {
     }
 }
 
-/// The legacy Whisper `.bin` model path for a normalized `model_folder`
-/// setting (`""` for [`MODEL`], else `<model_folder>/ggml-large-v3-turbo.bin`).
+/// The path for catalog speech model `model` under a normalized
+/// `configured_folder` setting (`""` for [`MODEL_FOLDER`], else
+/// `<configured_folder>/<filename>`).
 #[must_use]
-pub fn model_path_in(configured_folder: &str) -> String {
-    if configured_folder.is_empty() {
-        MODEL.to_string()
+pub fn model_path_for_in(configured_folder: &str, model: SpeechModel) -> String {
+    let folder = if configured_folder.is_empty() {
+        MODEL_FOLDER
     } else {
-        format!("{}/{MODEL_FILE}", configured_folder.trim_end_matches('/'))
-    }
-}
-
-/// The speech model's path: [`MODEL`] (`models/ggml-large-v3-turbo.bin`) in
-/// the data folder, or `model_folder`'s [`MODEL_FILE`] when the settings name
-/// another (absolute) folder.
-#[must_use]
-pub fn model_path(files: &dyn Files) -> String {
-    model_path_in(&crate::settings::load(files).model_folder)
+        configured_folder.trim_end_matches('/')
+    };
+    format!("{folder}/{}", model.filename())
 }
 
 /// The path for catalog speech model `model`: `models/<filename>` in the data
@@ -281,9 +268,7 @@ pub fn model_path(files: &dyn Files) -> String {
 /// (absolute) folder.
 #[must_use]
 pub fn model_path_for(files: &dyn Files, model: SpeechModel) -> String {
-    let folder = model_folder(files);
-    let filename = model.filename();
-    format!("{}/{filename}", folder.trim_end_matches('/'))
+    model_path_for_in(&crate::settings::load(files).model_folder, model)
 }
 
 /// The glossary's text, read from [`vocabulary_path`], or `None` when it is

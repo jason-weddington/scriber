@@ -92,11 +92,11 @@ step unit-tests in_app pnpm exec playwright test --project unit
 # ---- pre-push, full and release ------------------------------------------------------
 # Measures afresh (cargo llvm-cov cleans its old profiles first), so a gate can
 # never pass on coverage data left by an earlier commit.
-# The engine's cpal and whisper.cpp adapters (and its smoke example) need a
-# microphone and a speech model the gate never has, so they are not measured;
-# every other file in the core, engine and server is held to the floor.
+# The engine's cpal and asset-dependent transcribe-cpp native runtime (and its
+# examples) need a microphone and speech models the gate never has, so they are
+# not measured; every other file in the core, engine and server is held to the floor.
 step coverage cargo llvm-cov nextest --workspace --locked \
-  --ignore-filename-regex 'crates/scriber-engine/(src/(device|whisper)\.rs|examples/)' \
+  --ignore-filename-regex 'crates/scriber-engine/(src/(device\.rs|speech_runtime/native\.rs)|examples/)' \
   --fail-under-lines "$RUST_COVERAGE_FLOOR"
 # nextest does not run doctests; without this they silently never run.
 step doctests cargo test --doc --workspace --locked

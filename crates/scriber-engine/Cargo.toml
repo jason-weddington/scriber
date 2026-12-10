@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Scriber's dictation engine: scriber-core with the real microphone, Whisper, data folder and download, for any Rust app."
+description = "Scriber's dictation engine: scriber-core with the real microphone, transcribe-cpp speech runtime, data folder and download, for any Rust app."
 publish = false
 
 [features]
 default = []
-vulkan = ["whisper-rs/vulkan"]
+vulkan = ["transcribe-cpp/vulkan"]
 
 [dependencies]
 # The logic. A group of its own, so `cargo sort --grouped` keeps it first.
@@ -27,20 +27,21 @@ serde_json = "1"
 # The extractor's model and audio checksums.
 sha2 = "0.10"
 thiserror = "2"
+# Local speech recognition and Silero VAD over ggml. Building it needs cmake and
+# a C++17 toolchain. On macOS it enables Metal explicitly (the target table
+# below); on Linux it runs on the CPU by default, or on the GPU through Vulkan
+# when built with the opt-in `vulkan` feature (which needs Vulkan development
+# headers, `glslc`, and `SPIRV-Headers` CMake config).
+transcribe-cpp = { version = "=0.6.0", default-features = false }
 # The speech model's download when it is missing, and the local Ollama
 # summary (plain HTTP to 127.0.0.1): HTTPS, blocking, on a job
 # thread. native-tls is Security.framework on macOS, so the download trusts
 # the system's roots; ureq's default bundles Mozilla's (webpki-roots, under
 # CDLA-Permissive-2.0, which deny.toml does not allow).
 ureq = { version = "3.5.0", default-features = false, features = ["native-tls-no-default"] }
-# whisper.cpp. Building it needs cmake. On macOS it runs on the GPU through
-# Metal (the target table below); on Linux it runs on the CPU by default, or on
-# the GPU through Vulkan when built with the opt-in `vulkan` feature (which
-# needs Vulkan development headers and `glslc`).
-whisper-rs = "0.16.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.16.0", features = ["metal"] }
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 tempfile = "3"

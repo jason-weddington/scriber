@@ -15,18 +15,17 @@ mod tests {
         DOWNLOADING, Dictation, DictationError, ModelLifecycle, download_failed, model_missing,
         work,
     };
-    use scriber_core::download::{
-        MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source, fetch, fetch_to,
-    };
+    use scriber_core::download::{Source, fetch_to};
     use scriber_core::model::{Action, Download, Phase};
     use scriber_core::ports::Files as _;
     use scriber_core::speech::SpeechModel;
-    use scriber_core::store::{MODEL, MODEL_LOG, model_path_for};
+    use scriber_core::store::{MODEL_LOG, model_path_for};
     use serde_json::{Value, json};
 
     use crate::common::World;
 
-    const PATH: &str = "/models/m.bin";
+    const PATH: &str = "/models/whisper-large-v3-turbo-Q8_0.gguf";
+    const DEFAULT_WHISPER: &str = "models/whisper-large-v3-turbo-Q8_0.gguf";
 
     /// A failure: its reason, the source, and how to break the world.
     type Case = (&'static str, Source, fn(&World));
@@ -90,24 +89,30 @@ mod tests {
 
     #[test]
     fn the_pinned_model() {
+        let spec = SpeechModel::WhisperLargeV3Turbo.spec();
         assert_eq!(
-            (MODEL_URL, MODEL_BYTES, MODEL_SHA256, PARTIAL),
             (
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-                1_624_555_275,
-                "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-                "models/ggml-large-v3-turbo.bin.part",
+                spec.url.as_str(),
+                spec.bytes,
+                spec.sha256.as_str(),
+                spec.filename.as_str(),
             ),
-            "url, size, sha256, partial path"
+            (
+                "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf",
+                886_381_728,
+                "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220",
+                "whisper-large-v3-turbo-Q8_0.gguf",
+            ),
+            "url, size, sha256, filename"
         );
         assert_eq!(
-            Source::default(),
+            SpeechModel::WhisperLargeV3Turbo.source(),
             Source {
-                url: MODEL_URL.to_string(),
-                bytes: MODEL_BYTES,
-                sha256: MODEL_SHA256.to_string(),
+                url: spec.url,
+                bytes: spec.bytes,
+                sha256: spec.sha256,
             },
-            "the default source is the model"
+            "active Whisper source matches catalog spec"
         );
     }
 
@@ -281,6 +286,7 @@ mod tests {
     fn a_missing_model_downloads_the_pinned_model_at_launch() {
         let w = missing(&[]);
         let p = w.ports();
+        let spec = SpeechModel::WhisperLargeV3Turbo.spec();
         let d = Dictation::launch(&p);
         let s = d.snapshot(&p);
         assert_eq!(
@@ -290,7 +296,7 @@ mod tests {
                 Some(Download {
                     model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: 0,
-                    total_bytes: MODEL_BYTES,
+                    total_bytes: spec.bytes,
                 })
             ),
             "downloading, not an error"
@@ -299,7 +305,7 @@ mod tests {
         let _outcome = w.run(&job);
         assert_eq!(
             *w.downloader.urls.borrow(),
-            [MODEL_URL],
+            [spec.url],
             "from the pinned URL"
         );
         assert_eq!(w.transcriber.warms.get(), 0, "not warmed yet");
@@ -337,18 +343,23 @@ mod tests {
         let job = w.queue.jobs.borrow_mut().remove(0);
         let outcome = w.run(&job);
         assert_eq!(
-            file(&w, MODEL).as_deref(),
+            file(&w, DEFAULT_WHISPER).as_deref(),
             Some(b"hello world".as_slice()),
             "the model is in place"
         );
         assert!(
-            partials_for(&w, MODEL).is_empty(),
+            partials_for(&w, DEFAULT_WHISPER).is_empty(),
             "no partial file remains"
         );
         assert_eq!(
             *w.files.reserved.borrow(),
-            ["models/ggml-large-v3-turbo.bin.part.1"],
+            [format!("{DEFAULT_WHISPER}.part.1")],
             "reserved its own sibling partial"
+        );
+        assert_eq!(
+            outcome.promoted_download(),
+            Some((SpeechModel::WhisperLargeV3Turbo, DEFAULT_WHISPER)),
+            "outcome exposes promoted catalog model and target"
         );
         *w.transcriber.missing.borrow_mut() = None;
         let s = d.complete(outcome, &p);
@@ -359,7 +370,12 @@ mod tests {
         );
         assert_eq!(s.revision, before + 1, "a change");
         let warm = w.queue.jobs.borrow_mut().remove(0);
-        let _warmed = w.run(&warm);
+        let warm_outcome = w.run(&warm);
+        assert_eq!(
+            warm_outcome.promoted_download(),
+            None,
+            "non-download outcome has no promoted_download"
+        );
         assert_eq!(w.transcriber.warms.get(), 1, "then warmed up");
         d.new_session(&p).unwrap();
         assert_eq!(d.record(&p), Ok(()), "and Record works");
@@ -375,12 +391,12 @@ mod tests {
         let mjob = mw.queue.jobs.borrow_mut().remove(0);
         let moutcome = mw.run(&mjob);
         assert_eq!(
-            file(&mw, MODEL).as_deref(),
+            file(&mw, DEFAULT_WHISPER).as_deref(),
             Some(b"hello world".as_slice()),
             "managed model is renamed into place"
         );
         assert!(
-            partials_for(&mw, MODEL).is_empty(),
+            partials_for(&mw, DEFAULT_WHISPER).is_empty(),
             "no managed partial file remains"
         );
         *mw.transcriber.missing.borrow_mut() = None;
@@ -514,10 +530,10 @@ mod tests {
                 "{reason}"
             );
             assert!(
-                partials_for(&w, MODEL).is_empty(),
+                partials_for(&w, DEFAULT_WHISPER).is_empty(),
                 "{reason}: no partial file"
             );
-            assert_eq!(file(&w, MODEL), None, "{reason}: no model");
+            assert_eq!(file(&w, DEFAULT_WHISPER), None, "{reason}: no model");
         }
         assert_eq!(
             download_failed("x"),
@@ -554,20 +570,20 @@ mod tests {
         let job = w.queue.jobs.borrow_mut().remove(0);
         let outcome = w.run(&job);
         assert_eq!(
-            file(&w, MODEL).as_deref(),
+            file(&w, DEFAULT_WHISPER).as_deref(),
             Some(b"hello world".as_slice()),
             "in place"
         );
         assert_eq!(
             *w.files.reserved.borrow(),
             [
-                "models/ggml-large-v3-turbo.bin.part.1",
-                "models/ggml-large-v3-turbo.bin.part.2",
+                format!("{DEFAULT_WHISPER}.part.1"),
+                format!("{DEFAULT_WHISPER}.part.2"),
             ],
             "retry obtains its own fresh reservation"
         );
         assert!(
-            partials_for(&w, MODEL).is_empty(),
+            partials_for(&w, DEFAULT_WHISPER).is_empty(),
             "no partial remains after retry succeeds"
         );
         let done = d.complete(outcome.clone(), &p);
@@ -731,17 +747,21 @@ mod tests {
             .unwrap();
         let _d = launch_and_download(&w, source(blocks));
         assert_eq!(
-            file(&w, "/x/models/ggml-large-v3-turbo.bin").as_deref(),
+            file(&w, "/x/models/whisper-large-v3-turbo-Q8_0.gguf").as_deref(),
             Some(body.as_slice()),
             "the model is in the configured folder"
         );
         assert!(
-            partials_for(&w, "/x/models/ggml-large-v3-turbo.bin").is_empty(),
+            partials_for(&w, "/x/models/whisper-large-v3-turbo-Q8_0.gguf").is_empty(),
             "no partial file in the configured folder"
         );
-        assert_eq!(file(&w, MODEL), None, "the default model is untouched");
+        assert_eq!(
+            file(&w, DEFAULT_WHISPER),
+            None,
+            "the default model is untouched"
+        );
         assert!(
-            partials_for(&w, MODEL).is_empty(),
+            partials_for(&w, DEFAULT_WHISPER).is_empty(),
             "the default partial files are untouched"
         );
     }
@@ -751,17 +771,18 @@ mod tests {
         let blocks: &[&[u8]] = &[b"hello world"];
         let body = blocks.concat();
         let w = missing(blocks);
-        let colliding = format!("{MODEL}.part.1");
-        w.files.write(PARTIAL, b"legacy-stale").unwrap();
+        let stale_part = format!("{DEFAULT_WHISPER}.part");
+        let colliding = format!("{DEFAULT_WHISPER}.part.1");
+        w.files.write(&stale_part, b"legacy-stale").unwrap();
         w.files.write(&colliding, b"other-writer").unwrap();
         let _d = launch_and_download(&w, source(blocks));
         assert_eq!(
-            file(&w, MODEL).as_deref(),
+            file(&w, DEFAULT_WHISPER).as_deref(),
             Some(body.as_slice()),
             "the model is in place"
         );
         assert_eq!(
-            file(&w, PARTIAL).as_deref(),
+            file(&w, &stale_part).as_deref(),
             Some(b"legacy-stale".as_slice()),
             "legacy .part is never touched"
         );
@@ -772,11 +793,11 @@ mod tests {
         );
         assert_eq!(
             *w.files.reserved.borrow(),
-            [format!("{MODEL}.part.2")],
+            [format!("{DEFAULT_WHISPER}.part.2")],
             "skipped colliding partial and reserved its own sibling"
         );
         assert_eq!(
-            file(&w, &format!("{MODEL}.part.2")),
+            file(&w, &format!("{DEFAULT_WHISPER}.part.2")),
             None,
             "own reserved partial was renamed into place"
         );
@@ -787,7 +808,7 @@ mod tests {
         let blocks: &[&[u8]] = &[b"hello world"];
         let body = blocks.concat();
         let w = missing(blocks);
-        let target = "/x/models/ggml-large-v3-turbo.bin";
+        let target = "/x/models/whisper-large-v3-turbo-Q8_0.gguf";
         let colliding = format!("{target}.part.1");
         w.files
             .write("settings.json", br#"{"model_folder":"/x/models"}"#)
@@ -820,7 +841,7 @@ mod tests {
     fn a_failed_download_in_a_configured_folder_touches_nothing() {
         let blocks: &[&[u8]] = &[b"hello world"];
         let w = missing(blocks);
-        let target = "/x/models/ggml-large-v3-turbo.bin";
+        let target = "/x/models/whisper-large-v3-turbo-Q8_0.gguf";
         let other_partial = format!("{target}.part.1");
         w.files
             .write("settings.json", br#"{"model_folder":"/x/models"}"#)
@@ -834,13 +855,17 @@ mod tests {
             Some(b"other-writer".as_slice()),
             "other writer's partial is untouched when reservation fails"
         );
-        assert_eq!(file(&w, MODEL), None, "default model untouched");
-        assert!(partials_for(&w, MODEL).is_empty(), "no default partials");
+        assert_eq!(file(&w, DEFAULT_WHISPER), None, "default model untouched");
+        assert!(
+            partials_for(&w, DEFAULT_WHISPER).is_empty(),
+            "no default partials"
+        );
         assert_eq!(
             model_log(&w),
             vec![
                 json!({
                     "event": "launch",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "/x/models",
                     "target": target,
                     "partial": null,
@@ -848,6 +873,7 @@ mod tests {
                 }),
                 json!({
                     "event": "download",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "/x/models",
                     "target": target,
                     "partial": null,
@@ -869,16 +895,18 @@ mod tests {
             vec![
                 json!({
                     "event": "launch",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
+                    "target": DEFAULT_WHISPER,
                     "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part.1",
+                    "target": DEFAULT_WHISPER,
+                    "partial": format!("{DEFAULT_WHISPER}.part.1"),
                     "outcome": "downloaded",
                     "error": null
                 }),
@@ -901,16 +929,18 @@ mod tests {
             vec![
                 json!({
                     "event": "launch",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
+                    "target": DEFAULT_WHISPER,
                     "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part.1",
+                    "target": DEFAULT_WHISPER,
+                    "partial": format!("{DEFAULT_WHISPER}.part.1"),
                     "outcome": "failed",
                     "error": "its checksum does not match"
                 }),
@@ -930,15 +960,17 @@ mod tests {
             vec![
                 json!({
                     "event": "launch",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
+                    "target": DEFAULT_WHISPER,
                     "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "",
-                    "target": "models/ggml-large-v3-turbo.bin",
+                    "target": DEFAULT_WHISPER,
                     "partial": null,
                     "outcome": "failed",
                     "error": "could not reserve a temporary download file"
@@ -957,21 +989,24 @@ mod tests {
             .unwrap();
         let _d = launch_and_download(&w, source(blocks));
         let lines = model_log(&w);
+        let target = "/x/models/whisper-large-v3-turbo-Q8_0.gguf";
         assert_eq!(
             lines,
             vec![
                 json!({
                     "event": "launch",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "/x/models",
-                    "target": "/x/models/ggml-large-v3-turbo.bin",
+                    "target": target,
                     "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
+                    "model": "whisper-large-v3-turbo",
                     "configured": "/x/models",
-                    "target": "/x/models/ggml-large-v3-turbo.bin",
-                    "partial": "/x/models/ggml-large-v3-turbo.bin.part.1",
+                    "target": target,
+                    "partial": format!("{target}.part.1"),
                     "outcome": "downloaded",
                     "error": null
                 }),
@@ -983,14 +1018,16 @@ mod tests {
     #[test]
     fn the_model_log_records_an_already_installed_model() {
         let w = World::default();
+        w.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
         let p = w.ports();
         let _d = Dictation::launch(&p);
         assert_eq!(
             model_log(&w),
             vec![json!({
                 "event": "launch",
+                "model": "parakeet-tdt-0.6b-v3",
                 "configured": "",
-                "target": "models/ggml-large-v3-turbo.bin",
+                "target": "models/parakeet-tdt-0.6b-v3-Q8_0.gguf",
                 "partial": null,
                 "outcome": "already_installed"
             })],
@@ -1001,7 +1038,8 @@ mod tests {
     #[test]
     fn fetch_to_promotes_verified_bytes_to_explicit_targets_independently() {
         let w = World::default();
-        w.files.write(MODEL, b"legacy-bin").unwrap();
+        let legacy_bin = "models/ggml-large-v3-turbo.bin";
+        w.files.write(legacy_bin, b"legacy-bin").unwrap();
 
         let parakeet_target = model_path_for(&w.files, SpeechModel::ParakeetTdt06bV3);
         let competing_part = format!("{parakeet_target}.part.1");
@@ -1043,7 +1081,7 @@ mod tests {
             "own reserved Parakeet partial was promoted away"
         );
         assert_eq!(
-            file(&w, MODEL).as_deref(),
+            file(&w, legacy_bin).as_deref(),
             Some(b"legacy-bin".as_slice()),
             "legacy model untouched"
         );
@@ -1177,7 +1215,7 @@ mod tests {
         let blocks: Vec<&[u8]> = body.chunks(1).collect();
         let w = World::default();
         *w.downloader.blocks.borrow_mut() = blocks.iter().map(|b| b.to_vec()).collect();
-        let target = "models/whisper-large-v3-turbo-F16.gguf";
+        let target = DEFAULT_WHISPER;
         let reported = RefCell::new(Vec::new());
         assert_eq!(
             fetch_to(target, &source(&blocks), &w.files, &w.downloader, &|b| {
@@ -1277,11 +1315,14 @@ mod tests {
     }
 
     #[test]
-    fn running_download_resolves_target_once_even_if_model_folder_changes_mid_transfer() {
+    fn completion_reconciles_captured_download_after_folder_edit_and_retry_uses_new_destination() {
         let blocks: &[&[u8]] = &[b"first-half", b"second-half"];
         let body = blocks.concat();
         let w = missing(blocks);
         w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
+        let first_target = "/first/models/Qwen3-ASR-1.7B-Q8_0.gguf";
+        let second_target = "/second/models/Qwen3-ASR-1.7B-Q8_0.gguf";
+        *w.transcriber.missing.borrow_mut() = Some(first_target.to_string());
         w.files
             .write(
                 "settings.json",
@@ -1292,85 +1333,277 @@ mod tests {
         let mut d = Dictation::launch_from(source(blocks), &p);
         let starting = d.snapshot(&p);
         assert_eq!(
-            starting.requested_model,
-            Some(SpeechModel::ParakeetTdt06bV3),
-            "saved requested model is reported independently"
-        );
-        assert_eq!(
-            starting.effective_model,
-            SpeechModel::Qwen3Asr17b,
-            "active transcriber identity is reported independently"
+            (starting.requested_model, starting.effective_model),
+            (
+                Some(SpeechModel::ParakeetTdt06bV3),
+                SpeechModel::Qwen3Asr17b
+            ),
+            "saved requested and active effective models are reported independently"
         );
         assert_eq!(
             starting.download,
             Some(Download {
-                model: SpeechModel::WhisperLargeV3Turbo,
+                model: SpeechModel::Qwen3Asr17b,
                 received_bytes: 0,
                 total_bytes: u64::try_from(body.len()).unwrap(),
             }),
-            "legacy download reports WhisperLargeV3Turbo independently"
+            "download reports the captured active catalog model"
         );
 
         let job = w.queue.jobs.borrow_mut().remove(0);
-        // Mutate settings.json's model_folder while the download streams.
+        // Folder edit persists mid-transfer; runtime now points at /second/models.
         let outcome = job.run(&p, &|_received| {
             w.files
                 .write(
                     "settings.json",
-                    br#"{"model_folder":"/second/models","speech_model":"qwen3-asr-1.7b"}"#,
+                    br#"{"model_folder":"/second/models","speech_model":"parakeet-tdt-0.6b-v3"}"#,
                 )
                 .unwrap();
+            *w.transcriber.missing.borrow_mut() = Some(second_target.to_string());
         });
-        let _after = d.complete(outcome, &p);
+        assert_eq!(
+            outcome.promoted_download(),
+            Some((SpeechModel::Qwen3Asr17b, first_target)),
+            "promoted outcome identifies the captured model and old path"
+        );
+        let after = d.complete(outcome, &p);
 
         assert_eq!(
-            file(&w, "/first/models/ggml-large-v3-turbo.bin").as_deref(),
+            file(&w, first_target).as_deref(),
             Some(body.as_slice()),
-            "download promoted into the original resolved folder"
+            "verified bytes stay promoted at the original resolved folder"
         );
         assert!(
-            partials_for(&w, "/first/models/ggml-large-v3-turbo.bin").is_empty(),
-            "original reserved partial file promoted away"
+            partials_for(&w, first_target).is_empty(),
+            "original reserved partial promoted away"
         );
         assert_eq!(
-            file(&w, "/second/models/ggml-large-v3-turbo.bin"),
-            None,
-            "later model_folder is untouched"
+            (file(&w, second_target), after.download, after.model_error),
+            (None, None, Some(model_missing(second_target))),
+            "new folder is untouched, stale progress clears, and new target stays missing"
+        );
+        assert!(
+            w.queue.jobs.borrow().is_empty(),
+            "stale successful completion never queues Warm for the new target"
         );
         assert_eq!(
             model_log(&w).last(),
             Some(&json!({
                 "event": "download",
+                "model": "qwen3-asr-1.7b",
                 "configured": "/first/models",
-                "target": "/first/models/ggml-large-v3-turbo.bin",
-                "partial": "/first/models/ggml-large-v3-turbo.bin.part.1",
+                "target": first_target,
+                "partial": format!("{first_target}.part.1"),
                 "outcome": "downloaded",
                 "error": null
             })),
-            "DownloadLine logs the exact target and reserved partial actually fetched"
+            "DownloadLine logs the exact captured model, target and reserved partial"
+        );
+
+        // Retry resolves the new destination and warms once promoted there.
+        let retry_snap = d.apply(Action::DownloadModel, "", &p).unwrap();
+        assert_eq!(retry_snap.download, starting.download, "retry uses model");
+        let retry_job = w.queue.jobs.borrow_mut().remove(0);
+        let retry_outcome = w.run(&retry_job);
+        assert_eq!(
+            file(&w, second_target).as_deref(),
+            Some(body.as_slice()),
+            "retry promoted"
+        );
+        *w.transcriber.missing.borrow_mut() = None;
+        let finished = d.complete(retry_outcome, &p);
+        assert_eq!(
+            (
+                finished.download,
+                finished.model_error,
+                w.queue.jobs.borrow().len()
+            ),
+            (None, None, 1),
+            "current-target retry completes cleanly and queues Warm once"
         );
     }
 
     #[test]
-    fn fetch_wrapper_targets_legacy_store_model_path() {
-        let blocks: &[&[u8]] = &[b"legacy-bin"];
+    fn stale_download_failure_after_folder_edit_never_sets_new_target_model_error() {
+        let blocks: &[&[u8]] = &[b"first-half", b"second-half"];
         let w = missing(blocks);
+        w.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
+        let first_target = "/first/models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+        let second_target = "/second/models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+        *w.transcriber.missing.borrow_mut() = Some(first_target.to_string());
         w.files
-            .write("settings.json", br#"{"model_folder":"/legacy/models"}"#)
+            .write("settings.json", br#"{"model_folder":"/first/models"}"#)
             .unwrap();
-        let reported = RefCell::new(Vec::new());
+        *w.downloader.error.borrow_mut() = Some("connection dropped".to_string());
+
+        let p = w.ports();
+        let mut d = Dictation::launch_from(source(blocks), &p);
+        let job = w.queue.jobs.borrow_mut().remove(0);
+
+        // Folder changes before the old download fails.
+        w.files
+            .write("settings.json", br#"{"model_folder":"/second/models"}"#)
+            .unwrap();
+        *w.transcriber.missing.borrow_mut() = Some(second_target.to_string());
+        let outcome = w.run(&job);
         assert_eq!(
-            fetch(&source(blocks), &w.files, &w.downloader, &|b| {
-                reported.borrow_mut().push(b);
+            outcome.promoted_download(),
+            None,
+            "failed download is not a promotion"
+        );
+        let after = d.complete(outcome, &p);
+        assert_eq!(after.download, None, "progress cleared");
+        assert_eq!(
+            after.model_error,
+            Some(model_missing(second_target)),
+            "stale failure never sets the new target's download error"
+        );
+        assert!(w.queue.jobs.borrow().is_empty(), "no Warm queued");
+
+        // A failure recorded on the current folder also stops showing once the
+        // folder is later changed.
+        *w.downloader.error.borrow_mut() = Some("timeout".to_string());
+        let _retry = d.apply(Action::DownloadModel, "", &p).unwrap();
+        let second_job = w.queue.jobs.borrow_mut().remove(0);
+        let failed = d.complete(w.run(&second_job), &p);
+        assert_eq!(
+            failed.model_error,
+            Some(download_failed("timeout")),
+            "current-target failure reports download_failed"
+        );
+        let third_target = "/third/models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+        w.files
+            .write("settings.json", br#"{"model_folder":"/third/models"}"#)
+            .unwrap();
+        *w.transcriber.missing.borrow_mut() = Some(third_target.to_string());
+        assert_eq!(
+            d.snapshot(&p).model_error,
+            Some(model_missing(third_target)),
+            "stale recorded failure is ignored once the folder moves on"
+        );
+        assert_eq!(
+            d.ensure_model_installed(&p),
+            Err(DictationError::ModelMissing(model_missing(third_target))),
+            "ensure_model_installed also ignores stale failure"
+        );
+    }
+
+    #[test]
+    fn full_receipt_wrong_digest_clears_progress_preserves_artifact_and_never_warms() {
+        let quarter_body = [b'z'; 200];
+        let quarters: Vec<&[u8]> = quarter_body.chunks(50).collect();
+        let wrong_hash = Source {
+            sha256: "e".repeat(64),
+            ..source(&quarters)
+        };
+        let w = missing(&quarters);
+        w.files.write(DEFAULT_WHISPER, b"prior-verified").unwrap();
+        let p = w.ports();
+        let shared = Mutex::new(Dictation::launch_from(wrong_hash, &p));
+        let job = w.queue.jobs.borrow_mut().remove(0);
+        let reports = RefCell::new(Vec::new());
+        work(&shared, &job, &p, &|s| reports.borrow_mut().push(s));
+        let seen_received: Vec<Option<u64>> = reports
+            .borrow()
+            .iter()
+            .map(|s| s.download.map(|dl| dl.received_bytes))
+            .collect();
+        assert_eq!(
+            seen_received,
+            [Some(50), Some(100), Some(150), Some(200), None],
+            "reached 100% receipt then cleared progress on verification failure"
+        );
+        let final_snap = reports.borrow().last().unwrap().clone();
+        assert_eq!(
+            final_snap.model_error,
+            Some(download_failed("its checksum does not match")),
+            "verification error surfaced"
+        );
+        assert_eq!(
+            file(&w, DEFAULT_WHISPER).as_deref(),
+            Some(b"prior-verified".as_slice()),
+            "prior verified final artifact preserved"
+        );
+        assert!(
+            w.queue.jobs.borrow().is_empty(),
+            "verification failure never queues Warm"
+        );
+    }
+
+    #[test]
+    fn retarget_speech_model_updates_identity_source_and_lifecycle_work() {
+        let blocks: &[&[u8]] = &[b"parakeet-bytes"];
+        let w = World::default();
+        let p = w.ports();
+        let mut d = Dictation::launch_from(source(blocks), &p);
+        let _initial_warm = w.queue.jobs.borrow_mut().drain(..).collect::<Vec<_>>();
+        assert_eq!(d.requested_model(), None, "initially Automatic");
+
+        // Eager installed retarget updates requested_model and queues Warm.
+        w.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
+        let src1 = Source {
+            url: "https://mirror.example.test/parakeet.gguf".to_string(),
+            ..source(blocks)
+        };
+        let s1 = d.retarget_speech_model(Some(SpeechModel::ParakeetTdt06bV3), src1, &p);
+        assert_eq!(
+            (d.requested_model(), s1.requested_model, s1.effective_model),
+            (
+                Some(SpeechModel::ParakeetTdt06bV3),
+                Some(SpeechModel::ParakeetTdt06bV3),
+                SpeechModel::ParakeetTdt06bV3,
+            ),
+            "retarget updated requested and effective models"
+        );
+        let warm_jobs: Vec<_> = w.queue.jobs.borrow_mut().drain(..).collect();
+        assert_eq!(warm_jobs.len(), 1, "Eager installed retarget queues Warm");
+        assert!(warm_jobs[0].uses_speech_model(), "queued job is Warm");
+
+        // Eager missing retarget queues a download for the new model and source.
+        w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
+        *w.transcriber.missing.borrow_mut() = Some("models/Qwen3-ASR-1.7B-Q8_0.gguf".to_string());
+        let src2 = Source {
+            url: "https://mirror.example.test/qwen.gguf".to_string(),
+            ..source(blocks)
+        };
+        let s2 = d.retarget_speech_model(Some(SpeechModel::Qwen3Asr17b), src2.clone(), &p);
+        assert_eq!(
+            s2.download,
+            Some(Download {
+                model: SpeechModel::Qwen3Asr17b,
+                received_bytes: 0,
+                total_bytes: src2.bytes,
             }),
-            Ok(()),
-            "fetch wrapper succeeds"
+            "Eager missing retarget starts download for new model"
         );
+        let dl_job = w.queue.jobs.borrow_mut().remove(0);
+        let _outcome = w.run(&dl_job);
         assert_eq!(
-            file(&w, "/legacy/models/ggml-large-v3-turbo.bin").as_deref(),
-            Some(b"legacy-bin".as_slice()),
-            "fetch wrapper writes to store::model_path"
+            *w.downloader.urls.borrow(),
+            ["https://mirror.example.test/qwen.gguf"],
+            "download uses the updated source URL"
         );
-        assert_eq!(*reported.borrow(), [10], "fetch wrapper forwards progress");
+
+        // Managed retarget stays cold and clears stale failure.
+        let mw = missing(blocks);
+        *mw.downloader.error.borrow_mut() = Some("offline".to_string());
+        let mp = mw.ports();
+        let mut md = Dictation::launch_managed_from(source(blocks), &mp);
+        let _start = md.apply(Action::DownloadModel, "", &mp).unwrap();
+        let fail_job = mw.queue.jobs.borrow_mut().remove(0);
+        let _failed = md.complete(mw.run(&fail_job), &mp);
+        mw.transcriber.model.set(SpeechModel::ParakeetTdt06bV3);
+        let new_path = "models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
+        *mw.transcriber.missing.borrow_mut() = Some(new_path.to_string());
+        let ms = md.retarget_speech_model(Some(SpeechModel::ParakeetTdt06bV3), src2, &mp);
+        assert_eq!(
+            (ms.download, ms.model_error),
+            (None, Some(model_missing(new_path))),
+            "Managed retarget stays cold and clears stale failure"
+        );
+        assert!(
+            mw.queue.jobs.borrow().is_empty(),
+            "Managed retarget queues no download or warm"
+        );
     }
 }

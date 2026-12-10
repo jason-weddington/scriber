@@ -2444,8 +2444,9 @@ test('enforces Done clipboard association rules, feedback projection, early/late
       await transcribingReplied;
       await doneClick;
 
-      // Second authenticated client submits speechModel change while Client 1 is transcribing.
-      const peerSettingsAck = new Promise<Record<string, unknown>>((resolveAck) => {
+      // Second authenticated client submits speechModel change while Client 1 is transcribing:
+      // refused before saving or broadcasting, leaving revision and settings untouched.
+      const peerSettingsBusyAck = new Promise<Record<string, unknown>>((resolveAck) => {
         peer.on('message', (raw: unknown) => {
           const msg = JSON.parse(String(raw)) as Record<string, unknown>;
           if (msg.id === 901) resolveAck(msg);
@@ -2458,16 +2459,16 @@ test('enforces Done clipboard association rules, feedback projection, early/late
           args: { settings: { ...makeDefaultSettings(), speechModel: 'parakeet-tdt-0.6b-v3' } },
         }),
       );
-      const ack = await peerSettingsAck;
-      expect((ack.ok as Settings).speechModel).toBe('parakeet-tdt-0.6b-v3');
-      // Stand-in advanced revision to 152 with requestedModel: 'parakeet-tdt-0.6b-v3' and broadcast dictation-changed.
-      expect(server.getSnapshot().revision).toBe(152);
-      expect(server.getSnapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+      const busyAck = await peerSettingsBusyAck;
+      expect(busyAck.err).toBe('The speech model is busy.');
+      expect(server.getSnapshot().revision).toBe(151);
+      expect(server.getSnapshot().requestedModel).toBeNull();
+      expect(server.getSnapshot().effectiveModel).toBe('whisper-large-v3-turbo');
 
-      // Finish transcription at revision 153.
+      // Finish transcription at revision 152 while clipboard provenance remains intact.
       const finAfterPref: Snapshot = {
         ...server.getSnapshot(),
-        revision: 153,
+        revision: 152,
         phase: 'finished',
         pending: 0,
         text: 'Cross-client speech preference text.',
@@ -2480,6 +2481,26 @@ test('enforces Done clipboard association rules, feedback projection, early/late
 
       await expect(page.locator('#transcript')).toHaveValue('Cross-client speech preference text.');
       await expect(status(page)).toHaveText('Copied to the clipboard.');
+
+      // Once finished (idle for speech-model switches), the same settings_set succeeds and advances revision.
+      const peerSettingsIdleAck = new Promise<Record<string, unknown>>((resolveAck) => {
+        peer.on('message', (raw: unknown) => {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (msg.id === 902) resolveAck(msg);
+        });
+      });
+      peer.send(
+        JSON.stringify({
+          id: 902,
+          call: 'settings_set',
+          args: { settings: { ...makeDefaultSettings(), speechModel: 'parakeet-tdt-0.6b-v3' } },
+        }),
+      );
+      const idleAck = await peerSettingsIdleAck;
+      expect((idleAck.ok as Settings).speechModel).toBe('parakeet-tdt-0.6b-v3');
+      expect(server.getSnapshot().revision).toBe(153);
+      expect(server.getSnapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+      expect(server.getSnapshot().effectiveModel).toBe('parakeet-tdt-0.6b-v3');
     } finally {
       peer.close();
     }

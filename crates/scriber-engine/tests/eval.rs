@@ -18,7 +18,6 @@ mod tests {
     use scriber_core::speech::SpeechModel;
     use scriber_core::transcript::trim_trailing_silence;
     use scriber_core::vocabulary;
-    use scriber_engine::AFCONVERT;
     use scriber_engine::eval::{
         AudioFormat, CliAction, CliArgs, DatasetManifest, DecoderPlan, EvalCase, EvalEffects,
         EvalError, EvalOutput, FFMPEG, Platform, PredictionRow, RunMeta, Split, USAGE,
@@ -29,6 +28,7 @@ mod tests {
         verify_file_sha256,
     };
     use scriber_engine::extract::write_f32_wav;
+    use scriber_engine::{AFCONVERT, DeviceBackend, DeviceSelection};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -356,7 +356,7 @@ mod tests {
                 "--variant",
                 "q8_0",
                 "--gpu-device",
-                "0",
+                "metal@0000:0A:1F.7",
                 "--silero-model",
                 "models/silero.bin",
                 "--no-warmup",
@@ -372,7 +372,10 @@ mod tests {
                     split: Some(Split::Calibration),
                     model_id: Some(expected_model),
                     variant: Some("q8_0".to_string()),
-                    gpu_device: Some(0),
+                    gpu_device: Some(DeviceSelection {
+                        backend: DeviceBackend::Metal,
+                        device_id: "0000:0a:1f.7".to_string(),
+                    }),
                     silero_model: Some(PathBuf::from("models/silero.bin")),
                     no_warmup: true,
                 }),
@@ -384,30 +387,33 @@ mod tests {
             "--dataset",
             "dir/v1.json",
             "--model",
-            "m.bin",
+            "m.gguf",
             "--out",
             "out",
             "--split",
             "holdout",
             "--gpu-device",
-            "2",
+            "vulkan@0000:01:00.0",
         ])
-        .expect("holdout and positive gpu-device must parse");
+        .expect("holdout and vulkan PCI gpu-device must parse");
         assert_eq!(
             holdout,
             CliAction::Run(CliArgs {
                 dataset: PathBuf::from("dir/v1.json"),
                 dataset_root: PathBuf::from("dir"),
-                model: PathBuf::from("m.bin"),
+                model: PathBuf::from("m.gguf"),
                 out: PathBuf::from("out"),
                 split: Some(Split::Holdout),
                 model_id: None,
                 variant: None,
-                gpu_device: Some(2),
+                gpu_device: Some(DeviceSelection {
+                    backend: DeviceBackend::Vulkan,
+                    device_id: "0000:01:00.0".to_string(),
+                }),
                 silero_model: None,
                 no_warmup: false,
             }),
-            "CLI with holdout split and gpu-device 2 must parse"
+            "CLI with holdout split and vulkan PCI gpu-device must parse"
         );
     }
 
@@ -467,9 +473,19 @@ mod tests {
         }
     }
 
+    fn assert_cli_rejected(cases: &[(&str, &[&str])]) {
+        for (label, args) in cases {
+            let err = parse_cli(args).expect_err(label);
+            assert!(
+                matches!(err, EvalError::Cli(ref msg) if !msg.is_empty()),
+                "{label}: expected non-empty EvalError::Cli, got {err:?}"
+            );
+        }
+    }
+
     #[test]
-    fn cli_rejects_unknown_flags_unsupported_splits_models_and_gpu_indices() {
-        let cases: [(&str, &[&str]); 8] = [
+    fn cli_rejects_unknown_flags_unsupported_splits_and_models() {
+        assert_cli_rejected(&[
             (
                 "unknown flag",
                 &["--dataset", "d", "--model", "m", "--out", "o", "--bogus"],
@@ -517,53 +533,34 @@ mod tests {
                     "whisper-tiny",
                 ],
             ),
-            (
-                "negative gpu-device -1",
-                &[
-                    "--dataset",
-                    "d",
-                    "--model",
-                    "m",
-                    "--out",
-                    "o",
-                    "--gpu-device",
-                    "-1",
-                ],
-            ),
-            (
-                "non-numeric gpu-device",
-                &[
-                    "--dataset",
-                    "d",
-                    "--model",
-                    "m",
-                    "--out",
-                    "o",
-                    "--gpu-device",
-                    "gpu0",
-                ],
-            ),
-            (
-                "overflow gpu-device",
-                &[
-                    "--dataset",
-                    "d",
-                    "--model",
-                    "m",
-                    "--out",
-                    "o",
-                    "--gpu-device",
-                    "99999999999999",
-                ],
-            ),
-        ];
+        ]);
+    }
 
-        for (label, args) in cases {
-            let err = parse_cli(args).expect_err(label);
-            assert!(
-                matches!(err, EvalError::Cli(ref msg) if !msg.is_empty()),
-                "{label}: expected non-empty EvalError::Cli, got {err:?}"
-            );
+    #[test]
+    fn cli_rejects_stale_numeric_and_invalid_gpu_selectors() {
+        for (label, value) in [
+            ("legacy numeric gpu-device 0", "0"),
+            ("negative gpu-device -1", "-1"),
+            ("unknown backend cuda", "cuda@0000:01:00.0"),
+            ("uppercase backend METAL", "METAL@0000:01:00.0"),
+            ("malformed BDF missing function", "vulkan@0000:01:00"),
+            ("out-of-range PCI device 20", "vulkan@0000:01:20.0"),
+            ("out-of-range PCI function 8", "vulkan@0000:01:00.8"),
+            ("non-hex BDF", "metal@000g:01:00.0"),
+        ] {
+            assert_cli_rejected(&[(
+                label,
+                &[
+                    "--dataset",
+                    "d",
+                    "--model",
+                    "m",
+                    "--out",
+                    "o",
+                    "--gpu-device",
+                    value,
+                ],
+            )]);
         }
     }
 
@@ -1988,6 +1985,99 @@ mod tests {
         assert!(
             matches!(resolve_provenance(None, None, None), Err(EvalError::Io(_))),
             "missing commit must fail with EvalError::Io"
+        );
+    }
+
+    #[test]
+    fn run_eval_distinguishes_disabled_empty_nonempty_and_failed_vad() {
+        let (_dir, root, out) = temp_workspace();
+        for name in ["disabled.wav", "empty.wav", "nonempty.wav", "failed.wav"] {
+            fs::write(root.join(name), encode_wav(&voiced_samples(16_000)))
+                .expect("write synthetic wav");
+        }
+        let dataset = DatasetManifest {
+            version: "v1".to_string(),
+            cases: vec![
+                make_case("vad-disabled", "disabled.wav", "calibration"),
+                make_case("vad-empty", "empty.wav", "calibration"),
+                make_case("vad-nonempty", "nonempty.wav", "calibration"),
+                make_case("vad-failed", "failed.wav", "calibration"),
+            ],
+        };
+        let transcriber = FakeTranscriber::new(
+            SpeechModel::WhisperLargeV3Turbo,
+            vec![
+                Ok(Transcription::Timed(vec![Phrase {
+                    text: "One.".to_string(),
+                    start: 0,
+                    end: 16_000,
+                }])),
+                Ok(Transcription::Timed(vec![Phrase {
+                    text: "Two.".to_string(),
+                    start: 0,
+                    end: 16_000,
+                }])),
+                Ok(Transcription::Timed(vec![Phrase {
+                    text: "Three.".to_string(),
+                    start: 0,
+                    end: 16_000,
+                }])),
+            ],
+        );
+        let mut effects = FakeEffects::new(vec![
+            Ok(voiced_samples(16_000)),
+            Ok(voiced_samples(16_000)),
+            Ok(voiced_samples(16_000)),
+            Ok(voiced_samples(16_000)),
+        ])
+        .with_vad(vec![
+            Ok(None),
+            Ok(Some(vec![])),
+            Ok(Some(vec![(0.25, 0.75)])),
+            Err(EvalError::Runtime(
+                "could not run VAD: bad frame".to_string(),
+            )),
+        ]);
+        let meta = base_meta(&root, &out);
+        let output =
+            run_eval(&dataset, &meta, &transcriber, &mut effects).expect("run_eval succeeds");
+        let rows: Vec<Value> = format_predictions_jsonl(&output.predictions)
+            .expect("format jsonl")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json row"))
+            .collect();
+        assert_eq!(rows.len(), 4, "four prediction rows");
+        assert_eq!(rows[0]["vad_spans"], Value::Null, "disabled VAD -> null");
+        assert_eq!(rows[0]["error"], Value::Null, "disabled VAD -> ok");
+        assert_eq!(rows[1]["vad_spans"], json!([]), "requested-empty VAD -> []");
+        assert_eq!(rows[1]["error"], Value::Null, "requested-empty VAD -> ok");
+        assert_eq!(
+            rows[2]["vad_spans"],
+            json!([[0.25, 0.75]]),
+            "requested-nonempty VAD -> exact seconds pairs"
+        );
+        assert_eq!(
+            rows[2]["error"],
+            Value::Null,
+            "requested-nonempty VAD -> ok"
+        );
+        assert_eq!(
+            rows[3]["vad_spans"],
+            Value::Null,
+            "failed VAD -> null spans"
+        );
+        assert_eq!(
+            rows[3]["error"],
+            json!("could not run VAD: bad frame"),
+            "failed VAD records error message"
+        );
+        assert_eq!(output.manifest.cases_total, 4, "total 4 cases");
+        assert_eq!(output.manifest.cases_ok, 3, "3 ok cases");
+        assert_eq!(output.manifest.cases_error, 1, "1 failed VAD case");
+        assert_eq!(
+            output.manifest.exit_code(),
+            2,
+            "failed VAD produces exit code 2"
         );
     }
 }

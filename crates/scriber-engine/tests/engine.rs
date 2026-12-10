@@ -5,6 +5,7 @@ mod common;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
@@ -16,11 +17,12 @@ mod tests {
     use scriber_core::dictation::{DOWNLOADING, download_failed, model_missing};
     use scriber_core::ports::Lexicon as _;
     use scriber_engine::{
-        Action, Clipboard, DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL, DictationError, Download,
-        Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
+        Action, CatalogTestEnv, Clipboard, ComputeDevice, ComputeDeviceType, DEFAULT_OLLAMA_URL,
+        DEFAULT_SUMMARY_MODEL, DeviceSelection, DictationError, Download, Engine, EngineConfig,
+        EngineError, Event, InputDevices, LexiconSource, LibraryEntry, ModelInstallState,
         ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
         OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
-        SpeechModel, StreamRecorder, VocabularyOrder, WordList, level_sink,
+        SpeechModel, SpeechModelsInfo, StreamRecorder, VocabularyOrder, WordList, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -56,22 +58,37 @@ mod tests {
         assert_send_sync::<Engine>();
     }
 
+    fn unchecked_install_map() -> BTreeMap<SpeechModel, ModelInstallState> {
+        SpeechModel::ALL
+            .into_iter()
+            .map(|m| (m, ModelInstallState::Unchecked))
+            .collect()
+    }
+
     #[test]
-    fn the_default_model_is_the_pinned_download() {
+    fn the_default_model_is_the_pinned_catalog() {
         assert_eq!(
             ModelSource::default(),
-            ModelSource::Download(Source::default()),
-            "large-v3-turbo from Hugging Face"
+            ModelSource::Catalog,
+            "default model source is Catalog"
         );
         let c = EngineConfig::new("/data");
         assert_eq!(
-            (c.data_dir, c.model, c.clipboard.is_none()),
+            (
+                c.data_dir,
+                c.model,
+                c.catalog_mirrors.is_empty(),
+                c.device_selection,
+                c.clipboard.is_none(),
+            ),
             (
                 Path::new("/data").to_path_buf(),
-                ModelSource::default(),
-                true
+                ModelSource::Catalog,
+                true,
+                None,
+                true,
             ),
-            "the default model and no clipboard"
+            "default config uses Catalog, empty mirrors, default device and no clipboard"
         );
     }
 
@@ -265,21 +282,21 @@ mod tests {
     fn downloading(dir: &TempDir) -> (Fakes, EngineConfig) {
         let fakes = Fakes {
             transcriber: FakeTranscriber {
-                model: Some(dir.path().join("models/ggml-large-v3-turbo.bin")),
+                model: Some(dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf")),
                 ..FakeTranscriber::default()
             },
             downloader: FakeDownloader {
                 body: b"abcd".to_vec(),
                 ..FakeDownloader::default()
             },
+            source: Some(Source {
+                url: "fake://model".into(),
+                bytes: 4,
+                sha256: ABCD.into(),
+            }),
             ..Fakes::default()
         };
-        let mut c = config(dir);
-        c.model = ModelSource::Download(Source {
-            url: "fake://model".into(),
-            bytes: 4,
-            sha256: ABCD.into(),
-        });
+        let c = config(dir);
         (fakes, c)
     }
 
@@ -306,6 +323,9 @@ mod tests {
         assert_eq!(
             status,
             ModelStatus {
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
+                catalog_install_state: unchecked_install_map(),
                 missing_path: None,
                 loaded: true,
                 can_download: true,
@@ -314,7 +334,7 @@ mod tests {
         );
         assert!(status.is_installed(), "installed helper matches");
         assert_eq!(
-            std::fs::read(dir.path().join("models/ggml-large-v3-turbo.bin")).unwrap(),
+            std::fs::read(dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf")).unwrap(),
             b"abcd",
             "the verified model"
         );
@@ -352,7 +372,10 @@ mod tests {
             ..FakeTranscriber::default()
         });
         let mut c = config(&dir);
-        c.model = ModelSource::Local(absent.clone());
+        c.model = ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: absent.clone(),
+        };
         let (engine, _rx) = fakes.open(c);
         let missing = format!("The speech model is missing from {}.", absent.display());
         assert_eq!(engine.state().model_error, Some(missing.clone()), "missing");
@@ -489,7 +512,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let absent = dir.path().join("absent.bin");
         let mut c = config(&dir);
-        c.model = ModelSource::Local(absent.clone());
+        c.model = ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: absent.clone(),
+        };
         let engine = Engine::open(c, Arc::new(|_| {}));
         let s = engine.state();
         assert_eq!(
@@ -514,11 +540,11 @@ mod tests {
             .unwrap()
             .port();
         let mut c = config(&dir);
-        c.model = ModelSource::Download(Source {
-            url: format!("http://127.0.0.1:{port}/m"),
-            bytes: 4,
-            sha256: ABCD.into(),
-        });
+        c.model = ModelSource::Catalog;
+        let _prev = c.catalog_mirrors.insert(
+            SpeechModel::WhisperLargeV3Turbo,
+            format!("http://127.0.0.1:{port}/m"),
+        );
         let (tx, rx) = mpsc::channel();
         let _engine = Engine::open(c, events(Mutex::new(tx)));
         let failed = until(&rx, |s| s.model_error.is_some()).unwrap();
@@ -2253,6 +2279,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::default();
         let (engine, rx) = fakes.open(config(&dir));
+        reaches(&fakes.transcriber.warms, 1);
+        let _warmed = until(&rx, |_| true).unwrap();
         let before = engine.state();
         std::fs::create_dir_all(dir.path().join("settings.json")).unwrap();
         let saved = engine.set_settings(Settings {
@@ -3699,7 +3727,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (tx, rx) = mpsc::channel();
         let mut c = config(&dir);
-        c.model = ModelSource::Local(dir.path().join("absent.bin"));
+        c.model = ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: dir.path().join("absent.gguf"),
+        };
         let stream = StreamRecorder::new();
         c.recorder = Some(stream.clone());
         let _engine = Engine::open(c, events(Mutex::new(tx)));
@@ -4410,10 +4441,13 @@ mod tests {
     #[test]
     fn native_open_managed_local_stays_cold_for_missing_and_present_files() {
         let local_dir = TempDir::new().unwrap();
-        let local_file = local_dir.path().join("local-model.bin");
+        let local_file = local_dir.path().join("local-model.gguf");
         let engine_missing = Engine::open(
             EngineConfig {
-                model: ModelSource::Local(local_file.clone()),
+                model: ModelSource::Local {
+                    model: SpeechModel::ParakeetTdt06bV3,
+                    path: local_file.clone(),
+                },
                 ..managed_config(&local_dir)
             },
             Arc::new(|_| {}),
@@ -4422,13 +4456,21 @@ mod tests {
         assert_eq!(
             st,
             ModelStatus {
+                requested_model: None,
+                effective_model: SpeechModel::ParakeetTdt06bV3,
+                catalog_install_state: unchecked_install_map(),
                 missing_path: Some(local_file.display().to_string()),
                 loaded: false,
                 can_download: false,
             },
-            "managed local missing reports raw path and cannot download"
+            "managed local missing reports authoritative model and raw path and cannot download"
         );
         assert!(!st.is_installed(), "not installed");
+        assert_eq!(
+            st.speech_models_info(),
+            SpeechModelsInfo::new([]),
+            "unchecked local state reports zero verified catalog installs"
+        );
         assert_eq!(
             engine_missing.download_model(),
             Err(EngineError::Refused(DictationError::LocalModel)),
@@ -4443,10 +4485,13 @@ mod tests {
         );
         let _r1 = engine_missing.shutdown();
 
-        std::fs::write(&local_file, b"not-a-real-ggml").unwrap();
+        std::fs::write(&local_file, b"not-a-real-gguf").unwrap();
         let engine_present = Engine::open(
             EngineConfig {
-                model: ModelSource::Local(local_file.clone()),
+                model: ModelSource::Local {
+                    model: SpeechModel::ParakeetTdt06bV3,
+                    path: local_file.clone(),
+                },
                 ..managed_config(&local_dir)
             },
             Arc::new(|_| {}),
@@ -4455,6 +4500,9 @@ mod tests {
         assert_eq!(
             st_present,
             ModelStatus {
+                requested_model: None,
+                effective_model: SpeechModel::ParakeetTdt06bV3,
+                catalog_install_state: unchecked_install_map(),
                 missing_path: None,
                 loaded: false,
                 can_download: false,
@@ -4507,18 +4555,17 @@ mod tests {
     }
 
     #[test]
-    fn native_open_managed_download_stays_cold_and_downloads_explicitly_over_local_http() {
+    fn native_open_managed_download_stays_cold_and_enforces_catalog_mirror_verification() {
         let dl_dir = TempDir::new().unwrap();
         let (port, hits, stop_probe, probe) = spawn_http_model_probe();
-        let src = Source {
-            url: format!("http://127.0.0.1:{port}/model.bin"),
-            bytes: 4,
-            sha256: ABCD.into(),
-        };
+        let mirror_url = format!("http://127.0.0.1:{port}/whisper-large-v3-turbo-Q8_0.gguf");
+        let mut mirrors = BTreeMap::new();
+        let _prev = mirrors.insert(SpeechModel::WhisperLargeV3Turbo, mirror_url);
         let (tx, rx) = mpsc::channel();
         let engine_dl = Engine::open(
             EngineConfig {
-                model: ModelSource::Download(src.clone()),
+                model: ModelSource::Catalog,
+                catalog_mirrors: mirrors,
                 ..managed_config(&dl_dir)
             },
             events(Mutex::new(tx)),
@@ -4527,17 +4574,26 @@ mod tests {
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
-            "managed download open never hits HTTP automatically"
+            "managed catalog open never hits HTTP automatically"
         );
-        let expected_path = dl_dir.path().join("models/ggml-large-v3-turbo.bin");
+        let expected_path = dl_dir
+            .path()
+            .join("models/whisper-large-v3-turbo-Q8_0.gguf");
+        let mut missing_map = BTreeMap::new();
+        for m in SpeechModel::ALL {
+            let _prev_state = missing_map.insert(m, ModelInstallState::Missing);
+        }
         assert_eq!(
             engine_dl.model_status(),
             ModelStatus {
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
+                catalog_install_state: missing_map,
                 missing_path: Some(expected_path.display().to_string()),
                 loaded: false,
                 can_download: true,
             },
-            "missing download-capable model reported before download"
+            "missing download-capable catalog model reported before download"
         );
         assert_eq!(
             engine_dl.settings().model_folder,
@@ -4545,59 +4601,27 @@ mod tests {
             "settings available immediately while cold"
         );
 
+        // Mirror overrides only URL and still enforces the pinned 886_381_728-byte catalog size.
         let _started = engine_dl.download_model().unwrap();
-        let _done = until(&rx, |s| s.download.is_none()).unwrap();
+        let failed = until(&rx, |s| s.download.is_none()).unwrap();
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
-            "explicit download_model fetched once from local HTTP probe"
+            "explicit download_model fetched once from mirror URL"
         );
-        assert_eq!(
-            std::fs::read(&expected_path).unwrap(),
-            b"abcd",
-            "model installed to disk"
+        assert!(
+            failed
+                .model_error
+                .as_deref()
+                .is_some_and(|e| e.contains("4 of 886381728 bytes")),
+            "mirror preserved pinned catalog byte length: {:?}",
+            failed.model_error
         );
-        let after_dl = engine_dl.model_status();
-        assert_eq!(
-            after_dl,
-            ModelStatus {
-                missing_path: None,
-                loaded: false,
-                can_download: true,
-            },
-            "explicit managed download stays cold and keeps can_download == true"
-        );
-        assert!(after_dl.is_installed(), "installed after download");
-        assert_eq!(
-            engine_dl.download_model(),
-            Err(EngineError::Refused(DictationError::NoDownload)),
-            "cannot re-download once installed"
+        assert!(
+            !expected_path.exists(),
+            "unverified mirror payload is never promoted"
         );
         let _r1 = engine_dl.shutdown();
-
-        let engine_reopen = Engine::open(
-            EngineConfig {
-                model: ModelSource::Download(src),
-                ..managed_config(&dl_dir)
-            },
-            Arc::new(|_| {}),
-        );
-        thread::sleep(Duration::from_millis(80));
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "reopening managed download with present file makes no HTTP request"
-        );
-        assert_eq!(
-            engine_reopen.model_status(),
-            ModelStatus {
-                missing_path: None,
-                loaded: false,
-                can_download: true,
-            },
-            "present managed download stays cold with can_download == true"
-        );
-        let _r2 = engine_reopen.shutdown();
         stop_probe.store(true, Ordering::SeqCst);
         probe.join().unwrap();
     }
@@ -4605,7 +4629,7 @@ mod tests {
     #[test]
     fn managed_record_preserves_idle_and_finished_sessions_on_readiness_refusal() {
         let dir = TempDir::new().unwrap();
-        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let model_file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         let fakes = Fakes::with(FakeTranscriber {
             model: Some(model_file.clone()),
             ..FakeTranscriber::default()
@@ -4770,28 +4794,23 @@ mod tests {
             "model_status returned from Event::State during gated decode: {seen:?}"
         );
 
-        // Changing speech_model while decode holds the context lock publishes
-        // Event::State whose callback can still call callback-safe model_status
-        // and set_ollama_cloud_key without deadlocking or waiting on decode.
-        let updated = engine
-            .set_settings(Settings {
+        // Changing speech_model while decode holds the context lock is refused
+        // with ModelBusy before saving, without changing requested_model.
+        assert_eq!(
+            engine.set_settings(Settings {
                 speech_model: "parakeet-tdt-0.6b-v3".to_string(),
                 ..engine.settings()
-            })
-            .unwrap();
-        assert_eq!(
-            updated.speech_model, "parakeet-tdt-0.6b-v3",
-            "speech_model saved while decode holds context lock"
+            }),
+            Err(EngineError::ModelBusy),
+            "changing speech_model while transcribing is refused with ModelBusy"
         );
         assert_eq!(
-            engine.state().requested_model,
-            Some(SpeechModel::ParakeetTdt06bV3),
-            "requested_model updated while decode holds context lock"
-        );
-        assert_eq!(
-            engine.state().effective_model,
-            SpeechModel::WhisperLargeV3Turbo,
-            "effective_model remains active_model while decode holds context lock"
+            (
+                engine.state().requested_model,
+                engine.state().effective_model
+            ),
+            (None, SpeechModel::WhisperLargeV3Turbo),
+            "refused change leaves requested_model and effective_model unchanged"
         );
 
         decode_gate.send(()).unwrap();
@@ -4800,13 +4819,31 @@ mod tests {
             Ok("hello world".to_string()),
             "decode finishes after unblocking"
         );
+
+        // Once idle, changing speech_model succeeds and its Event::State
+        // callback can call model_status without deadlocking.
+        let updated = engine
+            .set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            updated.speech_model, "parakeet-tdt-0.6b-v3",
+            "saved once idle"
+        );
+        assert_eq!(
+            engine.state().requested_model,
+            Some(SpeechModel::ParakeetTdt06bV3),
+            "requested_model updated once idle"
+        );
         let _r1 = engine.shutdown();
     }
 
     #[test]
     fn overlapping_load_model_shares_one_context_initialization() {
         let dir = TempDir::new().unwrap();
-        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let model_file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
         std::fs::write(&model_file, b"model").unwrap();
         let (transcriber, load_entered, load_gate) = FakeTranscriber {
@@ -4846,7 +4883,7 @@ mod tests {
     #[test]
     fn load_model_retries_backend_failure_and_detects_file_disappearing_during_warm() {
         let dir = TempDir::new().unwrap();
-        let file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"model").unwrap();
         let transcriber = FakeTranscriber {
@@ -4876,7 +4913,7 @@ mod tests {
         let _r1 = engine.shutdown();
 
         let dir2 = TempDir::new().unwrap();
-        let file2 = dir2.path().join("models/ggml-large-v3-turbo.bin");
+        let file2 = dir2.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::create_dir_all(file2.parent().unwrap()).unwrap();
         std::fs::write(&file2, b"model").unwrap();
         let (transcriber2, entered2, gate2) = FakeTranscriber {
@@ -4916,7 +4953,7 @@ mod tests {
         let (downloader, dl_gate) = fakes.downloader.clone().gated();
         fakes.downloader = downloader;
         let (engine, rx) = fakes.open(c);
-        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let model_file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
 
         let _started = engine.download_model().unwrap();
         reaches(&fakes.downloader.opens, 1);
@@ -4951,7 +4988,7 @@ mod tests {
     #[test]
     fn active_load_blocks_eligible_download_while_preserving_local_and_no_download() {
         let dir = TempDir::new().unwrap();
-        let file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"abcd").unwrap();
         let (transcriber, entered, gate) = FakeTranscriber {
@@ -4965,14 +5002,14 @@ mod tests {
                 body: b"abcd".to_vec(),
                 ..FakeDownloader::default()
             },
+            source: Some(Source {
+                url: "fake://model".into(),
+                bytes: 4,
+                sha256: ABCD.into(),
+            }),
             ..Fakes::default()
         };
-        let mut c = managed_config(&dir);
-        c.model = ModelSource::Download(Source {
-            url: "fake://model".into(),
-            bytes: 4,
-            sha256: ABCD.into(),
-        });
+        let c = managed_config(&dir);
         let (engine, _rx) = fakes.open(c);
         let loader = {
             let engine = engine.clone();
@@ -5014,7 +5051,10 @@ mod tests {
         .gated_load();
         let fakes2 = Fakes::with(transcriber2);
         let mut c2 = managed_config(&dir2);
-        c2.model = ModelSource::Local(file2);
+        c2.model = ModelSource::Local {
+            model: SpeechModel::WhisperLargeV3Turbo,
+            path: file2,
+        };
         let (engine2, _rx2) = fakes2.open(c2);
         let loader2 = {
             let engine2 = engine2.clone();
@@ -5168,7 +5208,7 @@ mod tests {
     #[test]
     fn release_reservation_gates_speech_routes_before_residency_changes() {
         let dir = TempDir::new().unwrap();
-        let model_file = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let model_file = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::create_dir_all(model_file.parent().unwrap()).unwrap();
         std::fs::write(&model_file, b"abcd").unwrap();
         let (transcriber, rel_entered, rel_gate) = FakeTranscriber {
@@ -5610,20 +5650,20 @@ mod tests {
         let paths = [
             (
                 ModelLifecycle::Eager,
-                ModelSource::Local(PathBuf::from("/model.bin")),
+                ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: PathBuf::from("/model.gguf"),
+                },
             ),
-            (
-                ModelLifecycle::Eager,
-                ModelSource::Download(Source::default()),
-            ),
-            (
-                ModelLifecycle::Managed,
-                ModelSource::Local(PathBuf::from("/model.bin")),
-            ),
+            (ModelLifecycle::Eager, ModelSource::Catalog),
             (
                 ModelLifecycle::Managed,
-                ModelSource::Download(Source::default()),
+                ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: PathBuf::from("/model.gguf"),
+                },
             ),
+            (ModelLifecycle::Managed, ModelSource::Catalog),
         ];
 
         for (lifecycle, model) in paths {
@@ -5687,20 +5727,20 @@ mod tests {
         let paths = [
             (
                 ModelLifecycle::Eager,
-                ModelSource::Local(PathBuf::from("/model.bin")),
+                ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: PathBuf::from("/model.gguf"),
+                },
             ),
-            (
-                ModelLifecycle::Eager,
-                ModelSource::Download(Source::default()),
-            ),
-            (
-                ModelLifecycle::Managed,
-                ModelSource::Local(PathBuf::from("/model.bin")),
-            ),
+            (ModelLifecycle::Eager, ModelSource::Catalog),
             (
                 ModelLifecycle::Managed,
-                ModelSource::Download(Source::default()),
+                ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: PathBuf::from("/model.gguf"),
+                },
             ),
+            (ModelLifecycle::Managed, ModelSource::Catalog),
         ];
 
         for (lifecycle, model) in paths {
@@ -5965,7 +6005,7 @@ mod tests {
             active: Some(SpeechModel::Qwen3Asr17b),
             ..FakeTranscriber::default()
         });
-        let (engine_set, _rx_set) = fakes_set.open(config(&dir_set));
+        let (engine_set, _rx_set) = fakes_set.open(managed_config(&dir_set));
         let ok_set = engine_set
             .set_settings(Settings {
                 speech_model: "parakeet-tdt-0.6b-v3".to_string(),
@@ -6046,7 +6086,7 @@ mod tests {
             "settings.json",
             br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
         );
-        let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let model_path = dir.path().join("models/Qwen3-ASR-1.7B-Q8_0.gguf");
         let mut fakes = Fakes::with(FakeTranscriber {
             model: Some(model_path),
             active: Some(SpeechModel::Qwen3Asr17b),
@@ -6058,12 +6098,13 @@ mod tests {
         }
         .gated();
         fakes.downloader = dl_gated;
+        fakes.source = Some(Source {
+            url: "https://example.test/qwen.gguf".to_string(),
+            bytes: 4,
+            sha256: ABCD.to_string(),
+        });
         let cfg = EngineConfig {
-            model: ModelSource::Download(Source {
-                url: "https://example.test/m.bin".to_string(),
-                bytes: 4,
-                sha256: ABCD.to_string(),
-            }),
+            model: ModelSource::Catalog,
             model_lifecycle: lifecycle,
             ..config(&dir)
         };
@@ -6081,8 +6122,8 @@ mod tests {
             let dl_state = state.download.expect("eager download starts at launch");
             assert_eq!(
                 dl_state.model,
-                SpeechModel::WhisperLargeV3Turbo,
-                "{label}: legacy Download.model is WhisperLargeV3Turbo"
+                SpeechModel::Qwen3Asr17b,
+                "{label}: Download.model matches the active model being fetched"
             );
             gate_tx.send(()).unwrap();
             let progress =
@@ -6096,9 +6137,9 @@ mod tests {
                 (
                     Some(SpeechModel::ParakeetTdt06bV3),
                     SpeechModel::Qwen3Asr17b,
-                    Some(SpeechModel::WhisperLargeV3Turbo)
+                    Some(SpeechModel::Qwen3Asr17b)
                 ),
-                "{label}: Event::State download progress keeps all three identities independent"
+                "{label}: Event::State download progress keeps identities coherent"
             );
             let done = until(&rx, |s| s.download.is_none()).unwrap();
             assert_eq!(
@@ -6132,14 +6173,17 @@ mod tests {
                 "settings.json",
                 br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
             );
-            let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
+            let model_path = dir.path().join("models/whisper-large-v3-turbo-Q8_0.gguf");
             let fakes = Fakes::with(FakeTranscriber {
                 model: Some(model_path.clone()),
                 active: Some(SpeechModel::Qwen3Asr17b),
                 ..FakeTranscriber::default()
             });
             let cfg = EngineConfig {
-                model: ModelSource::Local(model_path),
+                model: ModelSource::Local {
+                    model: SpeechModel::Qwen3Asr17b,
+                    path: model_path,
+                },
                 model_lifecycle: lifecycle,
                 ..config(&dir)
             };
@@ -6409,5 +6453,1588 @@ mod tests {
             (last_event.0, last_event.1),
             "final state matches last delivered Event::State"
         );
+    }
+
+    // ---- transcribe-cpp catalog cutover tests (Criteria 8-12, 14-17) --------
+
+    fn synthetic_digests(body: &[u8]) -> BTreeMap<SpeechModel, (u64, String)> {
+        let len = u64::try_from(body.len()).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        SpeechModel::ALL
+            .into_iter()
+            .map(|m| (m, (len, sha.clone())))
+            .collect()
+    }
+
+    fn compute_dev(
+        name: &str,
+        description: &str,
+        kind: &str,
+        device_type: ComputeDeviceType,
+        device_id: Option<&str>,
+    ) -> ComputeDevice {
+        ComputeDevice {
+            name: name.to_string(),
+            description: description.to_string(),
+            kind: kind.to_string(),
+            device_type,
+            device_id: device_id.map(str::to_string),
+            device_uuid: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            memory_total: 8_000_000_000,
+            memory_free: 4_000_000_000,
+            index: Some(0),
+        }
+    }
+
+    type LoadedLog = Arc<Mutex<Vec<(PathBuf, Option<String>)>>>;
+    type CallbackObservations = Arc<Mutex<Vec<(Option<SpeechModel>, SpeechModel, ModelStatus)>>>;
+
+    fn catalog_env(
+        devices: Vec<ComputeDevice>,
+        body: &[u8],
+        downloader: FakeDownloader,
+        loaded_paths: LoadedLog,
+        drops: Arc<AtomicUsize>,
+    ) -> CatalogTestEnv {
+        CatalogTestEnv {
+            devices,
+            artifact_digests: synthetic_digests(body),
+            downloader: Box::new(downloader),
+            on_load: Arc::new(move |path, dev| {
+                loaded_paths
+                    .lock()
+                    .unwrap()
+                    .push((path.to_path_buf(), dev.and_then(|d| d.device_id.clone())));
+                Ok(dev.map_or_else(|| "cpu".to_string(), |d| d.kind.clone()))
+            }),
+            on_drop: Arc::new(move || {
+                let _prev = drops.fetch_add(1, Ordering::SeqCst);
+            }),
+        }
+    }
+
+    #[test]
+    fn engine_open_resolves_explicit_device_selection_and_software_default() {
+        // Real Engine::open with a missing explicit PCI selector fails closed on load.
+        let real_dir = TempDir::new().unwrap();
+        let local_file = real_dir.path().join("dummy.gguf");
+        std::fs::write(&local_file, b"dummy").unwrap();
+        let real_engine = Engine::open(
+            EngineConfig {
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: local_file,
+                },
+                device_selection: Some(DeviceSelection::parse("vulkan@0000:ff:1f.7").unwrap()),
+                ..managed_config(&real_dir)
+            },
+            Arc::new(|_| {}),
+        );
+        let real_err = real_engine.load_model().unwrap_err();
+        assert!(
+            matches!(real_err, EngineError::Failed(ref msg) if msg.contains("no live vulkan compute device")),
+            "real Engine::open fails closed for missing explicit PCI device: {real_err:?}"
+        );
+        let _r0 = real_engine.shutdown();
+
+        let body = b"abcd";
+        let llvmpipe = compute_dev(
+            "Vulkan0",
+            "llvmpipe (LLVM 18)",
+            "vulkan",
+            ComputeDeviceType::Gpu,
+            Some("0000:00:00.0"),
+        );
+        let hw_vulkan = compute_dev(
+            "Vulkan1",
+            "AMD Radeon RX 7900",
+            "vulkan",
+            ComputeDeviceType::Gpu,
+            Some("0000:01:00.0"),
+        );
+        let hw_igpu = compute_dev(
+            "Vulkan2",
+            "Intel UHD",
+            "vulkan",
+            ComputeDeviceType::Igpu,
+            Some("0000:00:02.0"),
+        );
+
+        // 1. Default without explicit selection: llvmpipe is first GPU -> fails closed (Whisper).
+        let dir1 = TempDir::new().unwrap();
+        let e1 = Engine::open_catalog_for_test(
+            managed_config(&dir1),
+            catalog_env(
+                vec![llvmpipe.clone(), hw_igpu],
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::default(),
+            ),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(
+            e1.model_status().effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "llvmpipe default GPU fails closed"
+        );
+        let _r1 = e1.shutdown();
+
+        // 2. Explicit unique Vulkan PCI match qualifies hardware GPU (selects Parakeet) and loads on it.
+        let dir2 = TempDir::new().unwrap();
+        write(&dir2, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        let loaded: LoadedLog = Arc::default();
+        let e2 = Engine::open_catalog_for_test(
+            EngineConfig {
+                device_selection: Some(DeviceSelection::parse("vulkan@0000:01:00.0").unwrap()),
+                ..managed_config(&dir2)
+            },
+            catalog_env(
+                vec![llvmpipe, hw_vulkan],
+                body,
+                FakeDownloader::default(),
+                Arc::clone(&loaded),
+                Arc::default(),
+            ),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(
+            e2.model_status().effective_model,
+            SpeechModel::ParakeetTdt06bV3,
+            "explicit hardware Vulkan qualifies"
+        );
+        e2.load_model().unwrap();
+        assert_eq!(
+            loaded.lock().unwrap()[0].1.as_deref(),
+            Some("0000:01:00.0"),
+            "matched live device PCI id passed"
+        );
+        let _r2 = e2.shutdown();
+    }
+
+    #[test]
+    fn engine_open_fails_closed_on_missing_or_ambiguous_pci_selection() {
+        let body = b"abcd";
+        let hw_vulkan = compute_dev(
+            "Vulkan1",
+            "AMD Radeon RX 7900",
+            "vulkan",
+            ComputeDeviceType::Gpu,
+            Some("0000:01:00.0"),
+        );
+
+        // Missing PCI match fails closed in policy and on load_model.
+        let dir3 = TempDir::new().unwrap();
+        write(&dir3, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let e3 = Engine::open_catalog_for_test(
+            EngineConfig {
+                device_selection: Some(DeviceSelection::parse("vulkan@0000:09:00.0").unwrap()),
+                ..managed_config(&dir3)
+            },
+            catalog_env(
+                vec![hw_vulkan.clone()],
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::default(),
+            ),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(
+            e3.model_status().effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "missing PCI -> CPU policy"
+        );
+        let miss_err = e3.load_model().unwrap_err();
+        assert!(
+            matches!(miss_err, EngineError::Failed(ref m) if m.contains("no live vulkan compute device")),
+            "missing PCI fails closed on load_model: {miss_err:?}"
+        );
+        let _r3 = e3.shutdown();
+
+        // Ambiguous duplicate PCI match fails closed in policy and on load_model.
+        let dir4 = TempDir::new().unwrap();
+        write(&dir4, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let e4 = Engine::open_catalog_for_test(
+            EngineConfig {
+                device_selection: Some(DeviceSelection::parse("vulkan@0000:01:00.0").unwrap()),
+                ..managed_config(&dir4)
+            },
+            catalog_env(
+                vec![hw_vulkan.clone(), hw_vulkan],
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::default(),
+            ),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(
+            e4.model_status().effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "ambiguous PCI -> CPU policy"
+        );
+        let amb_err = e4.load_model().unwrap_err();
+        assert!(
+            matches!(amb_err, EngineError::Failed(ref m) if m.contains("ambiguous vulkan compute device")),
+            "ambiguous PCI fails closed on load_model: {amb_err:?}"
+        );
+        let _r4 = e4.shutdown();
+    }
+
+    #[test]
+    fn engine_open_catalog_selection_precedence_for_verified_invalid_and_missing_files() {
+        let body = b"abcd";
+        let cpu_only = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let open_with = |dir: &TempDir| {
+            Engine::open_catalog_for_test(
+                managed_config(dir),
+                catalog_env(
+                    cpu_only.clone(),
+                    body,
+                    FakeDownloader::default(),
+                    Arc::default(),
+                    Arc::default(),
+                ),
+                Arc::new(|_| {}),
+            )
+        };
+
+        // 1. Corrupt Parakeet + verified Whisper -> Parakeet Invalid, Whisper Verified -> selects Whisper.
+        let d1 = TempDir::new().unwrap();
+        write(&d1, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", b"corrupt");
+        write(&d1, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let e1 = open_with(&d1);
+        let st1 = e1.model_status();
+        assert_eq!(
+            st1.effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "verified Whisper beats corrupt Parakeet"
+        );
+        assert_eq!(
+            (
+                st1.catalog_install_state
+                    .get(&SpeechModel::ParakeetTdt06bV3),
+                st1.catalog_install_state.get(&SpeechModel::Qwen3Asr17b),
+                st1.catalog_install_state
+                    .get(&SpeechModel::WhisperLargeV3Turbo),
+            ),
+            (
+                Some(&ModelInstallState::Invalid),
+                Some(&ModelInstallState::Missing),
+                Some(&ModelInstallState::Verified),
+            ),
+            "install state map reports Invalid / Missing / Verified accurately"
+        );
+        assert_eq!(
+            st1.speech_models_info().installed,
+            vec![SpeechModel::WhisperLargeV3Turbo],
+            "verified installs only"
+        );
+        assert!(st1.is_installed(), "selected verified Whisper is installed");
+        let _r1 = e1.shutdown();
+
+        // 2. Verified Qwen + verified Whisper -> Qwen wins in catalog order.
+        let d2 = TempDir::new().unwrap();
+        write(&d2, "models/Qwen3-ASR-1.7B-Q8_0.gguf", body);
+        write(&d2, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let e2 = open_with(&d2);
+        assert_eq!(
+            e2.model_status().effective_model,
+            SpeechModel::Qwen3Asr17b,
+            "verified Qwen beats Whisper"
+        );
+        let _r2 = e2.shutdown();
+    }
+
+    #[test]
+    fn engine_open_catalog_selection_prefers_parakeet_when_all_verified_and_honors_explicit_invalid()
+     {
+        let body = b"abcd";
+        let cpu_only = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let open_with = |dir: &TempDir| {
+            Engine::open_catalog_for_test(
+                managed_config(dir),
+                catalog_env(
+                    cpu_only.clone(),
+                    body,
+                    FakeDownloader::default(),
+                    Arc::default(),
+                    Arc::default(),
+                ),
+                Arc::new(|_| {}),
+            )
+        };
+
+        // 3. All three verified -> Parakeet wins in catalog order.
+        let d3 = TempDir::new().unwrap();
+        write(&d3, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&d3, "models/Qwen3-ASR-1.7B-Q8_0.gguf", body);
+        write(&d3, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let e3 = open_with(&d3);
+        let st3 = e3.model_status();
+        assert_eq!(
+            st3.effective_model,
+            SpeechModel::ParakeetTdt06bV3,
+            "Parakeet wins when all verified"
+        );
+        assert_eq!(
+            st3.speech_models_info().installed,
+            SpeechModel::ALL.to_vec(),
+            "all three installed"
+        );
+        let _r3 = e3.shutdown();
+
+        // 4. Explicit preference wins even when invalid/missing while another model is verified.
+        let d4 = TempDir::new().unwrap();
+        write(
+            &d4,
+            "settings.json",
+            br#"{"speech_model":"qwen3-asr-1.7b"}"#,
+        );
+        write(&d4, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&d4, "models/Qwen3-ASR-1.7B-Q8_0.gguf", b"bad-qwen");
+        let e4 = open_with(&d4);
+        let st4 = e4.model_status();
+        assert_eq!(
+            (st4.requested_model, st4.effective_model, st4.is_installed()),
+            (
+                Some(SpeechModel::Qwen3Asr17b),
+                SpeechModel::Qwen3Asr17b,
+                false
+            ),
+            "explicit Qwen wins over verified Parakeet even when Invalid"
+        );
+        assert_eq!(
+            st4.missing_path,
+            Some(
+                d4.path()
+                    .join("models/Qwen3-ASR-1.7B-Q8_0.gguf")
+                    .display()
+                    .to_string()
+            ),
+            "invalid selected catalog file reports missing_path"
+        );
+        let _r4 = e4.shutdown();
+    }
+
+    #[test]
+    fn engine_config_catalog_mirrors_overrides_only_matching_model_url_and_preserves_digest() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
+        );
+        let body = b"abcd";
+        let downloader = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let mut mirrors = BTreeMap::new();
+        let _prev = mirrors.insert(
+            SpeechModel::ParakeetTdt06bV3,
+            "https://mirror.example.test/parakeet-Q8_0.gguf".to_string(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::open_catalog_for_test(
+            EngineConfig {
+                catalog_mirrors: mirrors,
+                ..managed_config(&dir)
+            },
+            catalog_env(
+                vec![compute_dev(
+                    "CPU",
+                    "Host",
+                    "cpu",
+                    ComputeDeviceType::Cpu,
+                    None,
+                )],
+                body,
+                downloader.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            ),
+            events(Mutex::new(tx)),
+        );
+
+        // Parakeet uses its mirror URL.
+        let _s1 = engine.download_model().unwrap();
+        let _d1 = until(&rx, |s| s.download.is_none()).unwrap();
+        assert_eq!(
+            downloader.urls.lock().unwrap().as_slice(),
+            ["https://mirror.example.test/parakeet-Q8_0.gguf"],
+            "matching model fetched from mirror URL"
+        );
+
+        // Switching to unmirrored Whisper uses its pinned Hugging Face catalog URL.
+        let _saved = engine
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        let _sw = until(&rx, |s| {
+            s.effective_model == SpeechModel::WhisperLargeV3Turbo
+        })
+        .unwrap();
+        let _s2 = engine.download_model().unwrap();
+        let _d2_start = until(&rx, |s| s.download.is_some()).unwrap();
+        let _d2 = until(&rx, |s| s.download.is_none()).unwrap();
+        assert_eq!(
+            downloader.urls.lock().unwrap().as_slice(),
+            [
+                "https://mirror.example.test/parakeet-Q8_0.gguf",
+                SpeechModel::WhisperLargeV3Turbo.spec().url.as_str(),
+            ],
+            "unmirrored model keeps canonical catalog URL"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn set_settings_leaves_local_identity_and_path_authoritative_whether_present_or_missing() {
+        for present in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let local_path = dir.path().join("borrowed-qwen.gguf");
+            if present {
+                std::fs::write(&local_path, b"borrowed-bytes").unwrap();
+            }
+            let mut mirrors = BTreeMap::new();
+            let _prev = mirrors.insert(
+                SpeechModel::Qwen3Asr17b,
+                "https://mirror.example.test/ignored.gguf".to_string(),
+            );
+            let engine = Engine::open(
+                EngineConfig {
+                    model: ModelSource::Local {
+                        model: SpeechModel::Qwen3Asr17b,
+                        path: local_path.clone(),
+                    },
+                    catalog_mirrors: mirrors,
+                    ..managed_config(&dir)
+                },
+                Arc::new(|_| {}),
+            );
+            let updated = engine
+                .set_settings(Settings {
+                    speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                    model_folder: dir.path().join("other-models").display().to_string(),
+                    ..engine.settings()
+                })
+                .unwrap();
+            assert_eq!(
+                updated.speech_model, "parakeet-tdt-0.6b-v3",
+                "present={present}: preference persisted"
+            );
+            let status = engine.model_status();
+            let want_missing = (!present).then(|| local_path.display().to_string());
+            assert_eq!(
+                status,
+                ModelStatus {
+                    requested_model: Some(SpeechModel::ParakeetTdt06bV3),
+                    effective_model: SpeechModel::Qwen3Asr17b,
+                    catalog_install_state: unchecked_install_map(),
+                    missing_path: want_missing,
+                    loaded: false,
+                    can_download: false,
+                },
+                "present={present}: Local stays authoritative for model and path"
+            );
+            assert_eq!(
+                engine.download_model(),
+                Err(EngineError::Refused(DictationError::LocalModel)),
+                "present={present}: Local never downloads"
+            );
+            let _rep = engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn model_status_returns_coherent_identity_install_and_residency_from_state_callback() {
+        let dir = TempDir::new().unwrap();
+        let body = b"abcd";
+        write(&dir, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+
+        let engine_slot: Arc<std::sync::OnceLock<Engine>> = Arc::new(std::sync::OnceLock::new());
+        let seen: CallbackObservations = Arc::default();
+        let cb = {
+            let slot = Arc::clone(&engine_slot);
+            let seen = Arc::clone(&seen);
+            Arc::new(move |ev: Event| {
+                if let Event::State(snap) = ev
+                    && let Some(eng) = slot.get()
+                {
+                    let st = eng.model_status();
+                    seen.lock()
+                        .unwrap()
+                        .push((snap.requested_model, snap.effective_model, st));
+                }
+            })
+        };
+        let downloader = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let engine = Engine::open_catalog_for_test(
+            managed_config(&dir),
+            catalog_env(
+                vec![compute_dev(
+                    "CPU",
+                    "Host",
+                    "cpu",
+                    ComputeDeviceType::Cpu,
+                    None,
+                )],
+                body,
+                downloader,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicUsize::new(0)),
+            ),
+            cb,
+        );
+        let _set = engine_slot.set(engine.clone());
+
+        // Retarget from verified Parakeet to missing Whisper; callback must see coherent status.
+        let _s = engine
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        let _dl = engine.download_model().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !engine.model_status().is_installed() {
+            assert!(Instant::now() < deadline, "download promoted");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let observed = seen.lock().unwrap().clone();
+        assert!(!observed.is_empty(), "State callbacks fired");
+        for (req, eff, st) in &observed {
+            assert_eq!(
+                st.requested_model, *req,
+                "coherent requested_model in callback"
+            );
+            assert_eq!(
+                st.effective_model, *eff,
+                "coherent effective_model in callback"
+            );
+            assert!(st.can_download, "catalog can_download in callback");
+        }
+        let last = observed.last().unwrap();
+        assert_eq!(
+            last.2
+                .catalog_install_state
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Verified),
+            "completion callback observes Verified Whisper without I/O"
+        );
+        assert!(
+            last.2.is_installed(),
+            "completion callback observes installed"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    fn assert_busy_refuses_switch_and_allows_noop(engine: &Engine, label: &str) {
+        let before = engine.settings();
+        assert_eq!(
+            engine.set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..before.clone()
+            }),
+            Err(EngineError::ModelBusy),
+            "{label}: changed speech_model refused with ModelBusy"
+        );
+        assert_eq!(
+            engine.settings().speech_model,
+            before.speech_model,
+            "{label}: settings.json not written on refusal"
+        );
+        assert!(
+            engine.set_settings(before).is_ok(),
+            "{label}: unchanged speech_model still permitted"
+        );
+    }
+
+    #[test]
+    fn changed_speech_model_returns_model_busy_during_session_and_segment_work() {
+        let d1 = TempDir::new().unwrap();
+        let (tx, entered) = FakeTranscriber::default().entering();
+        let (tx, decode_gate) = tx.gated();
+        let fakes = Fakes::with(tx);
+        let (e1, _rx1) = fakes.open(managed_config(&d1));
+        e1.load_model().unwrap();
+        let _rec = e1.record().unwrap();
+        assert_busy_refuses_switch_and_allows_noop(&e1, "Recording");
+        let _paused = e1.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        assert_busy_refuses_switch_and_allows_noop(&e1, "Paused with running Segment");
+        // Discard while Segment is still running -> phase is Ready, obsolete Segment still running!
+        let _disc = e1.discard().unwrap();
+        assert_eq!(e1.state().phase, Phase::Ready, "discarded to Ready");
+        assert_busy_refuses_switch_and_allows_noop(&e1, "obsolete Segment after Discard");
+        decode_gate.send(()).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while e1
+            .set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..e1.settings()
+            })
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "obsolete Segment drained");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Check Paused alone (no pending segment).
+        let _rec2 = e1.record().unwrap();
+        let _paused2 = e1.pause().unwrap();
+        entered.recv_timeout(PATIENCE).unwrap();
+        decode_gate.send(()).unwrap();
+        let deadline2 = Instant::now() + PATIENCE;
+        while e1.state().pending > 0 {
+            assert!(Instant::now() < deadline2, "segment finished while paused");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(e1.state().phase, Phase::Paused, "settled in Paused");
+        assert_eq!(
+            e1.set_settings(Settings {
+                speech_model: "qwen3-asr-1.7b".to_string(),
+                ..e1.settings()
+            }),
+            Err(EngineError::ModelBusy),
+            "Paused (no pending segment) still returns ModelBusy"
+        );
+        let _r1 = e1.shutdown();
+    }
+
+    #[test]
+    fn changed_speech_model_returns_model_busy_during_download_load_warm_and_release() {
+        // Active Download.
+        let d2 = TempDir::new().unwrap();
+        let (mut fakes2, mut c2) = downloading(&d2);
+        c2.model_lifecycle = ModelLifecycle::Managed;
+        let (dl_gated, dl_gate) = fakes2.downloader.clone().gated();
+        fakes2.downloader = dl_gated;
+        let (e2, _rx2) = fakes2.open(c2);
+        let _dl = e2.download_model().unwrap();
+        reaches(&fakes2.downloader.opens, 1);
+        assert_busy_refuses_switch_and_allows_noop(&e2, "Download");
+        dl_gate.send(()).unwrap();
+        let _r2 = e2.shutdown();
+
+        // Active load_model.
+        let d3 = TempDir::new().unwrap();
+        let (tx3, load_entered, load_gate) = FakeTranscriber::default().gated_load();
+        let (e3, _rx3) = Fakes::with(tx3).open(managed_config(&d3));
+        let loader = {
+            let e = e3.clone();
+            thread::spawn(move || e.load_model())
+        };
+        load_entered.recv_timeout(PATIENCE).unwrap();
+        assert_busy_refuses_switch_and_allows_noop(&e3, "active load_model");
+        load_gate.send(()).unwrap();
+        loader.join().unwrap().unwrap();
+        let _r3 = e3.shutdown();
+
+        // Running Warm job in Eager mode.
+        let d4 = TempDir::new().unwrap();
+        let (tx4, warm_entered, warm_gate) = FakeTranscriber::default().gated_load();
+        let (e4, _rx4) = Fakes::with(tx4).open(config(&d4));
+        warm_entered.recv_timeout(PATIENCE).unwrap();
+        assert_busy_refuses_switch_and_allows_noop(&e4, "running Warm job");
+        warm_gate.send(()).unwrap();
+        let _r4 = e4.shutdown();
+
+        // Active unload_model release.
+        let d5 = TempDir::new().unwrap();
+        let (tx5, rel_entered, rel_gate) = FakeTranscriber::default().gated_release();
+        let (e5, _rx5) = Fakes::with(tx5).open(managed_config(&d5));
+        e5.load_model().unwrap();
+        let releaser = {
+            let e = e5.clone();
+            thread::spawn(move || e.unload_model())
+        };
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        assert_busy_refuses_switch_and_allows_noop(&e5, "active unload_model release");
+        rel_gate.send(()).unwrap();
+        assert_eq!(releaser.join().unwrap(), Ok(true), "release finished");
+        let _r5 = e5.shutdown();
+    }
+
+    #[test]
+    fn per_engine_switch_reservation_prevents_overlap_across_save_release_and_retarget() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let d1 = TempDir::new().unwrap();
+        write(&d1, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&d1, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let trace: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (drop_entered_tx, drop_entered_rx) = mpsc::channel();
+        let (drop_gate_tx, drop_gate_rx) = mpsc::channel::<()>();
+        let drop_gate_rx = Arc::new(Mutex::new(drop_gate_rx));
+        let drop_once = Arc::new(AtomicBool::new(false));
+        let trace_load = Arc::clone(&trace);
+        let trace_drop = Arc::clone(&trace);
+
+        let env1 = CatalogTestEnv {
+            devices: cpu,
+            artifact_digests: synthetic_digests(body),
+            downloader: Box::new(FakeDownloader::default()),
+            on_load: Arc::new(move |path, _| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                trace_load.lock().unwrap().push(format!("load:{name}"));
+                Ok("cpu".to_string())
+            }),
+            on_drop: Arc::new(move || {
+                trace_drop.lock().unwrap().push("drop:begin".to_string());
+                if !drop_once.swap(true, Ordering::SeqCst) {
+                    let _sent = drop_entered_tx.send(());
+                    let _recv = drop_gate_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                }
+                trace_drop.lock().unwrap().push("drop:end".to_string());
+            }),
+        };
+        let e1 = Engine::open_catalog_for_test(managed_config(&d1), env1, Arc::new(|_| {}));
+        assert_eq!(
+            e1.model_status().effective_model,
+            SpeechModel::ParakeetTdt06bV3,
+            "starts on Parakeet"
+        );
+        e1.load_model().unwrap();
+
+        let switcher = {
+            let e = e1.clone();
+            thread::spawn(move || {
+                e.set_settings(Settings {
+                    speech_model: "whisper-large-v3-turbo".to_string(),
+                    ..e.settings()
+                })
+            })
+        };
+        drop_entered_rx.recv_timeout(PATIENCE).unwrap();
+        assert!(
+            saved(&d1).contains(r#""speech_model":"whisper-large-v3-turbo""#),
+            "saved before release"
+        );
+        assert_eq!(
+            e1.record(),
+            Err(EngineError::ModelBusy),
+            "Record refused during switch"
+        );
+
+        let waiter_load = {
+            let e = e1.clone();
+            thread::spawn(move || e.load_model())
+        };
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            trace.lock().unwrap().as_slice(),
+            ["load:parakeet-tdt-0.6b-v3-Q8_0.gguf", "drop:begin"],
+            "load_model waited for release"
+        );
+
+        drop_gate_tx.send(()).unwrap();
+        assert!(switcher.join().unwrap().is_ok(), "switch completed");
+        assert_eq!(
+            waiter_load.join().unwrap(),
+            Ok(()),
+            "waiting load completed"
+        );
+        assert_eq!(
+            trace.lock().unwrap().as_slice(),
+            [
+                "load:parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                "drop:begin",
+                "drop:end",
+                "load:whisper-large-v3-turbo-Q8_0.gguf",
+            ],
+            "strict save -> release -> retarget -> new load ordering with zero overlap"
+        );
+        let _r1 = e1.shutdown();
+    }
+
+    #[test]
+    fn shutdown_quiesces_in_flight_switch_reservation_without_late_replacement() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let d2 = TempDir::new().unwrap();
+        write(&d2, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&d2, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let loads2 = Arc::new(AtomicUsize::new(0));
+        let (d2_entered_tx, d2_entered_rx) = mpsc::channel();
+        let (d2_gate_tx, d2_gate_rx) = mpsc::channel::<()>();
+        let d2_gate_rx = Arc::new(Mutex::new(d2_gate_rx));
+        let d2_once = Arc::new(AtomicBool::new(false));
+        let env2 = CatalogTestEnv {
+            devices: cpu,
+            artifact_digests: synthetic_digests(body),
+            downloader: Box::new(FakeDownloader::default()),
+            on_load: {
+                let loads2 = Arc::clone(&loads2);
+                Arc::new(move |_, _| {
+                    let _prev = loads2.fetch_add(1, Ordering::SeqCst);
+                    Ok("cpu".to_string())
+                })
+            },
+            on_drop: Arc::new(move || {
+                if !d2_once.swap(true, Ordering::SeqCst) {
+                    let _sent = d2_entered_tx.send(());
+                    let _recv = d2_gate_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                }
+            }),
+        };
+        let e2 = Engine::open_catalog_for_test(config(&d2), env2, Arc::new(|_| {}));
+        let deadline = Instant::now() + PATIENCE;
+        while !e2.model_status().loaded {
+            assert!(Instant::now() < deadline, "initial Eager warm completed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loads2.load(Ordering::SeqCst), 1, "loaded Parakeet once");
+
+        let sw2 = {
+            let e = e2.clone();
+            thread::spawn(move || {
+                e.set_settings(Settings {
+                    speech_model: "whisper-large-v3-turbo".to_string(),
+                    ..e.settings()
+                })
+            })
+        };
+        d2_entered_rx.recv_timeout(PATIENCE).unwrap();
+        let (shut_done_tx, shut_done_rx) = mpsc::channel();
+        let sh = {
+            let e = e2.clone();
+            thread::spawn(move || {
+                let rep = e.shutdown();
+                let _sent = shut_done_tx.send(rep);
+            })
+        };
+        assert!(
+            shut_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "shutdown quiesces waiting for in-flight switch reservation"
+        );
+        d2_gate_tx.send(()).unwrap();
+        let _sw_res = sw2.join().unwrap();
+        let rep = shut_done_rx.recv_timeout(PATIENCE).unwrap();
+        sh.join().unwrap();
+        assert!(rep.first, "shutdown completed cleanly");
+        assert!(
+            !e2.model_status().loaded,
+            "no model resident after shutdown"
+        );
+        assert_eq!(
+            loads2.load(Ordering::SeqCst),
+            1,
+            "no late Whisper Warm/load after shutdown"
+        );
+    }
+
+    #[test]
+    fn set_settings_persistence_failure_preserves_selection_and_residency() {
+        let dir = TempDir::new().unwrap();
+        let body = b"abcd";
+        write(&dir, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&dir, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let engine = Engine::open_catalog_for_test(
+            managed_config(&dir),
+            catalog_env(
+                vec![compute_dev(
+                    "CPU",
+                    "Host",
+                    "cpu",
+                    ComputeDeviceType::Cpu,
+                    None,
+                )],
+                body,
+                FakeDownloader::default(),
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::clone(&drops),
+            ),
+            Arc::new(|_| {}),
+        );
+        engine.load_model().unwrap();
+        assert_eq!(
+            engine.model_status().effective_model,
+            SpeechModel::ParakeetTdt06bV3,
+            "Parakeet loaded"
+        );
+        assert!(engine.model_status().loaded, "resident before failed save");
+
+        std::fs::create_dir_all(dir.path().join("settings.json")).unwrap();
+        let err = engine.set_settings(Settings {
+            speech_model: "whisper-large-v3-turbo".to_string(),
+            ..engine.settings()
+        });
+        assert!(
+            matches!(err, Err(EngineError::Settings(_))),
+            "write error returned: {err:?}"
+        );
+        assert_eq!(
+            engine.model_status().effective_model,
+            SpeechModel::ParakeetTdt06bV3,
+            "selection preserved on write failure"
+        );
+        assert!(
+            engine.model_status().loaded,
+            "residency preserved on write failure"
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "old context never released when persistence failed"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn current_target_completion_follows_eager_policy_with_retryable_failure() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let d1 = TempDir::new().unwrap();
+        write(&d1, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        let dl1 = FakeDownloader {
+            body: body.to_vec(),
+            error: Arc::new(Mutex::new(Some("offline".to_string()))),
+            ..FakeDownloader::default()
+        };
+        let loaded1: LoadedLog = Arc::default();
+        let drops1 = Arc::new(AtomicUsize::new(0));
+        let (tx1, rx1) = mpsc::channel();
+        let e1 = Engine::open_catalog_for_test(
+            config(&d1),
+            catalog_env(
+                cpu,
+                body,
+                dl1.clone(),
+                Arc::clone(&loaded1),
+                Arc::clone(&drops1),
+            ),
+            events(Mutex::new(tx1)),
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while !e1.model_status().loaded {
+            assert!(Instant::now() < deadline, "Parakeet warmed at launch");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let _saved = e1
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..e1.settings()
+            })
+            .unwrap();
+        let failed = until(&rx1, |s| s.model_error.is_some()).unwrap();
+        assert_eq!(
+            (failed.requested_model, failed.effective_model),
+            (
+                Some(SpeechModel::WhisperLargeV3Turbo),
+                SpeechModel::WhisperLargeV3Turbo
+            ),
+            "committed Whisper selection kept after download failure"
+        );
+        assert_eq!(drops1.load(Ordering::SeqCst), 1, "old Parakeet released");
+        assert!(!e1.model_status().loaded, "new target cold after failure");
+
+        *dl1.error.lock().unwrap() = None;
+        let _retry = e1.download_model().unwrap();
+        let _done = until(&rx1, |s| s.download.is_none() && s.model_error.is_none()).unwrap();
+        let deadline2 = Instant::now() + PATIENCE;
+        while !e1.model_status().loaded {
+            assert!(Instant::now() < deadline2, "Whisper warmed after promotion");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            loaded1.lock().unwrap().len(),
+            2,
+            "Parakeet once + Whisper once"
+        );
+        assert!(
+            loaded1.lock().unwrap()[1]
+                .0
+                .ends_with("whisper-large-v3-turbo-Q8_0.gguf"),
+            "second load is Whisper"
+        );
+        let _r1 = e1.shutdown();
+    }
+
+    #[test]
+    fn same_model_folder_change_invalidates_verification_and_allows_verified_redownload() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let d1 = TempDir::new().unwrap();
+        write(&d1, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let dl1 = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let drops1 = Arc::new(AtomicUsize::new(0));
+        let e1 = Engine::open_catalog_for_test(
+            config(&d1),
+            catalog_env(cpu, body, dl1, Arc::default(), Arc::clone(&drops1)),
+            Arc::new(|_| {}),
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while !e1.model_status().loaded {
+            assert!(Instant::now() < deadline, "Whisper warmed at launch");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let folder_b = d1.path().join("folder-b");
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let corrupt_b = folder_b.join("whisper-large-v3-turbo-Q8_0.gguf");
+        std::fs::write(&corrupt_b, b"corrupt-bytes").unwrap();
+        let _moved = e1
+            .set_settings(Settings {
+                model_folder: folder_b.display().to_string(),
+                ..e1.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            drops1.load(Ordering::SeqCst),
+            1,
+            "idle folder change released old context"
+        );
+        let st_b = e1.model_status();
+        assert!(
+            !st_b.loaded && !st_b.is_installed(),
+            "cold and unverified in folder B"
+        );
+        assert_eq!(
+            st_b.catalog_install_state
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Invalid),
+            "corrupt file in folder B reported as Invalid"
+        );
+        assert_eq!(
+            st_b.missing_path,
+            Some(corrupt_b.display().to_string()),
+            "missing_path points to folder B"
+        );
+        assert!(
+            matches!(
+                e1.load_model(),
+                Err(EngineError::Refused(DictationError::ModelMissing(_)))
+            ),
+            "load_model refuses corrupt file in folder B"
+        );
+        let _redl = e1.download_model().unwrap();
+        let deadline3 = Instant::now() + PATIENCE;
+        while !e1.model_status().loaded {
+            assert!(
+                Instant::now() < deadline3,
+                "re-download in folder B promoted and warmed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::fs::read(&corrupt_b).unwrap(),
+            body,
+            "corrupt file replaced by verified download"
+        );
+        let _r1 = e1.shutdown();
+    }
+
+    #[test]
+    fn current_target_completion_follows_managed_policy_staying_cold_until_explicit_load() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let d2 = TempDir::new().unwrap();
+        write(&d2, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        let dl2 = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let loaded2: LoadedLog = Arc::default();
+        let drops2 = Arc::new(AtomicUsize::new(0));
+        let (tx2, rx2) = mpsc::channel();
+        let e2 = Engine::open_catalog_for_test(
+            managed_config(&d2),
+            catalog_env(cpu, body, dl2, Arc::clone(&loaded2), Arc::clone(&drops2)),
+            events(Mutex::new(tx2)),
+        );
+        e2.load_model().unwrap();
+        let _sw2 = e2
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..e2.settings()
+            })
+            .unwrap();
+        let _sw2_ev = until(&rx2, |s| {
+            s.effective_model == SpeechModel::WhisperLargeV3Turbo
+        })
+        .unwrap();
+        assert_eq!(
+            drops2.load(Ordering::SeqCst),
+            1,
+            "Managed switch released old Parakeet"
+        );
+        assert!(!e2.model_status().is_installed(), "Whisper missing");
+        let _dl_start = e2.download_model().unwrap();
+        let _dl_prog = until(&rx2, |s| s.download.is_some()).unwrap();
+        let _dl_done = until(&rx2, |s| s.download.is_none()).unwrap();
+        let st_cold = e2.model_status();
+        assert!(
+            st_cold.is_installed() && !st_cold.loaded,
+            "Managed download verified and cold"
+        );
+        assert_eq!(
+            loaded2.lock().unwrap().len(),
+            1,
+            "zero automatic load after Managed download"
+        );
+        e2.load_model().unwrap();
+        assert!(e2.model_status().loaded, "loaded after explicit load_model");
+        assert_eq!(loaded2.lock().unwrap().len(), 2, "explicit load ran once");
+        let _r2 = e2.shutdown();
+    }
+
+    #[test]
+    fn catalog_engine_transcribes_eager_and_managed_and_drains_deferred_stale_folder_release() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let loud = vec![0.25_f32; 4_000];
+
+        // 1. Eager catalog engine with StreamRecorder: transcribe() + busy folder change drained on job completion.
+        let d1 = TempDir::new().unwrap();
+        write(&d1, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let stream1 = StreamRecorder::new();
+        let drops1 = Arc::new(AtomicUsize::new(0));
+        let e1 = Engine::open_catalog_for_test(
+            EngineConfig {
+                recorder: Some(stream1.clone()),
+                ..config(&d1)
+            },
+            catalog_env(
+                cpu.clone(),
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::clone(&drops1),
+            ),
+            Arc::new(|_| {}),
+        );
+        let dl1 = Instant::now() + PATIENCE;
+        while !e1.model_status().loaded {
+            assert!(Instant::now() < dl1, "eager catalog warmed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _rec0 = e1.record().unwrap();
+        stream1.push(&loud);
+        assert_eq!(
+            e1.stop_and_wait(PATIENCE),
+            Ok("ok".to_string()),
+            "eager SharedRuntime::transcribe succeeded"
+        );
+        let _rec1 = e1.record().unwrap();
+        stream1.push(&loud);
+        // Folder change while recording defers stale release until work drains.
+        let folder1 = d1.path().join("moved-1");
+        std::fs::create_dir_all(&folder1).unwrap();
+        let _s1 = e1
+            .set_settings(Settings {
+                model_folder: folder1.display().to_string(),
+                ..e1.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            drops1.load(Ordering::SeqCst),
+            0,
+            "busy folder change retains old context"
+        );
+        assert!(
+            matches!(e1.stop_and_wait(PATIENCE), Err(EngineError::Failed(_))),
+            "new unverified folder refuses eager reload and fails the segment"
+        );
+        let drain1 = Instant::now() + PATIENCE;
+        while drops1.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < drain1,
+                "deferred stale release ran after segment drained"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let r1 = e1.shutdown();
+        assert!(
+            !r1.freed_model,
+            "cold catalog engine shutdown freed_model is false"
+        );
+    }
+
+    #[test]
+    fn catalog_engine_managed_transcribes_and_drains_deferred_stale_release_on_discard() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let loud = vec![0.25_f32; 4_000];
+        let d2 = TempDir::new().unwrap();
+        // Qwen is untimed so stop_and_wait exercises Transcript::text on TestLoadedSession::run.
+        write(&d2, "models/Qwen3-ASR-1.7B-Q8_0.gguf", body);
+        let stream2 = StreamRecorder::new();
+        let drops2 = Arc::new(AtomicUsize::new(0));
+        let e2 = Engine::open_catalog_for_test(
+            EngineConfig {
+                recorder: Some(stream2.clone()),
+                ..managed_config(&d2)
+            },
+            catalog_env(
+                cpu,
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::clone(&drops2),
+            ),
+            Arc::new(|_| {}),
+        );
+        e2.load_model().unwrap();
+        assert_eq!(
+            e2.unload_model(),
+            Ok(true),
+            "catalog unload_model true when loaded"
+        );
+        assert_eq!(
+            e2.unload_model(),
+            Ok(false),
+            "catalog unload_model false when cold"
+        );
+        assert_eq!(drops2.load(Ordering::SeqCst), 1, "unload dropped once");
+        e2.load_model().unwrap();
+
+        let _rec2 = e2.record().unwrap();
+        stream2.push(&loud);
+        assert_eq!(
+            e2.stop_and_wait(PATIENCE),
+            Ok("ok".to_string()),
+            "managed Qwen SharedRuntime::transcribe_loaded returned untimed Transcript::text"
+        );
+        // Busy folder change while Recording, then Pause: BOTH act(Pause) and the
+        // paused segment completion run take_ready_stale_release while still Paused (busy),
+        // so the retained context MUST NOT be released until Discard becomes idle.
+        let _rec3 = e2.record().unwrap();
+        stream2.push(&loud);
+        let folder2 = d2.path().join("moved-2");
+        std::fs::create_dir_all(&folder2).unwrap();
+        let _s2 = e2
+            .set_settings(Settings {
+                model_folder: folder2.display().to_string(),
+                speech_model: "bogus-dropped-folder".to_string(),
+                ..e2.settings()
+            })
+            .unwrap();
+        let log_after_dropped = std::fs::read_to_string(d2.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            log_after_dropped.contains(r#""event":"speech_model""#),
+            "folder-change path logged dropped speech_model: {log_after_dropped}"
+        );
+        let _paused3 = e2.pause().unwrap();
+        let wait_pending = Instant::now() + PATIENCE;
+        while e2.state().pending > 0 {
+            assert!(Instant::now() < wait_pending, "paused segment completed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            drops2.load(Ordering::SeqCst),
+            1,
+            "retained old context stays alive while Paused even after act(Pause) and segment completion"
+        );
+        let _disc = e2.discard().unwrap();
+        assert_eq!(
+            drops2.load(Ordering::SeqCst),
+            2,
+            "deferred stale release ran when Discard became idle"
+        );
+        let r2 = e2.shutdown();
+        assert!(!r2.freed_model, "cold after deferred release");
+    }
+
+    #[test]
+    fn catalog_same_target_preference_dropped_logging_and_same_model_path_switch() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        let dir = TempDir::new().unwrap();
+        write(&dir, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::open_catalog_for_test(
+            managed_config(&dir),
+            catalog_env(
+                cpu.clone(),
+                body,
+                FakeDownloader::default(),
+                Arc::default(),
+                Arc::clone(&drops),
+            ),
+            events(Mutex::new(tx)),
+        );
+        e.load_model().unwrap();
+
+        // Automatic (Whisper) -> explicit Whisper: preference_changed=true, target_changed=false (no unload, no dropped log).
+        let _s1 = e
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                ..e.settings()
+            })
+            .unwrap();
+        let ev1 = until(&rx, |s| {
+            s.requested_model == Some(SpeechModel::WhisperLargeV3Turbo)
+        })
+        .unwrap();
+        assert_eq!(
+            ev1.effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "same effective model"
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "no unload when target unchanged"
+        );
+        let log1 = std::fs::read_to_string(dir.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            !log1.contains(r#""event":"speech_model""#),
+            "recognized speech_model emits no dropped log"
+        );
+
+        // Explicit Whisper -> unknown string -> normalized Automatic with dropped speech_model log.
+        let _s2 = e
+            .set_settings(Settings {
+                speech_model: "unknown-dropped".to_string(),
+                ..e.settings()
+            })
+            .unwrap();
+        let ev2 = until(&rx, |s| s.requested_model.is_none()).unwrap();
+        assert_eq!(ev2.requested_model, None, "normalized back to Automatic");
+        let log2 = std::fs::read_to_string(dir.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            log2.contains(r#""event":"speech_model""#),
+            "unrecognized speech_model logs dropped record"
+        );
+
+        // Changing BOTH preference (None -> Some(Whisper)) and model_folder keeps effective_model equal
+        // while changing path -> target_changed MUST be true and release old context!
+        let alt_w = dir.path().join("alt-whisper");
+        std::fs::create_dir_all(&alt_w).unwrap();
+        std::fs::write(alt_w.join("whisper-large-v3-turbo-Q8_0.gguf"), body).unwrap();
+        let _s3 = e
+            .set_settings(Settings {
+                speech_model: "whisper-large-v3-turbo".to_string(),
+                model_folder: alt_w.display().to_string(),
+                ..e.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "same-model path change during preference switch released old context"
+        );
+        e.load_model().unwrap();
+        let r1 = e.shutdown();
+        assert!(
+            r1.freed_model,
+            "loaded catalog engine shutdown reports freed_model == true"
+        );
+    }
+
+    #[test]
+    fn catalog_stale_download_promotion_and_clean_folder_edit_logging() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        // Stale download promotion into old folder never marks new folder installed, and clean folder-only edit logs no dropped speech_model.
+        let d2 = TempDir::new().unwrap();
+        let (dl, dl_gate) = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        }
+        .gated();
+        let (tx2, rx2) = mpsc::channel();
+        let e2 = Engine::open_catalog_for_test(
+            managed_config(&d2),
+            catalog_env(cpu, body, dl.clone(), Arc::default(), Arc::default()),
+            events(Mutex::new(tx2)),
+        );
+        let _start_dl = e2.download_model().unwrap();
+        reaches(&dl.opens, 1);
+        let alt_folder = d2.path().join("alt-models");
+        std::fs::create_dir_all(&alt_folder).unwrap();
+        let _moved = e2
+            .set_settings(Settings {
+                model_folder: alt_folder.display().to_string(),
+                ..e2.settings()
+            })
+            .unwrap();
+        let log_clean_folder = std::fs::read_to_string(d2.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            !log_clean_folder.contains(r#""event":"speech_model""#),
+            "valid folder-only edit logs no dropped speech_model"
+        );
+        dl_gate.send(()).unwrap();
+        let _done_dl = until(&rx2, |s| s.download.is_none()).unwrap();
+        assert!(
+            !e2.model_status().is_installed(),
+            "stale download promotion into old folder never marks new folder installed"
+        );
+        let _r2 = e2.shutdown();
+    }
+
+    #[test]
+    fn concurrent_set_settings_waits_for_switch_and_with_adapters_honors_catalog_mirrors() {
+        let body = b"abcd";
+        let cpu = vec![compute_dev(
+            "CPU",
+            "Host",
+            "cpu",
+            ComputeDeviceType::Cpu,
+            None,
+        )];
+        // Concurrent set_settings waits while another set_settings holds session.switching during drop.
+        let d3 = TempDir::new().unwrap();
+        write(&d3, "models/parakeet-tdt-0.6b-v3-Q8_0.gguf", body);
+        write(&d3, "models/whisper-large-v3-turbo-Q8_0.gguf", body);
+        let (enter_tx, enter_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+        let once = Arc::new(AtomicBool::new(false));
+        let e3 = Engine::open_catalog_for_test(
+            managed_config(&d3),
+            CatalogTestEnv {
+                devices: cpu,
+                artifact_digests: synthetic_digests(body),
+                downloader: Box::new(FakeDownloader::default()),
+                on_load: Arc::new(|_, _| Ok("cpu".to_string())),
+                on_drop: Arc::new(move || {
+                    if !once.swap(true, Ordering::SeqCst) {
+                        let _sent = enter_tx.send(());
+                        let _recv = gate_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                    }
+                }),
+            },
+            Arc::new(|_| {}),
+        );
+        e3.load_model().unwrap();
+        let t1 = {
+            let e = e3.clone();
+            thread::spawn(move || {
+                e.set_settings(Settings {
+                    speech_model: "whisper-large-v3-turbo".to_string(),
+                    ..e.settings()
+                })
+            })
+        };
+        enter_rx.recv_timeout(PATIENCE).unwrap();
+        let t2 = {
+            let e = e3.clone();
+            thread::spawn(move || {
+                e.set_settings(Settings {
+                    summaries: false,
+                    ..e.settings()
+                })
+            })
+        };
+        thread::sleep(Duration::from_millis(25));
+        gate_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_ok(), "first switch finished");
+        assert!(
+            !t2.join().unwrap().unwrap().summaries,
+            "queued second set_settings ran after switch"
+        );
+        let _r3 = e3.shutdown();
+
+        // Engine::with_adapters with catalog_mirrors applies the mirror URL on initial catalog source.
+        let d4 = TempDir::new().unwrap();
+        let mut mirrors = BTreeMap::new();
+        let _prev = mirrors.insert(
+            SpeechModel::WhisperLargeV3Turbo,
+            "https://mirror.example.test/with-adapters.gguf".to_string(),
+        );
+        let fakes = Fakes::with(FakeTranscriber {
+            model: Some(d4.path().join("models/whisper-large-v3-turbo-Q8_0.gguf")),
+            ..FakeTranscriber::default()
+        });
+        let (e4, _rx4) = fakes.open(EngineConfig {
+            catalog_mirrors: mirrors,
+            ..config(&d4)
+        });
+        reaches(&fakes.downloader.opens, 1);
+        assert_eq!(
+            fakes.downloader.urls.lock().unwrap().as_slice(),
+            ["https://mirror.example.test/with-adapters.gguf"],
+            "with_adapters initial_catalog_source honors catalog_mirrors"
+        );
+        let _r4 = e4.shutdown();
     }
 }

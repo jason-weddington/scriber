@@ -146,8 +146,14 @@ pub struct Job(Work);
 enum Work {
     /// Load the model, so the first segment does not wait for it.
     Warm,
-    /// Download the model.
-    Download(Source),
+    /// Download the model to its captured normalized destination.
+    Download {
+        id: u64,
+        model: SpeechModel,
+        configured: String,
+        target: String,
+        source: Source,
+    },
     /// Transcribe segment `index` of session `session`.
     Segment {
         session: u64,
@@ -171,14 +177,23 @@ enum Work {
 }
 
 /// Which job an outcome is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Mark {
     Warm,
-    Download,
-    Segment { session: u64, index: u32 },
+    Download {
+        id: u64,
+        model: SpeechModel,
+        target: String,
+    },
+    Segment {
+        session: u64,
+        index: u32,
+    },
     Encode,
     Summary,
-    Cleanup { session: u64 },
+    Cleanup {
+        session: u64,
+    },
 }
 
 impl Job {
@@ -208,7 +223,13 @@ impl Job {
     fn mark(&self) -> Mark {
         match &self.0 {
             Work::Warm => Mark::Warm,
-            Work::Download(_) => Mark::Download,
+            Work::Download {
+                id, model, target, ..
+            } => Mark::Download {
+                id: *id,
+                model: *model,
+                target: target.clone(),
+            },
             Work::Segment { session, index, .. } => Mark::Segment {
                 session: *session,
                 index: *index,
@@ -237,7 +258,7 @@ impl Job {
     /// hallucination or text with no letter or digit (see
     /// [`crate::transcript`]). A download
     /// calls `progress` with the bytes received as each whole percent
-    /// arrives (see [`download::fetch`]). The warm-up's outcome changes
+    /// arrives (see [`download::fetch_to`]). The warm-up's outcome changes
     /// nothing: a model that failed to load is loaded again by the first
     /// segment, which reports the failure. An encode replaces the entry's
     /// audio.wav with audio.m4a, keeping the WAV when encoding fails; a
@@ -253,11 +274,15 @@ impl Job {
                 .warm()
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
-            Work::Download(source) => {
-                let configured = settings::load(ports.files).model_folder;
-                let target = store::model_path_in(&configured);
+            Work::Download {
+                id: _,
+                model,
+                configured,
+                target,
+                source,
+            } => {
                 let report = download::fetch_to_report(
-                    &target,
+                    target,
                     source,
                     ports.files,
                     ports.downloader,
@@ -267,8 +292,9 @@ impl Job {
                     ports,
                     &DownloadLine {
                         event: "download",
-                        configured: &configured,
-                        target: &target,
+                        model: *model,
+                        configured,
+                        target,
                         partial: report.partial.as_deref(),
                         outcome: if report.result.is_ok() {
                             "downloaded"
@@ -386,16 +412,49 @@ pub struct Outcome {
     result: Result<Option<cleanup::Reply>, String>,
 }
 
+impl Outcome {
+    /// When this outcome is a download that verified and promoted bytes to its
+    /// captured target, returns `(model, target)`.
+    #[must_use]
+    pub fn promoted_download(&self) -> Option<(SpeechModel, &str)> {
+        match &self.mark {
+            Mark::Download { model, target, .. } if self.result.is_ok() => {
+                Some((*model, target.as_str()))
+            }
+            Mark::Download { .. }
+            | Mark::Warm
+            | Mark::Segment { .. }
+            | Mark::Encode
+            | Mark::Summary
+            | Mark::Cleanup { .. } => None,
+        }
+    }
+}
+
+/// An in-flight model download with its captured identity and destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveFetch {
+    id: u64,
+    model: SpeechModel,
+    target: String,
+    total_bytes: u64,
+    received_bytes: u64,
+}
+
 /// The speech model's download.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Fetch {
     /// Not running: the model is installed, or nothing has started it.
     #[default]
     Idle,
-    /// Running, with this many bytes received.
-    Running(u64),
-    /// Failed, for this reason.
-    Failed(String),
+    /// Running, for one captured model and normalized destination.
+    Running(ActiveFetch),
+    /// Failed for one captured model and normalized destination.
+    Failed {
+        model: SpeechModel,
+        target: String,
+        reason: String,
+    },
 }
 
 /// Runs `job` on a worker thread for the session in `shared`, reporting
@@ -486,6 +545,7 @@ fn log_learning(ports: &Ports<'_>, line: &impl Serialize) {
 #[derive(Serialize)]
 struct LaunchLine<'a> {
     event: &'static str,
+    model: SpeechModel,
     configured: &'a str,
     target: &'a str,
     partial: Option<&'a str>,
@@ -496,6 +556,7 @@ struct LaunchLine<'a> {
 #[derive(Serialize)]
 struct DownloadLine<'a> {
     event: &'static str,
+    model: SpeechModel,
     configured: &'a str,
     target: &'a str,
     partial: Option<&'a str>,
@@ -679,6 +740,8 @@ pub struct Dictation {
     revision: u64,
     /// The speech model's download.
     fetch: Fetch,
+    /// Monotonic identifier for each started download job.
+    next_download_id: u64,
     /// The session's start, as a library title, once it has recorded with
     /// the library on.
     started: Option<String>,
@@ -761,10 +824,40 @@ impl Dictation {
     /// The state at launch ([`Self::recover`]). When the speech model is
     /// installed its warm-up is queued, so the first segment does not wait
     /// seconds for it to load (a queue that refuses it only means the first
-    /// segment loads the model itself); when it is missing its download is.
+    /// segment loads the model itself); when it is missing its download is,
+    /// using the active catalog model's pinned source.
     #[must_use]
     pub fn launch(ports: &Ports<'_>) -> Self {
-        Self::launch_from(Source::default(), ports)
+        Self::launch_from(ports.transcriber.active_model().source(), ports)
+    }
+
+    /// Captures the current model and normalized destination for one download
+    /// job and marks [`Self::fetch`] running.
+    fn begin_download(
+        &mut self,
+        source: Source,
+        ports: &Ports<'_>,
+    ) -> (Job, SpeechModel, String, String) {
+        let model = ports.transcriber.active_model();
+        let configured = settings::load(ports.files).model_folder;
+        let target = store::model_path_for_in(&configured, model);
+        self.next_download_id = self.next_download_id.wrapping_add(1);
+        let id = self.next_download_id;
+        self.fetch = Fetch::Running(ActiveFetch {
+            id,
+            model,
+            target: target.clone(),
+            total_bytes: source.bytes,
+            received_bytes: 0,
+        });
+        let job = Job(Work::Download {
+            id,
+            model,
+            configured: configured.clone(),
+            target: target.clone(),
+            source,
+        });
+        (job, model, configured, target)
     }
 
     /// [`Self::launch`], downloading the model from `source`.
@@ -775,27 +868,28 @@ impl Dictation {
             ..Self::recover(ports)
         };
         let job = if ports.transcriber.missing_model().is_some() {
-            this.fetch = Fetch::Running(0);
-            let configured = settings::load(ports.files).model_folder;
-            let target = store::model_path_in(&configured);
+            let (job, model, configured, target) = this.begin_download(source, ports);
             log_model(
                 ports,
                 &LaunchLine {
                     event: "launch",
+                    model,
                     configured: &configured,
                     target: &target,
                     partial: None,
                     outcome: "download",
                 },
             );
-            Job(Work::Download(source))
+            job
         } else {
+            let model = ports.transcriber.active_model();
             let configured = settings::load(ports.files).model_folder;
-            let target = store::model_path_in(&configured);
+            let target = store::model_path_for_in(&configured, model);
             log_model(
                 ports,
                 &LaunchLine {
                     event: "launch",
+                    model,
                     configured: &configured,
                     target: &target,
                     partial: None,
@@ -888,6 +982,23 @@ impl Dictation {
         ) || matches!(self.fetch, Fetch::Running(_))
     }
 
+    /// Failure reason for the currently selected model and normalized
+    /// destination, ignoring any stale failure from an earlier target.
+    fn current_failure_reason(&self, ports: &Ports<'_>) -> Option<&str> {
+        match &self.fetch {
+            Fetch::Failed {
+                model,
+                target,
+                reason,
+            } => {
+                let current_model = ports.transcriber.active_model();
+                let current_target = store::model_path_for(ports.files, current_model);
+                (*model == current_model && *target == current_target).then_some(reason.as_str())
+            }
+            Fetch::Idle | Fetch::Running(_) => None,
+        }
+    }
+
     /// Checks whether the speech model file is installed and not currently
     /// downloading.
     ///
@@ -900,15 +1011,11 @@ impl Dictation {
     /// running, [`download_failed`] after a failed fetch while the file is
     /// missing, or [`model_missing`] otherwise.
     pub fn ensure_model_installed(&self, ports: &Ports<'_>) -> Result<(), DictationError> {
-        let failed = match &self.fetch {
-            Fetch::Running(_) => {
-                return Err(DictationError::ModelMissing(DOWNLOADING.to_string()));
-            }
-            Fetch::Failed(reason) => Some(reason.as_str()),
-            Fetch::Idle => None,
-        };
+        if matches!(self.fetch, Fetch::Running(_)) {
+            return Err(DictationError::ModelMissing(DOWNLOADING.to_string()));
+        }
         if let Some(path) = ports.transcriber.missing_model() {
-            let why = match failed {
+            let why = match self.current_failure_reason(ports) {
                 Some(reason) => download_failed(reason),
                 None => model_missing(&path),
             };
@@ -932,6 +1039,12 @@ impl Dictation {
         Ok(())
     }
 
+    /// The saved speech model preference; `None` means Automatic.
+    #[must_use]
+    pub fn requested_model(&self) -> Option<SpeechModel> {
+        self.requested_model
+    }
+
     /// Updates the revisioned saved speech model preference. When `requested`
     /// differs from the current saved preference, advances `revision` and
     /// returns `Some(snapshot)`; when unchanged, returns `None` without
@@ -947,6 +1060,31 @@ impl Dictation {
         self.requested_model = requested;
         self.revision = self.revision.wrapping_add(1);
         Some(self.snapshot(ports))
+    }
+
+    /// Commits a retargeted speech model preference and updated download
+    /// `source` after persistence and release. Clears any stale failure, bumps
+    /// `revision`, and in [`ModelLifecycle::Eager`] mode queues a warm-up (when
+    /// installed) or a download (when missing).
+    pub fn retarget_speech_model(
+        &mut self,
+        requested: Option<SpeechModel>,
+        source: Source,
+        ports: &Ports<'_>,
+    ) -> Snapshot {
+        self.requested_model = requested;
+        self.source = Some(source.clone());
+        self.fetch = Fetch::Idle;
+        self.revision = self.revision.wrapping_add(1);
+        if self.lifecycle == ModelLifecycle::Eager {
+            if ports.transcriber.missing_model().is_some() {
+                let (job, ..) = self.begin_download(source, ports);
+                self.queue(vec![job], ports);
+            } else {
+                self.queue(vec![Job(Work::Warm)], ports);
+            }
+        }
+        self.snapshot(ports)
     }
 
     /// The state found on disk: finished with the last session's kept
@@ -1004,13 +1142,13 @@ impl Dictation {
             error: self.error.clone(),
             notice: self.notice.clone(),
             model_error: self.model_error(ports),
-            download: match self.fetch {
-                Fetch::Running(received) => Some(Download {
-                    model: SpeechModel::WhisperLargeV3Turbo,
-                    received_bytes: received,
-                    total_bytes: self.source.as_ref().map_or(0, |s| s.bytes),
+            download: match &self.fetch {
+                Fetch::Running(active) => Some(Download {
+                    model: active.model,
+                    received_bytes: active.received_bytes,
+                    total_bytes: active.total_bytes,
                 }),
-                Fetch::Idle | Fetch::Failed(_) => None,
+                Fetch::Idle | Fetch::Failed { .. } => None,
             },
             library_revision: self.library_revision,
             microphone: self.microphone.clone(),
@@ -1033,18 +1171,20 @@ impl Dictation {
     /// Why the model is missing, unless it is downloading.
     fn model_error(&self, ports: &Ports<'_>) -> Option<String> {
         let path = ports.transcriber.missing_model()?;
-        match &self.fetch {
-            Fetch::Idle => Some(model_missing(&path)),
-            Fetch::Running(_) => None,
-            Fetch::Failed(reason) => Some(download_failed(reason)),
+        if matches!(self.fetch, Fetch::Running(_)) {
+            return None;
+        }
+        match self.current_failure_reason(ports) {
+            Some(reason) => Some(download_failed(reason)),
+            None => Some(model_missing(&path)),
         }
     }
 
     /// Records how far the model's download has got and answers with the
     /// new snapshot; ignored unless a download is running.
     pub fn progress(&mut self, received: u64, ports: &Ports<'_>) -> Snapshot {
-        if let Fetch::Running(bytes) = &mut self.fetch {
-            *bytes = received;
+        if let Fetch::Running(active) = &mut self.fetch {
+            active.received_bytes = received;
             self.revision = self.revision.wrapping_add(1);
         }
         self.snapshot(ports)
@@ -1068,7 +1208,8 @@ impl Dictation {
         Ok(source)
     }
 
-    /// Download model: starts the model's download again, in any phase.
+    /// Download model: starts the model's download again, in any phase,
+    /// resolving the current normalized destination.
     ///
     /// # Errors
     ///
@@ -1076,8 +1217,8 @@ impl Dictation {
     /// installed or already downloading.
     pub fn download_model(&mut self, ports: &Ports<'_>) -> Result<Job, DictationError> {
         let source = self.download_source_ready(ports)?.clone();
-        self.fetch = Fetch::Running(0);
-        Ok(Job(Work::Download(source)))
+        let (job, ..) = self.begin_download(source, ports);
+        Ok(job)
     }
 
     fn allow(&self, action: Action, allowed: &[Phase]) -> Result<(), DictationError> {
@@ -1437,7 +1578,9 @@ impl Dictation {
     fn record_outcome(&mut self, outcome: Outcome, ports: &Ports<'_>) {
         match outcome.mark {
             Mark::Warm | Mark::Encode => {}
-            Mark::Download => self.downloaded(outcome.result, ports),
+            Mark::Download { id, model, target } => {
+                self.downloaded(id, model, &target, outcome.result, ports);
+            }
             Mark::Segment { session, index } => self.heard(session, index, outcome.result, ports),
             Mark::Summary => {
                 if let Ok(Some(_)) = outcome.result {
@@ -1506,23 +1649,44 @@ impl Dictation {
         self.finish(text, &record, ports);
     }
 
-    /// The download finished: the model is in place (and warms up in
-    /// [`ModelLifecycle::Eager`] mode, or stays cold in
-    /// [`ModelLifecycle::Managed`] mode), or the download failed and the
-    /// window offers it again.
-    fn downloaded(&mut self, result: Result<Option<cleanup::Reply>, String>, ports: &Ports<'_>) {
-        if !matches!(self.fetch, Fetch::Running(_)) {
+    /// The download finished: rechecks the captured `(model, target)` against
+    /// the current active model and normalized destination. A current success
+    /// warms up in [`ModelLifecycle::Eager`] mode (or stays cold in
+    /// [`ModelLifecycle::Managed`]); a stale success clears progress without
+    /// warming; a current failure sets `model_error`; a stale failure clears
+    /// progress without polluting the new target's `model_error`.
+    fn downloaded(
+        &mut self,
+        id: u64,
+        model: SpeechModel,
+        target: &str,
+        result: Result<Option<cleanup::Reply>, String>,
+        ports: &Ports<'_>,
+    ) {
+        if !matches!(&self.fetch, Fetch::Running(active) if active.id == id) {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
-        match result {
-            Ok(_) => {
+        let current_model = ports.transcriber.active_model();
+        let current_target = store::model_path_for(ports.files, current_model);
+        let is_current = model == current_model && target == current_target;
+        match (result, is_current) {
+            (Ok(_), true) => {
                 self.fetch = Fetch::Idle;
                 if self.lifecycle == ModelLifecycle::Eager {
                     self.queue(vec![Job(Work::Warm)], ports);
                 }
             }
-            Err(reason) => self.fetch = Fetch::Failed(reason),
+            (Ok(_) | Err(_), false) => {
+                self.fetch = Fetch::Idle;
+            }
+            (Err(reason), true) => {
+                self.fetch = Fetch::Failed {
+                    model,
+                    target: target.to_string(),
+                    reason,
+                };
+            }
         }
     }
 

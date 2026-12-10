@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 
 import { DEFAULT_PAUSE_SHORTCUT, DEFAULT_TOGGLE_SHORTCUT, LEGAL } from '../../src/lib/format';
 import {
+  CATALOG_MODELS,
   COPIED,
   DEFAULT_LEARNED_VOCABULARY,
   DEFAULT_MODEL_FOLDER,
@@ -35,6 +36,7 @@ import {
   MOCK_SUMMARY,
   MOCK_VOCABULARY,
   MOCK_VERSION,
+  MODEL_BUSY,
   MODEL_BYTES,
   modelMissing,
   NO_DOWNLOAD,
@@ -138,14 +140,24 @@ async function settled(): Promise<void> {
 test.describe('the mock speaks the Rust JSON shapes', () => {
   test('every snapshot field, with the types the fixture allows', async () => {
     const allowedTypes = types([shapes.snapshot ?? {}, shapes.snapshotFailed ?? {}, shapes.snapshotPaused ?? {}, shapes.snapshotDownloading ?? {}, shapes.snapshotPostProcessing ?? {}]);
-    const downloading = new Mock('?model=download&speechModel=parakeet-tdt-0.6b-v3');
+    const downloadingDefault = new Mock('?model=download&hold=download');
+    const downloading = new Mock('?model=download&hold=download&speechModel=parakeet-tdt-0.6b-v3');
     const failed = new Mock('?model=fail');
     await finished(failed);
-    const snapshots = [downloading.snapshot(), failed.snapshot(), new Mock('?leftover=1').snapshot()];
-    expect(downloading.snapshot().download).not.toBeNull();
-    expect(downloading.snapshot().download?.model).toBe(MOCK_EFFECTIVE_MODEL);
+    const snapshots = [downloadingDefault.snapshot(), downloading.snapshot(), failed.snapshot(), new Mock('?leftover=1').snapshot()];
+    expect(downloadingDefault.snapshot().download).toEqual({
+      model: MOCK_EFFECTIVE_MODEL,
+      receivedBytes: 0,
+      totalBytes: MODEL_BYTES,
+    });
+    expect(downloadingDefault.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+    expect(downloading.snapshot().download).toEqual({
+      model: 'parakeet-tdt-0.6b-v3',
+      receivedBytes: 0,
+      totalBytes: CATALOG_MODELS['parakeet-tdt-0.6b-v3'].bytes,
+    });
     expect(downloading.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
-    expect(downloading.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+    expect(downloading.snapshot().effectiveModel).toBe('parakeet-tdt-0.6b-v3');
     expect(failed.snapshot().modelError).not.toBeNull();
     for (const phase of PHASES) snapshots.push((await at(phase)).snapshot());
     for (const s of snapshots) {
@@ -235,7 +247,8 @@ test('the sentences are the core sentences', () => {
   expect(downloadFailed('offline')).toBe('Could not download the speech model: offline.');
   expect(DOWNLOADING).toBe('The speech model is still downloading.');
   expect(NO_DOWNLOAD).toBe('The speech model is already installed or downloading.');
-  expect(MODEL_BYTES).toBe(1_624_555_275);
+  expect(MODEL_BUSY).toBe('The speech model is busy.');
+  expect(MODEL_BYTES).toBe(886_381_728);
   expect(partFailed(2, 3, 'boom')).toBe('Part 2 of 3 could not be transcribed: boom. Retry to try again.');
   expect(leftover(1)).toBe(
     'The last session was not transcribed. Retry to transcribe its 1 recorded part, or start a new session.',
@@ -628,9 +641,11 @@ test('the missing-model sentence names the resolved model folder, and follows a 
   const internals = mock as unknown as ModelInternals;
   internals.modelPresent = false;
   internals.received = null;
-  expect(internals.modelError()).toBe(modelMissing(`${DEFAULT_MODEL_FOLDER}/ggml-large-v3-turbo.bin`));
+  expect(internals.modelError()).toBe(modelMissing(`${DEFAULT_MODEL_FOLDER}/whisper-large-v3-turbo-Q8_0.gguf`));
   await mock.settingsSet({ ...(await mock.settingsGet()), modelFolder: '/x/models', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT });
-  expect(internals.modelError()).toBe(modelMissing('/x/models/ggml-large-v3-turbo.bin'));
+  expect(internals.modelError()).toBe(modelMissing('/x/models/whisper-large-v3-turbo-Q8_0.gguf'));
+  await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'qwen3-asr-1.7b', toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT });
+  expect(internals.modelError()).toBe(modelMissing('/x/models/Qwen3-ASR-1.7B-Q8_0.gguf'));
 });
 
 test('the model folder panel picks ?picked=, a default, or nothing, and fails on request', async () => {
@@ -1293,11 +1308,12 @@ test('a toggle on the pause chord leaves the mock with no pause shortcut', async
   expect((await new Mock('?toggleShortcut=Opt+Cmd+P&pauseShortcut=Cmd+Opt+P').settingsGet()).pauseShortcut).toBe('');
 });
 
-test('speechModel normalizes, keeps requested/effective independent, and advances revision/notifies only on changed request', async () => {
+test('speechModel normalizes, resolves CPU policy, refuses while busy, and advances revision/notifies only on changed request', async () => {
   expect(shapes.snapshot?.requestedModel).toBe('parakeet-tdt-0.6b-v3');
   expect(shapes.snapshot?.effectiveModel).toBe('whisper-large-v3-turbo');
   expect(shapes.snapshotFailed?.requestedModel).toBeNull();
   expect((shapes.snapshotDownloading?.download as Record<string, unknown> | undefined)?.model).toBe('whisper-large-v3-turbo');
+  expect((shapes.snapshotDownloading?.download as Record<string, unknown> | undefined)?.totalBytes).toBe(MODEL_BYTES);
   expect(shapes.settings?.speechModel).toBe('parakeet-tdt-0.6b-v3');
 
   expect(parseSpeechModel(undefined)).toBeNull();
@@ -1324,29 +1340,31 @@ test('speechModel normalizes, keeps requested/effective independent, and advance
   expect(mock.snapshot().revision).toBe(initialRev);
   expect(seen).toEqual([]);
 
-  // Changing to a recognized ID bumps revision once and notifies once; effectiveModel stays independent.
+  // Changing to a recognized ID bumps revision once and notifies once; effectiveModel follows the explicit request.
   const picked = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' });
   expect(picked.speechModel).toBe('parakeet-tdt-0.6b-v3');
   expect(mock.snapshot().revision).toBe(initialRev + 1);
   expect(mock.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
-  expect(mock.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+  expect(mock.snapshot().effectiveModel).toBe('parakeet-tdt-0.6b-v3');
   expect(seen).toHaveLength(1);
   expect(seen[0]?.revision).toBe(initialRev + 1);
   expect(seen[0]?.requestedModel).toBe('parakeet-tdt-0.6b-v3');
-  expect(seen[0]?.effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+  expect(seen[0]?.effectiveModel).toBe('parakeet-tdt-0.6b-v3');
 
   // Repeating the same recognized ID is a no-op for revision and notification.
   await mock.settingsSet({ ...(await mock.settingsGet()), summaries: true, speechModel: 'parakeet-tdt-0.6b-v3' });
   expect(mock.snapshot().revision).toBe(initialRev + 1);
   expect(seen).toHaveLength(1);
 
-  // Changing via unknown string normalizes to Automatic and notifies once.
+  // Changing via unknown string normalizes to Automatic (default CPU policy -> Whisper) and notifies once.
   const resetByUnknown = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'unknown-reset' });
   expect(resetByUnknown.speechModel).toBe('');
   expect(mock.snapshot().revision).toBe(initialRev + 2);
   expect(mock.snapshot().requestedModel).toBeNull();
+  expect(mock.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
   expect(seen).toHaveLength(2);
   expect(seen[1]?.requestedModel).toBeNull();
+  expect(seen[1]?.effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
 
   // Omitting speechModel at runtime defaults to Automatic when changing back from a recognized ID.
   await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'qwen3-asr-1.7b' });
@@ -1357,8 +1375,38 @@ test('speechModel normalizes, keeps requested/effective independent, and advance
   const resetByOmit = await mock.settingsSet(withoutSpeechModel);
   expect(resetByOmit.speechModel).toBe('');
   expect(mock.snapshot().requestedModel).toBeNull();
+  expect(mock.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
   expect(mock.snapshot().revision).toBe(initialRev + 4);
   expect(seen).toHaveLength(4);
+
+  // Busy phases (recording, paused, transcribing) and active downloads refuse changed speechModel without saving or announcing.
+  for (const phase of ['recording', 'paused', 'transcribing'] as const) {
+    const busy = await at(phase);
+    const busySeen: Snapshot[] = [];
+    busy.onChange((s) => busySeen.push(s));
+    const revBefore = busy.snapshot().revision;
+    await expect(busy.settingsSet({ ...(await busy.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' })).rejects.toThrow(MODEL_BUSY);
+    expect(busy.snapshot().revision, phase).toBe(revBefore);
+    expect(busy.snapshot().requestedModel, phase).toBeNull();
+    expect((await busy.settingsGet()).speechModel, phase).toBe('');
+    expect(busySeen, phase).toEqual([]);
+    // Non-speechModel changes still save while busy.
+    const kept = await busy.settingsSet({ ...(await busy.settingsGet()), summaries: false, speechModel: '' });
+    expect(kept.summaries, phase).toBe(false);
+    expect(busy.snapshot().revision, phase).toBe(revBefore);
+  }
+
+  const busyDownload = new Mock('?model=download&hold=download');
+  const dlSeen: Snapshot[] = [];
+  busyDownload.onChange((s) => dlSeen.push(s));
+  const dlRev = busyDownload.snapshot().revision;
+  await expect(busyDownload.settingsSet({ ...(await busyDownload.settingsGet()), speechModel: 'qwen3-asr-1.7b' })).rejects.toThrow(MODEL_BUSY);
+  expect(busyDownload.snapshot().revision).toBe(dlRev);
+  expect(busyDownload.snapshot().requestedModel).toBeNull();
+  expect(busyDownload.snapshot().download?.model).toBe(MOCK_EFFECTIVE_MODEL);
+  expect(dlSeen).toEqual([]);
+  busyDownload.handle.release('download');
+  await finished(busyDownload);
 
   // Failed settingsSet leaves revision and requestedModel untouched and emits no notification.
   const failing = new Mock('?fail=settings_set&speechModel=parakeet-tdt-0.6b-v3');

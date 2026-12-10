@@ -5830,8 +5830,6 @@ mod tests {
 
     #[test]
     fn speech_model_busy_and_job_classification_cover_all_states_and_work_kinds() {
-        use scriber_core::download::Source;
-
         // Busy classification across all 7 phases when not downloading.
         for phase in PHASES {
             let w = World::default();
@@ -5851,7 +5849,7 @@ mod tests {
         let w = World::default();
         *w.transcriber.missing.borrow_mut() = Some("/m.bin".to_string());
         let p = w.ports();
-        let dl_session = Dictation::launch_from(Source::default(), &p);
+        let dl_session = Dictation::launch_from(SpeechModel::WhisperLargeV3Turbo.source(), &p);
         assert!(
             dl_session.speech_model_busy(),
             "running fetch marks session busy even in Idle"
@@ -5907,7 +5905,7 @@ mod tests {
         let w = World::default();
         *w.transcriber.missing.borrow_mut() = Some("/m.bin".to_string());
         let p = w.ports();
-        let mut dl = Dictation::launch_from(scriber_core::download::Source::default(), &p);
+        let mut dl = Dictation::launch_from(SpeechModel::WhisperLargeV3Turbo.source(), &p);
         let download_job = w.queue.jobs.borrow_mut().remove(0);
         let dl_snap = dl.complete(download_job.failed("the worker panicked"), &p);
         assert_eq!(dl_snap.download, None, "download cleared");
@@ -6636,7 +6634,7 @@ mod tests {
 
         // All four launch combinations initialize requested_model from disk
         // and report active_model independently.
-        let src = scriber_core::download::Source::default();
+        let src = SpeechModel::WhisperLargeV3Turbo.source();
         for (label, d) in [
             ("eager_local", Dictation::launch_local(&p)),
             ("eager_download", Dictation::launch_from(src.clone(), &p)),
