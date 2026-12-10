@@ -116,6 +116,7 @@
   }: Props = $props();
 
   let dialog = $state<HTMLDialogElement>();
+  let settingsBody = $state<HTMLDivElement>();
   let silenceSplit = $state<HTMLSelectElement>();
   let connectButton = $state<HTMLButtonElement>();
   let noticesButton = $state<HTMLButtonElement>();
@@ -167,12 +168,15 @@
     if (target === 'connect' && connectButton !== undefined) {
       connectButton.focus();
     } else {
+      if (settingsBody !== undefined) {
+        settingsBody.scrollTop = 0;
+      }
       const ready = untrack(() => speechCatalogReady);
       const checked = ready ? checkedSpeechRadio() : null;
       if (checked !== null) {
-        checked.focus();
+        checked.focus({ preventScroll: true });
       } else {
-        silenceSplit?.focus();
+        silenceSplit?.focus({ preventScroll: true });
         if (!ready && silenceSplit !== undefined && document.activeElement === silenceSplit) {
           pendingFallbackFocus = true;
         }
@@ -184,7 +188,7 @@
     if (!open || showNotices || !pendingFallbackFocus || !speechCatalogReady) return;
     pendingFallbackFocus = false;
     if (silenceSplit === undefined || document.activeElement !== silenceSplit) return;
-    checkedSpeechRadio()?.focus();
+    checkedSpeechRadio()?.focus({ preventScroll: true });
   });
 
   function handleDialogClose(): void {
@@ -258,7 +262,7 @@
       <Icon name="xmark" />
     </button>
   </div>
-  <div class="settings-body">
+  <div class="settings-body" bind:this={settingsBody}>
   {#if showNotices}
     <Notices onclose={() => { void closeNotices(); }} />
   {:else}

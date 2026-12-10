@@ -480,6 +480,34 @@ function modal(page: Page) {
   return page.getByRole('dialog', { name: 'Settings' });
 }
 
+function settingsBody(page: Page) {
+  return modal(page).locator('.settings-body');
+}
+
+async function settingsScrollTop(page: Page): Promise<number> {
+  return settingsBody(page).evaluate((el) => el.scrollTop);
+}
+
+async function expectSettingsTopInScrollport(page: Page): Promise<void> {
+  const heading = modal(page).getByRole('heading', { level: 3, name: 'Speech model', exact: true });
+  const parakeet = modal(page).locator('.engine[data-model="parakeet-tdt-0.6b-v3"]');
+  const [bodyBox, headingBox, parakeetBox] = await Promise.all([
+    settingsBody(page).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top + el.clientTop, bottom: r.top + el.clientTop + el.clientHeight };
+    }),
+    heading.boundingBox(),
+    parakeet.boundingBox(),
+  ]);
+  expect(headingBox).not.toBeNull();
+  expect(parakeetBox).not.toBeNull();
+  if (headingBox === null || parakeetBox === null) throw new Error('missing Settings top geometry');
+  expect(headingBox.y).toBeGreaterThanOrEqual(bodyBox.top);
+  expect(headingBox.y + headingBox.height).toBeLessThanOrEqual(bodyBox.bottom);
+  expect(parakeetBox.y).toBeGreaterThanOrEqual(bodyBox.top);
+  expect(parakeetBox.y).toBeLessThan(bodyBox.bottom);
+}
+
 test('Settings is a native modal dialog over a dimming overlay', async ({ page }) => {
   await open(page);
   await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
@@ -530,17 +558,32 @@ test('a modal taller than the window scrolls inside itself', async ({ page }) =>
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
 });
 
-test('the checked speech model radio has the focus on opening, by click or by Enter', async ({ page }) => {
+test('the checked speech model radio has the focus on opening, by click or by Enter, with the body scrolled to the top', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 520, height: 380 });
   await open(page);
   await button(page, 'Settings').click();
   const whisper = modal(page).getByRole('radio', { name: /Whisper large-v3-turbo/ });
   await expect(whisper).toBeChecked();
   await expect(whisper).toBeFocused();
+  expect(await settingsBody(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect(await settingsScrollTop(page)).toBe(0);
+  await expectSettingsTopInScrollport(page);
+
+  await settingsBody(page).evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  expect(await settingsScrollTop(page)).toBeGreaterThan(0);
+
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await button(page, 'Settings').focus();
   await page.keyboard.press('Enter');
+  await expect(whisper).toBeChecked();
   await expect(whisper).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(0);
+  await expectSettingsTopInScrollport(page);
 });
 
 test('Tab stays inside the modal', async ({ page }) => {
@@ -993,16 +1036,22 @@ test('Speech model cards display catalog names, publishers, summaries and five c
 test('ordinary-open focus falls back to silence split while loading, transfers on arrival, preserves user-moved focus, and supports keyboard navigation', async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 520, height: 380 });
   await open(page, { hold: 'speech_models' });
   await button(page, 'Settings').click();
   await expect(splitSelect(page)).toBeFocused();
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeDisabled();
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).not.toBeChecked();
+  expect(await settingsBody(page).evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect(await settingsScrollTop(page)).toBe(0);
+  await expectSettingsTopInScrollport(page);
 
-  // Delayed catalog arrival transfers fallback focus to the checked verified radio.
+  // Delayed catalog arrival transfers fallback focus to the checked verified radio without shifting scroll.
   await release(page, 'speech_models');
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeChecked();
   await expect(modelRadio(page, 'whisper-large-v3-turbo')).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(0);
+  await expectSettingsTopInScrollport(page);
 
   // Keyboard navigation inside the Speech model radiogroup switches installed models.
   await page.keyboard.press('ArrowUp');
@@ -1016,16 +1065,35 @@ test('ordinary-open focus falls back to silence split while loading, transfers o
   const beforeCoalesce = await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0);
   await button(page, 'Settings').click();
   await expect(splitSelect(page)).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(0);
   await page.keyboard.press('Escape');
   await nextFrame(page);
   await button(page, 'Settings').click();
   await expect(splitSelect(page)).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(0);
   expect(await page.evaluate(() => window.__mockBridge?.speechModelListings ?? 0)).toBe(beforeCoalesce + 1);
   await copySoundSwitch(page).focus();
   await expect(copySoundSwitch(page)).toBeFocused();
   await release(page, 'speech_models');
   await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
   await expect(copySoundSwitch(page)).toBeFocused();
+
+  // Reopen after scrolling down, then scroll mid-load while #silence-split keeps focus: release preserves the user's scroll offset.
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await hold(page, 'speech_models');
+  await button(page, 'Settings').click();
+  await expect(splitSelect(page)).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(0);
+  await settingsBody(page).evaluate((el) => {
+    el.scrollTop = 120;
+  });
+  const midLoadScroll = await settingsScrollTop(page);
+  expect(midLoadScroll).toBeGreaterThan(0);
+  await release(page, 'speech_models');
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeChecked();
+  await expect(modelRadio(page, 'parakeet-tdt-0.6b-v3')).toBeFocused();
+  expect(await settingsScrollTop(page)).toBe(midLoadScroll);
 });
 
 test('choosing an installed speech model radio persists across reopening Settings', async ({ page }) => {
