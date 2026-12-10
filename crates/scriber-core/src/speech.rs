@@ -27,9 +27,9 @@ const QWEN_BYTES: u64 = 2_185_030_624;
 const QWEN_SHA256: &str = "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7";
 
 const WHISPER_REPO: &str = "handy-computer/whisper-large-v3-turbo-gguf";
-const WHISPER_FILE: &str = "whisper-large-v3-turbo-F16.gguf";
-const WHISPER_BYTES: u64 = 1_625_935_488;
-const WHISPER_SHA256: &str = "c8506ddfa3d4eb9279170d722a75422db00dbdbd7618531bbb81926e0598eb8f";
+const WHISPER_FILE: &str = "whisper-large-v3-turbo-Q8_0.gguf";
+const WHISPER_BYTES: u64 = 886_381_728;
+const WHISPER_SHA256: &str = "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220";
 
 /// Derives a pinned Hugging Face `resolve/main` URL from `repo` and `filename`.
 fn resolve_url(repo: &str, filename: &str) -> String {
@@ -48,7 +48,7 @@ pub enum SpeechModel {
     /// Alibaba Qwen3-ASR 1.7B (8-bit quantized GGUF).
     #[serde(rename = "qwen3-asr-1.7b")]
     Qwen3Asr17b,
-    /// `OpenAI` Whisper large-v3-turbo (provisional F16 GGUF).
+    /// `OpenAI` Whisper large-v3-turbo (8-bit quantized GGUF, pinned by Gate 1).
     #[serde(rename = "whisper-large-v3-turbo")]
     WhisperLargeV3Turbo,
 }

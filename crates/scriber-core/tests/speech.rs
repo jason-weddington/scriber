@@ -80,11 +80,11 @@ mod tests {
                 SpeechModelSpec {
                     id: SpeechModel::WhisperLargeV3Turbo,
                     name: "Whisper large-v3-turbo".to_string(),
-                    filename: "whisper-large-v3-turbo-F16.gguf".to_string(),
-                    bytes: 1_625_935_488,
-                    sha256: "c8506ddfa3d4eb9279170d722a75422db00dbdbd7618531bbb81926e0598eb8f"
+                    filename: "whisper-large-v3-turbo-Q8_0.gguf".to_string(),
+                    bytes: 886_381_728,
+                    sha256: "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220"
                         .to_string(),
-                    url: "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-F16.gguf"
+                    url: "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf"
                         .to_string(),
                     languages: "99 languages".to_string(),
                     licence: "MIT".to_string(),
@@ -101,6 +101,11 @@ mod tests {
                 },
             ],
             "exact catalog specs"
+        );
+        assert_eq!(
+            SpeechModel::WhisperLargeV3Turbo.spec(),
+            models[2],
+            "WhisperLargeV3Turbo.spec returns the pinned Gate 1 Q8_0 artifact record"
         );
     }
 
@@ -120,7 +125,7 @@ mod tests {
             (
                 SpeechModel::WhisperLargeV3Turbo,
                 "whisper-large-v3-turbo",
-                "whisper-large-v3-turbo-F16.gguf",
+                "whisper-large-v3-turbo-Q8_0.gguf",
             ),
         ] {
             assert_eq!(model.id(), id, "{id}: id");
@@ -412,7 +417,7 @@ mod tests {
         );
         assert_eq!(
             model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
-            "models/whisper-large-v3-turbo-F16.gguf",
+            "models/whisper-large-v3-turbo-Q8_0.gguf",
             "default Whisper GGUF path"
         );
 
@@ -431,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             model_path_for(&files, SpeechModel::WhisperLargeV3Turbo),
-            "/shared/models/whisper-large-v3-turbo-F16.gguf",
+            "/shared/models/whisper-large-v3-turbo-Q8_0.gguf",
             "configured Whisper GGUF path"
         );
 

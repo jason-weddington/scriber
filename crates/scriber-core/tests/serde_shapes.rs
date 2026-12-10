@@ -584,18 +584,37 @@ mod tests {
         );
         assert_eq!(
             models[2].get("filename"),
-            Some(&json!("whisper-large-v3-turbo-F16.gguf")),
+            Some(&json!("whisper-large-v3-turbo-Q8_0.gguf")),
             "fixture row 2 filename"
         );
         assert_eq!(
             models[2].get("bytes"),
-            Some(&json!(1_625_935_488_u64)),
+            Some(&json!(886_381_728_u64)),
             "fixture row 2 bytes"
+        );
+        assert_eq!(
+            models[2].get("sha256"),
+            Some(&json!(
+                "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220"
+            )),
+            "fixture row 2 sha256"
+        );
+        assert_eq!(
+            models[2].get("url"),
+            Some(&json!(
+                "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf"
+            )),
+            "fixture row 2 url"
         );
         assert_eq!(
             models[2].get("languages"),
             Some(&json!("99 languages")),
             "fixture row 2 languages"
+        );
+        assert_eq!(
+            models[2].get("licence"),
+            Some(&json!("MIT")),
+            "fixture row 2 licence"
         );
         assert_eq!(
             json.get("installed"),
