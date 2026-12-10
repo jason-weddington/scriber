@@ -1375,6 +1375,23 @@ pub(crate) async fn dispatch_text_rpc(state: &ServerState, conn_id: u64, text: &
     }
 }
 
+async fn call_empty_blocking<T: Serialize + Send + 'static>(
+    state: &ServerState,
+    id: u32,
+    call: &str,
+    args: Value,
+    f: impl FnOnce(Engine) -> T + Send + 'static,
+) -> Result<String, String> {
+    if serde_json::from_value::<EmptyArgs>(args).is_err() {
+        return Err(format!("Invalid arguments for {call}."));
+    }
+    let engine = state.engine.clone();
+    run_blocking(Box::new(move || f(engine)))
+        .await
+        .map(|val| serialize_ok(id, val))
+        .map_err(str::to_string)
+}
+
 async fn dispatch_engine_call(
     state: &ServerState,
     conn_id: u64,
@@ -1383,34 +1400,14 @@ async fn dispatch_engine_call(
     args: Value,
 ) -> String {
     let result = match call {
-        "dictation_state" => {
-            if serde_json::from_value::<EmptyArgs>(args).is_err() {
-                Err("Invalid arguments for dictation_state.".to_string())
-            } else {
-                let engine = state.engine.clone();
-                run_blocking(Box::new(move || engine.state()))
-                    .await
-                    .map(|s| serialize_ok(id, s))
-                    .map_err(str::to_string)
-            }
-        }
+        "dictation_state" => call_empty_blocking(state, id, call, args, |e| e.state()).await,
         "dictation_act" => match serde_json::from_value::<DictationActArgs>(args) {
             Ok(parsed) => run_dictation_act(state, conn_id, parsed.action, parsed.text)
                 .await
                 .map(|s| serialize_ok(id, s)),
             Err(_) => Err("Invalid arguments for dictation_act.".to_string()),
         },
-        "library_list" => {
-            if serde_json::from_value::<EmptyArgs>(args).is_err() {
-                Err("Invalid arguments for library_list.".to_string())
-            } else {
-                let engine = state.engine.clone();
-                run_blocking(Box::new(move || engine.library()))
-                    .await
-                    .map(|entries| serialize_ok(id, entries))
-                    .map_err(str::to_string)
-            }
-        }
+        "library_list" => call_empty_blocking(state, id, call, args, |e| e.library()).await,
         "library_get" => match serde_json::from_value::<LibraryIdArgs>(args) {
             Ok(parsed) => {
                 let engine = state.engine.clone();
@@ -1434,16 +1431,12 @@ async fn dispatch_engine_call(
             }
             Err(_) => Err("Invalid arguments for library_copy.".to_string()),
         },
-        "settings_get" => {
-            if serde_json::from_value::<EmptyArgs>(args).is_err() {
-                Err("Invalid arguments for settings_get.".to_string())
-            } else {
-                let engine = state.engine.clone();
-                run_blocking(Box::new(move || engine.settings()))
-                    .await
-                    .map(|s| serialize_ok(id, s))
-                    .map_err(str::to_string)
-            }
+        "settings_get" => call_empty_blocking(state, id, call, args, |e| e.settings()).await,
+        "speech_models" => {
+            call_empty_blocking(state, id, call, args, |e| {
+                e.model_status().speech_models_info()
+            })
+            .await
         }
         "settings_set" => match serde_json::from_value::<SettingsSetArgs>(args) {
             Ok(parsed) => {

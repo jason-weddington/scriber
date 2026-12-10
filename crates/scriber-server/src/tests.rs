@@ -3,7 +3,7 @@
 
 mod fakes;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use scriber_core::model::{Action, LibraryEntry, Phase, Settings, Snapshot};
+use scriber_core::speech::SpeechModelsInfo;
 use scriber_engine::{
-    DataDir, Event, LexiconSource, ModelSource, ShutdownReport, Source, SpeechModel, StreamRecorder,
+    CatalogTestEnv, DataDir, Engine, Event, LexiconSource, ModelLifecycle, ModelSource,
+    ShutdownReport, Source, SpeechModel, StreamRecorder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -37,8 +39,8 @@ use crate::tests::fakes::{
     closed_loopback_url, http_get, loud_pcm16, pcm16_le_bytes, spawn_http_stub,
 };
 use crate::{
-    AuthMode, DEFAULT_BIND, DEFAULT_DATA_SUBPATH, DEFAULT_WEB_DIR, OsSignals, ServerConfig,
-    StartupError, main as entry_main, open_production_engine, persist_model_folder,
+    AuthMode, DEFAULT_BIND, DEFAULT_DATA_SUBPATH, DEFAULT_WEB_DIR, EngineFactory, OsSignals,
+    ServerConfig, StartupError, main as entry_main, open_production_engine, persist_model_folder,
     production_engine_config, run_cli, run_lifecycle, run_production, select_shutdown_trigger,
     serve_axum,
 };
@@ -60,6 +62,19 @@ impl TestServer {
         bundle: FakeEngineBundle,
         hooks: Arc<dyn ServerHooks>,
     ) -> Self {
+        Self::start_with_factory(
+            config,
+            hooks,
+            Box::new(move |data_dir, recorder, ev| bundle.open(data_dir, recorder, ev)),
+        )
+        .await
+    }
+
+    async fn start_with_factory(
+        config: ServerConfig,
+        hooks: Arc<dyn ServerHooks>,
+        open_engine: EngineFactory,
+    ) -> Self {
         let (diag, events) = Diagnostics::recording();
         let (bound_tx, bound_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -68,7 +83,7 @@ impl TestServer {
                 config,
                 diag,
                 hooks,
-                Box::new(move |data_dir, recorder, ev| bundle.open(data_dir, recorder, ev)),
+                open_engine,
                 Box::new(move |addr| {
                     let _sent = bound_tx.send(addr);
                 }),
@@ -1671,6 +1686,7 @@ async fn recoverable_authenticated_errors_and_continuation() {
         (49, "input_devices", json!({ "extra": 1 })),
         (50, "window_fullscreen", json!({ "extra": 1 })),
         (51, "vocabulary_open", json!({ "extra": 1 })),
+        (52, "speech_models", json!({ "extra": 1 })),
     ] {
         let (rep, _) = client.call(idx, call, bad_args).await;
         assert_eq!(rep["id"], idx, "invalid args for {call} preserves id");
@@ -3674,5 +3690,162 @@ async fn settings_set_rejects_speech_model_change_while_busy_over_websocket() {
     );
 
     drop(c1);
+    let _rep = srv.stop("signal").await;
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn assert_same_json_shape(actual: &Value, expected: &Value, path: &str) {
+    assert_eq!(
+        json_kind(actual),
+        json_kind(expected),
+        "JSON type mismatch at {path}"
+    );
+    match (actual, expected) {
+        (Value::Object(act_obj), Value::Object(exp_obj)) => {
+            assert_eq!(
+                sorted_object_keys(actual),
+                sorted_object_keys(expected),
+                "JSON object keys mismatch at {path}"
+            );
+            for (key, exp_val) in exp_obj {
+                let act_val = act_obj.get(key).unwrap();
+                assert_same_json_shape(act_val, exp_val, &format!("{path}.{key}"));
+            }
+        }
+        (Value::Array(act_arr), Value::Array(exp_arr)) => {
+            if let Some(exp_first) = exp_arr.first() {
+                for (i, exp_item) in exp_arr.iter().enumerate() {
+                    assert_same_json_shape(exp_item, exp_first, &format!("{path}[fixture:{i}]"));
+                }
+                for (i, act_item) in act_arr.iter().enumerate() {
+                    assert_same_json_shape(act_item, exp_first, &format!("{path}[{i}]"));
+                }
+            }
+        }
+        (
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_),
+        ) => {}
+        _ => panic!("unreachable mismatched JSON variants at {path}"),
+    }
+}
+
+#[tokio::test]
+async fn speech_models_rpc_catalog_verification_schema_and_recovery() {
+    let dir = TempDir::new().unwrap();
+    let cfg = base_config(
+        &dir,
+        dir.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    let models_dir = cfg.data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+
+    let valid_bytes = b"synthetic-verified-parakeet-gguf";
+    let valid_sha = format!("{:x}", Sha256::digest(valid_bytes));
+    let valid_len = u64::try_from(valid_bytes.len()).unwrap();
+    let artifact_digests: BTreeMap<SpeechModel, (u64, String)> = SpeechModel::ALL
+        .into_iter()
+        .map(|model| (model, (valid_len, valid_sha.clone())))
+        .collect();
+
+    // Only Parakeet passes verification; Qwen has invalid bytes; Whisper is absent.
+    std::fs::write(
+        models_dir.join(SpeechModel::ParakeetTdt06bV3.filename()),
+        valid_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        models_dir.join(SpeechModel::Qwen3Asr17b.filename()),
+        b"corrupt-qwen-file",
+    )
+    .unwrap();
+
+    let mut srv = TestServer::start_with_factory(
+        cfg,
+        Arc::new(NoopHooks),
+        Box::new(move |data_dir, recorder, ev| {
+            let mut engine_cfg = production_engine_config(data_dir, ModelSource::Catalog, recorder);
+            engine_cfg.lexicon = LexiconSource::None;
+            engine_cfg.model_lifecycle = ModelLifecycle::Managed;
+            Engine::open_catalog_for_test(
+                engine_cfg,
+                CatalogTestEnv {
+                    devices: Vec::new(),
+                    artifact_digests,
+                    downloader: Box::new(FakeDownloader::default()),
+                    on_load: Arc::new(|_path, _dev| Ok("cpu".to_string())),
+                    on_drop: Arc::new(|| {}),
+                },
+                ev,
+            )
+        }),
+    )
+    .await;
+
+    let mut client = TestWsClient::connect(srv.addr).await;
+    let (_hello, _boot) = client.hello(TEST_TOKEN).await;
+
+    // Extra argument field returns correlated Invalid arguments error.
+    let (bad_rep, _) = client
+        .call(101, "speech_models", json!({ "extra": 1 }))
+        .await;
+    assert_eq!(
+        bad_rep,
+        json!({ "id": 101, "err": "Invalid arguments for speech_models." }),
+        "extra argument field in speech_models returns correlated Invalid arguments error"
+    );
+
+    // Valid speech_models succeeds on the same authenticated socket after invalid arguments.
+    let (ok_rep, _) = client.call(102, "speech_models", json!({})).await;
+    assert_eq!(
+        ok_rep["id"],
+        json!(102),
+        "valid speech_models reply carries matching request id"
+    );
+    assert!(
+        ok_rep.get("err").is_none(),
+        "valid speech_models reply has no err field: {ok_rep}"
+    );
+
+    let expected = SpeechModelsInfo::new([SpeechModel::ParakeetTdt06bV3]);
+    assert_eq!(
+        ok_rep["ok"],
+        serde_json::to_value(&expected).unwrap(),
+        "speech_models ok payload matches SpeechModelsInfo::new with only the verified model"
+    );
+    let parsed: SpeechModelsInfo = serde_json::from_value(ok_rep["ok"].clone()).unwrap();
+    assert_eq!(
+        parsed, expected,
+        "speech_models ok payload deserializes to SpeechModelsInfo"
+    );
+
+    // Compare response field names and nested JSON types against bridge-shapes.json
+    // dynamically, including tradeoffs structure independently of string values.
+    let bridge: Value = serde_json::from_str(BRIDGE_FIXTURE).unwrap();
+    let fixture_info = &bridge["speechModelsInfo"];
+    assert_same_json_shape(&ok_rep["ok"], fixture_info, "speechModelsInfo");
+    assert_eq!(
+        ok_rep["ok"]["models"].as_array().unwrap().len(),
+        fixture_info["models"].as_array().unwrap().len(),
+        "speech_models returns the full catalog length from bridge-shapes.json"
+    );
+    assert_eq!(
+        ok_rep["ok"]["installed"],
+        json!(["parakeet-tdt-0.6b-v3"]),
+        "installed lists only the model whose synthetic file passed verification"
+    );
+
+    drop(client);
     let _rep = srv.stop("signal").await;
 }
