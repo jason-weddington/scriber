@@ -256,25 +256,29 @@ impl Job {
             Work::Download(source) => {
                 let configured = settings::load(ports.files).model_folder;
                 let target = store::model_path_in(&configured);
-                let partial = format!("{target}.part");
-                let result =
-                    download::fetch_to(&target, source, ports.files, ports.downloader, progress);
+                let report = download::fetch_to_report(
+                    &target,
+                    source,
+                    ports.files,
+                    ports.downloader,
+                    progress,
+                );
                 log_model(
                     ports,
                     &DownloadLine {
                         event: "download",
                         configured: &configured,
                         target: &target,
-                        partial: &partial,
-                        outcome: if result.is_ok() {
+                        partial: report.partial.as_deref(),
+                        outcome: if report.result.is_ok() {
                             "downloaded"
                         } else {
                             "failed"
                         },
-                        error: result.as_ref().err().cloned(),
+                        error: report.result.as_ref().err().cloned(),
                     },
                 );
-                result.map(|()| None)
+                report.result.map(|()| None)
             }
             Work::Segment { samples, .. } if is_silent(samples) => Ok(None),
             Work::Segment {
@@ -484,7 +488,7 @@ struct LaunchLine<'a> {
     event: &'static str,
     configured: &'a str,
     target: &'a str,
-    partial: &'a str,
+    partial: Option<&'a str>,
     outcome: &'static str,
 }
 
@@ -494,7 +498,7 @@ struct DownloadLine<'a> {
     event: &'static str,
     configured: &'a str,
     target: &'a str,
-    partial: &'a str,
+    partial: Option<&'a str>,
     outcome: &'static str,
     error: Option<String>,
 }
@@ -774,14 +778,13 @@ impl Dictation {
             this.fetch = Fetch::Running(0);
             let configured = settings::load(ports.files).model_folder;
             let target = store::model_path_in(&configured);
-            let partial = format!("{target}.part");
             log_model(
                 ports,
                 &LaunchLine {
                     event: "launch",
                     configured: &configured,
                     target: &target,
-                    partial: &partial,
+                    partial: None,
                     outcome: "download",
                 },
             );
@@ -789,14 +792,13 @@ impl Dictation {
         } else {
             let configured = settings::load(ports.files).model_folder;
             let target = store::model_path_in(&configured);
-            let partial = format!("{target}.part");
             log_model(
                 ports,
                 &LaunchLine {
                     event: "launch",
                     configured: &configured,
                     target: &target,
-                    partial: &partial,
+                    partial: None,
                     outcome: "already_installed",
                 },
             );

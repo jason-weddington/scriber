@@ -270,6 +270,26 @@ pub trait Files {
     ///
     /// The file cannot be renamed.
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError>;
+
+    /// Atomically reserves an exclusively created empty sibling partial file
+    /// beside `target` (creating its parent folder if needed).
+    ///
+    /// Returns `Ok(Some(path))` when this caller exclusively created and now
+    /// owns `path` in the same directory as `target` (so [`Self::rename`]
+    /// promotes it atomically). Returns `Ok(None)` when the candidate path
+    /// already exists, leaving the existing file untouched so the caller may
+    /// try another reservation.
+    ///
+    /// Cleanup ownership: a caller that receives `Ok(Some(path))` owns only
+    /// `path` and is responsible for either promoting it with [`Self::rename`]
+    /// or deleting only `path` with [`Self::remove`] on failure, never
+    /// modifying or deleting another writer's partial or the final target.
+    ///
+    /// # Errors
+    ///
+    /// The sibling partial could not be created for a reason other than a name
+    /// collision.
+    fn reserve_partial(&self, target: &str) -> Result<Option<String>, PortError>;
 }
 
 /// The network, for the speech model's download.

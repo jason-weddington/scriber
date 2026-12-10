@@ -1,10 +1,13 @@
 //! Downloading the speech model when it is missing.
 //!
-//! The model streams into `<the model path>.part` beside where it belongs,
-//! one block at a time through the [`Downloader`] port, and is renamed to
-//! the model path only once its size and SHA-256 match [`Source`]. A
-//! download that fails, or that does not match, deletes the partial file:
-//! the transcriber never sees a half-written model.
+//! Each invocation reserves its own sibling partial beside the target through
+//! [`Files::reserve_partial`] (using exclusive filesystem creation), streams
+//! one block at a time through the [`Downloader`] port into only that partial,
+//! and atomically renames it to the target path only once its size and SHA-256
+//! match [`Source`]. A download that fails, or that does not match, deletes
+//! only its own reserved partial and leaves any other writer's partial and any
+//! verified final target intact: the transcriber never sees a half-written
+//! model.
 
 use std::io::ErrorKind;
 
@@ -23,10 +26,14 @@ pub const MODEL_BYTES: u64 = 1_624_555_275;
 /// The model's SHA-256, in lowercase hex.
 pub const MODEL_SHA256: &str = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69";
 
-/// `models/ggml-large-v3-turbo.bin.part`: the default model's partial path,
-/// equal to `<store::model_path(files)>.part` only when `model_folder` is
-/// unset; kept public so existing callers and docs compile.
+/// `models/ggml-large-v3-turbo.bin.part`: the legacy default model partial
+/// path; kept public so existing callers and docs compile while [`fetch_to`]
+/// reserves an exclusive per-invocation sibling partial through
+/// [`Files::reserve_partial`].
 pub const PARTIAL: &str = "models/ggml-large-v3-turbo.bin.part";
+
+/// Maximum attempts to reserve an exclusive sibling partial before failing.
+const MAX_RESERVE_ATTEMPTS: usize = 256;
 
 /// A file to download and what it must turn out to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +57,27 @@ impl Default for Source {
     }
 }
 
+/// The outcome of [`fetch_to_report`], pairing the exclusively reserved
+/// sibling partial path (when reservation succeeded) with the transfer result.
+pub(crate) struct FetchReport {
+    /// The sibling partial path reserved for this transfer, or `None` if
+    /// reservation itself failed before any partial was owned.
+    pub(crate) partial: Option<String>,
+    /// `Ok(())` once verified bytes were atomically promoted to the target, or
+    /// the failure phrase.
+    pub(crate) result: Result<(), String>,
+}
+
 /// Downloads `source` to the model's path ([`store::model_path`]), calling
 /// `progress` with the bytes received each time another whole percent has
 /// arrived. Thin wrapper over [`fetch_to`] for the legacy Whisper `.bin` path;
-/// preserves per-target caller ownership over `<target>.part`.
+/// each invocation exclusively owns its own sibling partial.
 ///
 /// # Errors
 ///
 /// Why the model is not in place, as a phrase ("it stopped after 10 of 20
-/// bytes"); the partial file has been deleted best-effort.
+/// bytes"); any partial reserved by this invocation has been deleted
+/// best-effort.
 pub fn fetch(
     source: &Source,
     files: &dyn Files,
@@ -72,24 +91,27 @@ pub fn fetch(
 /// Downloads `source` to `target`, calling `progress` with the bytes received
 /// each time another whole percent has arrived.
 ///
-/// The body streams into `<target>.part` beside `target` (truncated empty
-/// first so a partial file from an earlier crash starts over) and is renamed
-/// to `target` in one step only once its exact byte length and SHA-256 match
-/// `source`. On any failure, `<target>.part` is deleted best-effort and any
-/// existing file at `target` is preserved untouched.
+/// Each invocation reserves its own sibling partial beside `target` via
+/// [`Files::reserve_partial`] (with bounded collision retries that never touch
+/// another writer's partial), streams blocks into that owned partial, and
+/// renames it to `target` in one step only once its exact byte length and
+/// SHA-256 match `source`. On any failure, only this invocation's reserved
+/// partial (if any) is deleted best-effort; any other writer's partial and any
+/// existing file at `target` remain untouched.
 ///
 /// Progress reports received bytes at whole-percent boundaries as blocks are
 /// appended and may reach `source.bytes` before verification and rename
 /// complete; only `Ok(())` confirms promotion to `target`.
 ///
-/// Callers own per-target serialization because `<target>.part` is shared for
-/// a given `target`. Distinct targets use distinct `.part` files and run
-/// independently without a global lock.
+/// Concurrent invocations targeting the same or different paths run
+/// independently without a global lock; concurrent verifiers of the same
+/// catalog artifact may both atomically promote the same verified bytes.
 ///
 /// # Errors
 ///
 /// Why `target` is not in place, as a phrase ("it stopped after 10 of 20
-/// bytes"); `<target>.part` has been removed best-effort.
+/// bytes"); any partial reserved by this invocation has been removed
+/// best-effort.
 pub fn fetch_to(
     target: &str,
     source: &Source,
@@ -97,11 +119,28 @@ pub fn fetch_to(
     downloader: &dyn Downloader,
     progress: &dyn Fn(u64),
 ) -> Result<(), String> {
-    let partial = format!("{target}.part");
-    // Writing it empty starts over any partial file a crash left.
-    let verified = files
-        .write(&partial, &[])
-        .and_then(|()| stream(source, &partial, files, downloader, progress))
+    fetch_to_report(target, source, files, downloader, progress).result
+}
+
+/// Downloads `source` to `target` and reports both the actual reserved sibling
+/// partial path (if any) and the transfer outcome.
+pub(crate) fn fetch_to_report(
+    target: &str,
+    source: &Source,
+    files: &dyn Files,
+    downloader: &dyn Downloader,
+    progress: &dyn Fn(u64),
+) -> FetchReport {
+    let partial = match reserve(target, files) {
+        Ok(partial) => partial,
+        Err(e) => {
+            return FetchReport {
+                partial: None,
+                result: Err(e.to_string()),
+            };
+        }
+    };
+    let result = stream(source, &partial, files, downloader, progress)
         .map_err(|e| e.to_string())
         .and_then(|(received, sha256)| {
             if received != source.bytes {
@@ -115,10 +154,26 @@ pub fn fetch_to(
                 files.rename(&partial, target).map_err(|e| e.to_string())
             }
         });
-    if verified.is_err() {
+    if result.is_err() {
         let _removed = files.remove(&partial);
     }
-    verified
+    FetchReport {
+        partial: Some(partial),
+        result,
+    }
+}
+
+/// Reserves an exclusive sibling partial beside `target`, retrying bounded
+/// times on reservation collisions without touching any colliding file.
+fn reserve(target: &str, files: &dyn Files) -> Result<String, PortError> {
+    for _ in 0..MAX_RESERVE_ATTEMPTS {
+        if let Some(partial) = files.reserve_partial(target)? {
+            return Ok(partial);
+        }
+    }
+    Err(PortError(
+        "could not reserve a temporary download file".to_string(),
+    ))
 }
 
 /// How much of the body is read at a time.

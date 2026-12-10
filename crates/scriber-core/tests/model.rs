@@ -62,6 +62,19 @@ mod tests {
         w.files.files.borrow().get(path).cloned()
     }
 
+    /// Every partial file currently stored for `target` (legacy `.part` or
+    /// per-invocation `.part.<id>`).
+    fn partials_for(w: &World, target: &str) -> Vec<String> {
+        let prefix = format!("{target}.part");
+        w.files
+            .files
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
     /// The model log's lines, parsed.
     fn model_log(w: &World) -> Vec<Value> {
         file(w, MODEL_LOG)
@@ -328,7 +341,15 @@ mod tests {
             Some(b"hello world".as_slice()),
             "the model is in place"
         );
-        assert_eq!(file(&w, PARTIAL), None, "the partial file is gone");
+        assert!(
+            partials_for(&w, MODEL).is_empty(),
+            "no partial file remains"
+        );
+        assert_eq!(
+            *w.files.reserved.borrow(),
+            ["models/ggml-large-v3-turbo.bin.part.1"],
+            "reserved its own sibling partial"
+        );
         *w.transcriber.missing.borrow_mut() = None;
         let s = d.complete(outcome, &p);
         assert_eq!(
@@ -358,7 +379,10 @@ mod tests {
             Some(b"hello world".as_slice()),
             "managed model is renamed into place"
         );
-        assert_eq!(file(&mw, PARTIAL), None, "managed partial file is gone");
+        assert!(
+            partials_for(&mw, MODEL).is_empty(),
+            "no managed partial file remains"
+        );
         *mw.transcriber.missing.borrow_mut() = None;
         let ms = md.complete(moutcome, &mp);
         assert_eq!(
@@ -452,7 +476,7 @@ mod tests {
             bytes: 10,
             ..source(hello)
         };
-        let cases: [Case; 8] = [
+        let cases: [Case; 9] = [
             ("http status 404", source(hello), |w| {
                 *w.downloader.refuse.borrow_mut() = Some("http status 404".to_string());
             }),
@@ -465,7 +489,14 @@ mod tests {
             ("disk full", source(hello), |w| {
                 w.files.fail_append.set(true);
             }),
-            ("disk full", source(hello), |w| w.files.fail_write.set(true)),
+            ("disk full", source(hello), |w| {
+                w.files.fail_reserve.set(true);
+            }),
+            (
+                "could not reserve a temporary download file",
+                source(hello),
+                |w| w.files.reserve_collisions.set(usize::MAX),
+            ),
             ("read-only volume", source(hello), |w| {
                 w.files.fail_rename.set(true);
             }),
@@ -482,7 +513,10 @@ mod tests {
                 (Some(want.as_str()), None),
                 "{reason}"
             );
-            assert_eq!(file(&w, PARTIAL), None, "{reason}: no partial file");
+            assert!(
+                partials_for(&w, MODEL).is_empty(),
+                "{reason}: no partial file"
+            );
             assert_eq!(file(&w, MODEL), None, "{reason}: no model");
         }
         assert_eq!(
@@ -523,6 +557,18 @@ mod tests {
             file(&w, MODEL).as_deref(),
             Some(b"hello world".as_slice()),
             "in place"
+        );
+        assert_eq!(
+            *w.files.reserved.borrow(),
+            [
+                "models/ggml-large-v3-turbo.bin.part.1",
+                "models/ggml-large-v3-turbo.bin.part.2",
+            ],
+            "retry obtains its own fresh reservation"
+        );
+        assert!(
+            partials_for(&w, MODEL).is_empty(),
+            "no partial remains after retry succeeds"
         );
         let done = d.complete(outcome.clone(), &p);
         assert_eq!(done.download, None, "done");
@@ -689,25 +735,25 @@ mod tests {
             Some(body.as_slice()),
             "the model is in the configured folder"
         );
-        assert_eq!(
-            file(&w, "/x/models/ggml-large-v3-turbo.bin.part"),
-            None,
+        assert!(
+            partials_for(&w, "/x/models/ggml-large-v3-turbo.bin").is_empty(),
             "no partial file in the configured folder"
         );
         assert_eq!(file(&w, MODEL), None, "the default model is untouched");
-        assert_eq!(
-            file(&w, PARTIAL),
-            None,
-            "the default partial file is untouched"
+        assert!(
+            partials_for(&w, MODEL).is_empty(),
+            "the default partial files are untouched"
         );
     }
 
     #[test]
-    fn a_successful_download_removes_a_stale_partial_at_the_model_path() {
+    fn a_successful_download_never_touches_another_writers_or_stale_partial_at_the_model_path() {
         let blocks: &[&[u8]] = &[b"hello world"];
         let body = blocks.concat();
         let w = missing(blocks);
-        w.files.write(PARTIAL, b"stale").unwrap();
+        let colliding = format!("{MODEL}.part.1");
+        w.files.write(PARTIAL, b"legacy-stale").unwrap();
+        w.files.write(&colliding, b"other-writer").unwrap();
         let _d = launch_and_download(&w, source(blocks));
         assert_eq!(
             file(&w, MODEL).as_deref(),
@@ -715,33 +761,58 @@ mod tests {
             "the model is in place"
         );
         assert_eq!(
-            file(&w, PARTIAL),
+            file(&w, PARTIAL).as_deref(),
+            Some(b"legacy-stale".as_slice()),
+            "legacy .part is never touched"
+        );
+        assert_eq!(
+            file(&w, &colliding).as_deref(),
+            Some(b"other-writer".as_slice()),
+            "colliding writer's partial is never modified or deleted"
+        );
+        assert_eq!(
+            *w.files.reserved.borrow(),
+            [format!("{MODEL}.part.2")],
+            "skipped colliding partial and reserved its own sibling"
+        );
+        assert_eq!(
+            file(&w, &format!("{MODEL}.part.2")),
             None,
-            "the stale partial at the model's .part path was truncated and renamed away"
+            "own reserved partial was renamed into place"
         );
     }
 
     #[test]
-    fn a_successful_download_removes_a_stale_partial_in_a_configured_folder() {
+    fn a_successful_download_never_touches_colliding_partial_in_a_configured_folder() {
         let blocks: &[&[u8]] = &[b"hello world"];
         let body = blocks.concat();
         let w = missing(blocks);
+        let target = "/x/models/ggml-large-v3-turbo.bin";
+        let colliding = format!("{target}.part.1");
         w.files
             .write("settings.json", br#"{"model_folder":"/x/models"}"#)
             .unwrap();
-        w.files
-            .write("/x/models/ggml-large-v3-turbo.bin.part", b"stale")
-            .unwrap();
+        w.files.write(&colliding, b"other-writer").unwrap();
         let _d = launch_and_download(&w, source(blocks));
         assert_eq!(
-            file(&w, "/x/models/ggml-large-v3-turbo.bin").as_deref(),
+            file(&w, target).as_deref(),
             Some(body.as_slice()),
             "the model is in the configured folder"
         );
         assert_eq!(
-            file(&w, "/x/models/ggml-large-v3-turbo.bin.part"),
+            file(&w, &colliding).as_deref(),
+            Some(b"other-writer".as_slice()),
+            "colliding partial in configured folder is untouched"
+        );
+        assert_eq!(
+            *w.files.reserved.borrow(),
+            [format!("{target}.part.2")],
+            "reserved a distinct sibling in the configured folder"
+        );
+        assert_eq!(
+            file(&w, &format!("{target}.part.2")),
             None,
-            "the stale partial at the model's .part path was truncated and renamed away"
+            "own reserved partial was renamed away"
         );
     }
 
@@ -749,15 +820,43 @@ mod tests {
     fn a_failed_download_in_a_configured_folder_touches_nothing() {
         let blocks: &[&[u8]] = &[b"hello world"];
         let w = missing(blocks);
+        let target = "/x/models/ggml-large-v3-turbo.bin";
+        let other_partial = format!("{target}.part.1");
         w.files
             .write("settings.json", br#"{"model_folder":"/x/models"}"#)
             .unwrap();
-        w.files.fail_write.set(true);
+        w.files.write(&other_partial, b"other-writer").unwrap();
+        w.files.fail_reserve.set(true);
         let _d = launch_and_download(&w, source(blocks));
-        assert_eq!(file(&w, "/x/models/ggml-large-v3-turbo.bin"), None);
-        assert_eq!(file(&w, "/x/models/ggml-large-v3-turbo.bin.part"), None);
-        assert_eq!(file(&w, MODEL), None);
-        assert_eq!(file(&w, PARTIAL), None);
+        assert_eq!(file(&w, target), None, "no final model created");
+        assert_eq!(
+            file(&w, &other_partial).as_deref(),
+            Some(b"other-writer".as_slice()),
+            "other writer's partial is untouched when reservation fails"
+        );
+        assert_eq!(file(&w, MODEL), None, "default model untouched");
+        assert!(partials_for(&w, MODEL).is_empty(), "no default partials");
+        assert_eq!(
+            model_log(&w),
+            vec![
+                json!({
+                    "event": "launch",
+                    "configured": "/x/models",
+                    "target": target,
+                    "partial": null,
+                    "outcome": "download"
+                }),
+                json!({
+                    "event": "download",
+                    "configured": "/x/models",
+                    "target": target,
+                    "partial": null,
+                    "outcome": "failed",
+                    "error": "disk full"
+                }),
+            ],
+            "reservation failure logs partial: null on both launch and download"
+        );
     }
 
     #[test]
@@ -772,14 +871,14 @@ mod tests {
                     "event": "launch",
                     "configured": "",
                     "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part",
+                    "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
                     "configured": "",
                     "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part",
+                    "partial": "models/ggml-large-v3-turbo.bin.part.1",
                     "outcome": "downloaded",
                     "error": null
                 }),
@@ -804,19 +903,48 @@ mod tests {
                     "event": "launch",
                     "configured": "",
                     "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part",
+                    "partial": null,
                     "outcome": "download"
                 }),
                 json!({
                     "event": "download",
                     "configured": "",
                     "target": "models/ggml-large-v3-turbo.bin",
-                    "partial": "models/ggml-large-v3-turbo.bin.part",
+                    "partial": "models/ggml-large-v3-turbo.bin.part.1",
                     "outcome": "failed",
                     "error": "its checksum does not match"
                 }),
             ],
             "both lines, exactly"
+        );
+    }
+
+    #[test]
+    fn the_model_log_records_null_partial_when_collision_limit_is_exhausted() {
+        let blocks: &[&[u8]] = &[b"hello world"];
+        let w = missing(blocks);
+        w.files.reserve_collisions.set(usize::MAX);
+        let _d = launch_and_download(&w, source(blocks));
+        assert_eq!(
+            model_log(&w),
+            vec![
+                json!({
+                    "event": "launch",
+                    "configured": "",
+                    "target": "models/ggml-large-v3-turbo.bin",
+                    "partial": null,
+                    "outcome": "download"
+                }),
+                json!({
+                    "event": "download",
+                    "configured": "",
+                    "target": "models/ggml-large-v3-turbo.bin",
+                    "partial": null,
+                    "outcome": "failed",
+                    "error": "could not reserve a temporary download file"
+                }),
+            ],
+            "exhausted reservation collisions report partial: null"
         );
     }
 
@@ -830,15 +958,25 @@ mod tests {
         let _d = launch_and_download(&w, source(blocks));
         let lines = model_log(&w);
         assert_eq!(
-            lines.first(),
-            Some(&json!({
-                "event": "launch",
-                "configured": "/x/models",
-                "target": "/x/models/ggml-large-v3-turbo.bin",
-                "partial": "/x/models/ggml-large-v3-turbo.bin.part",
-                "outcome": "download"
-            })),
-            "the launch line names the shared folder"
+            lines,
+            vec![
+                json!({
+                    "event": "launch",
+                    "configured": "/x/models",
+                    "target": "/x/models/ggml-large-v3-turbo.bin",
+                    "partial": null,
+                    "outcome": "download"
+                }),
+                json!({
+                    "event": "download",
+                    "configured": "/x/models",
+                    "target": "/x/models/ggml-large-v3-turbo.bin",
+                    "partial": "/x/models/ggml-large-v3-turbo.bin.part.1",
+                    "outcome": "downloaded",
+                    "error": null
+                }),
+            ],
+            "launch has null partial; download logs the reserved shared-folder partial"
         );
     }
 
@@ -853,10 +991,10 @@ mod tests {
                 "event": "launch",
                 "configured": "",
                 "target": "models/ggml-large-v3-turbo.bin",
-                "partial": "models/ggml-large-v3-turbo.bin.part",
+                "partial": null,
                 "outcome": "already_installed"
             })],
-            "one line, and no download"
+            "one line, no owned partial, and no download"
         );
     }
 
@@ -866,8 +1004,8 @@ mod tests {
         w.files.write(MODEL, b"legacy-bin").unwrap();
 
         let parakeet_target = model_path_for(&w.files, SpeechModel::ParakeetTdt06bV3);
-        let parakeet_part = format!("{parakeet_target}.part");
-        w.files.write(&parakeet_part, b"stale-partial").unwrap();
+        let competing_part = format!("{parakeet_target}.part.1");
+        w.files.write(&competing_part, b"other-writer").unwrap();
 
         let parakeet_blocks: &[&[u8]] = &[b"para", b"keet"];
         *w.downloader.blocks.borrow_mut() = parakeet_blocks.iter().map(|b| b.to_vec()).collect();
@@ -894,7 +1032,16 @@ mod tests {
             Some(b"parakeet".as_slice()),
             "Parakeet target has exact promoted bytes"
         );
-        assert_eq!(file(&w, &parakeet_part), None, "Parakeet .part removed");
+        assert_eq!(
+            file(&w, &competing_part).as_deref(),
+            Some(b"other-writer".as_slice()),
+            "competing writer's partial is untouched"
+        );
+        assert_eq!(
+            file(&w, &format!("{parakeet_target}.part.2")),
+            None,
+            "own reserved Parakeet partial was promoted away"
+        );
         assert_eq!(
             file(&w, MODEL).as_deref(),
             Some(b"legacy-bin".as_slice()),
@@ -908,7 +1055,6 @@ mod tests {
 
         // A second distinct target downloads independently without disturbing the first.
         let qwen_target = model_path_for(&w.files, SpeechModel::Qwen3Asr17b);
-        let qwen_part = format!("{qwen_target}.part");
         let qwen_blocks: &[&[u8]] = &[b"qwen", b"-asr"];
         *w.downloader.blocks.borrow_mut() = qwen_blocks.iter().map(|b| b.to_vec()).collect();
         let qwen_src = Source {
@@ -925,7 +1071,10 @@ mod tests {
             Some(b"qwen-asr".as_slice()),
             "Qwen target promoted"
         );
-        assert_eq!(file(&w, &qwen_part), None, "Qwen .part removed");
+        assert!(
+            partials_for(&w, &qwen_target).is_empty(),
+            "Qwen reserved partial promoted away"
+        );
         assert_eq!(
             file(&w, &parakeet_target).as_deref(),
             Some(b"parakeet".as_slice()),
@@ -948,8 +1097,15 @@ mod tests {
             bytes: 10,
             ..source(hello)
         };
-        let cases: [Case; 8] = [
-            ("disk full", source(hello), |w| w.files.fail_write.set(true)),
+        let cases: [Case; 9] = [
+            ("disk full", source(hello), |w| {
+                w.files.fail_reserve.set(true);
+            }),
+            (
+                "could not reserve a temporary download file",
+                source(hello),
+                |w| w.files.reserve_collisions.set(usize::MAX),
+            ),
             ("http status 404", source(hello), |w| {
                 *w.downloader.refuse.borrow_mut() = Some("http status 404".to_string());
             }),
@@ -971,9 +1127,9 @@ mod tests {
             let w = World::default();
             *w.downloader.blocks.borrow_mut() = hello.iter().map(|b| b.to_vec()).collect();
             let target = "/shared/models/parakeet-tdt-0.6b-v3-Q8_0.gguf";
-            let partial = format!("{target}.part");
+            let other_partial = format!("{target}.part.1");
             w.files.write(target, b"existing-good-model").unwrap();
-            w.files.write(&partial, b"stale-partial").unwrap();
+            w.files.write(&other_partial, b"other-writer").unwrap();
             setup(&w);
 
             let err = fetch_to(target, &src, &w.files, &w.downloader, &|_| {}).unwrap_err();
@@ -984,14 +1140,19 @@ mod tests {
                 "{reason}: existing target preserved"
             );
             assert_eq!(
-                file(&w, &partial),
-                None,
-                "{reason}: partial file cleaned up"
+                file(&w, &other_partial).as_deref(),
+                Some(b"other-writer".as_slice()),
+                "{reason}: other writer's partial preserved"
+            );
+            assert_eq!(
+                partials_for(&w, target),
+                vec![other_partial],
+                "{reason}: only own partial file cleaned up"
             );
         }
 
-        // Best-effort cleanup: if removing .part also fails, the original error is still returned
-        // and the existing target remains untouched.
+        // Best-effort cleanup: if removing own partial also fails, the original error is still
+        // returned and the existing target remains untouched.
         let w = World::default();
         *w.downloader.blocks.borrow_mut() = hello.iter().map(|b| b.to_vec()).collect();
         let target = "/shared/models/Qwen3-ASR-1.7B-Q8_0.gguf";
@@ -1000,7 +1161,7 @@ mod tests {
         let err = fetch_to(target, &wrong_hash, &w.files, &w.downloader, &|_| {}).unwrap_err();
         assert_eq!(
             err, "its checksum does not match",
-            "original error preserved even when best-effort .part cleanup fails"
+            "original error preserved even when best-effort partial cleanup fails"
         );
         assert_eq!(
             file(&w, target).as_deref(),
@@ -1037,7 +1198,8 @@ mod tests {
             "promoted only with Ok"
         );
 
-        // Full receipt (100%) may be reported before checksum failure without promoting target.
+        // Full receipt (100%) of wrong-digest bytes may be reported before checksum failure
+        // without promoting over the prior verified target or touching another writer's partial.
         let quarter_body = [b'y'; 200];
         let quarters: Vec<&[u8]> = quarter_body.chunks(50).collect();
         let wrong_hash = Source {
@@ -1046,7 +1208,9 @@ mod tests {
         };
         let w_hash = World::default();
         *w_hash.downloader.blocks.borrow_mut() = quarters.iter().map(|b| b.to_vec()).collect();
+        let other_partial = format!("{target}.part.1");
         w_hash.files.write(target, b"prior-verified").unwrap();
+        w_hash.files.write(&other_partial, b"other-writer").unwrap();
         let hash_progress = RefCell::new(Vec::new());
         assert_eq!(
             fetch_to(
@@ -1064,17 +1228,17 @@ mod tests {
         assert_eq!(
             *hash_progress.borrow(),
             [50, 100, 150, 200],
-            "full receipt reported before checksum verification failed"
+            "full 100% receipt reported before checksum verification failed"
         );
         assert_eq!(
             file(&w_hash, target).as_deref(),
             Some(b"prior-verified".as_slice()),
-            "checksum mismatch does not promote target"
+            "checksum mismatch never promotes over the prior verified target"
         );
         assert_eq!(
-            file(&w_hash, &format!("{target}.part")),
-            None,
-            "partial removed after checksum failure"
+            partials_for(&w_hash, target),
+            vec![other_partial],
+            "only own reserved partial removed after checksum failure"
         );
 
         // Full receipt (100%) may be reported before rename failure without promoting target.
@@ -1106,10 +1270,9 @@ mod tests {
             Some(b"prior-verified".as_slice()),
             "rename failure does not promote target"
         );
-        assert_eq!(
-            file(&w_rename, &format!("{target}.part")),
-            None,
-            "partial removed after rename failure"
+        assert!(
+            partials_for(&w_rename, target).is_empty(),
+            "own reserved partial removed after rename failure"
         );
     }
 
@@ -1165,10 +1328,9 @@ mod tests {
             Some(body.as_slice()),
             "download promoted into the original resolved folder"
         );
-        assert_eq!(
-            file(&w, "/first/models/ggml-large-v3-turbo.bin.part"),
-            None,
-            "original partial file removed"
+        assert!(
+            partials_for(&w, "/first/models/ggml-large-v3-turbo.bin").is_empty(),
+            "original reserved partial file promoted away"
         );
         assert_eq!(
             file(&w, "/second/models/ggml-large-v3-turbo.bin"),
@@ -1181,11 +1343,11 @@ mod tests {
                 "event": "download",
                 "configured": "/first/models",
                 "target": "/first/models/ggml-large-v3-turbo.bin",
-                "partial": "/first/models/ggml-large-v3-turbo.bin.part",
+                "partial": "/first/models/ggml-large-v3-turbo.bin.part.1",
                 "outcome": "downloaded",
                 "error": null
             })),
-            "DownloadLine logs the exact target actually fetched"
+            "DownloadLine logs the exact target and reserved partial actually fetched"
         );
     }
 

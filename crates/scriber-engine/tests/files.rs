@@ -40,4 +40,89 @@ mod tests {
         assert_eq!(d.list("new"), Ok(vec![]), "a missing folder lists empty");
         assert!(tmp.path().join("new").is_dir(), "and is made");
     }
+
+    #[test]
+    fn reserve_partial_creates_exclusive_siblings_and_leaves_collisions_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let d1 = DataDir::new(tmp.path().to_path_buf());
+        let d2 = DataDir::new(tmp.path().to_path_buf());
+
+        // Reserving creates parent directories and an empty exclusive sibling file.
+        let p1 = d1
+            .reserve_partial("models/m.bin")
+            .unwrap()
+            .expect("first reservation succeeds");
+        assert!(
+            p1.starts_with("models/m.bin.part."),
+            "sibling partial stays beside target: {p1}"
+        );
+        assert_eq!(d1.read(&p1).unwrap(), b"", "new reservation starts empty");
+        d1.append(&p1, b"writer-1-bytes").unwrap();
+
+        // Sequential reservation on the same DataDir yields a distinct sibling.
+        let p2 = d1
+            .reserve_partial("models/m.bin")
+            .unwrap()
+            .expect("second reservation on same DataDir succeeds");
+        assert_ne!(p2, p1, "distinct siblings");
+        assert_eq!(
+            d1.read(&p1).unwrap(),
+            b"writer-1-bytes",
+            "first partial untouched"
+        );
+
+        // An independent DataDir sharing the same folder collides on the first
+        // sequence slot, reports Ok(None) without modifying the existing file,
+        // and succeeds on subsequent calls once it reaches a free slot.
+        assert_eq!(
+            d2.reserve_partial("models/m.bin").unwrap(),
+            None,
+            "collision on p1 returns Ok(None)"
+        );
+        assert_eq!(
+            d1.read(&p1).unwrap(),
+            b"writer-1-bytes",
+            "collision never touches existing partial"
+        );
+        assert_eq!(
+            d2.reserve_partial("models/m.bin").unwrap(),
+            None,
+            "collision on p2 returns Ok(None)"
+        );
+        let p3 = d2
+            .reserve_partial("models/m.bin")
+            .unwrap()
+            .expect("free slot succeeds");
+        assert_ne!(p3, p1, "distinct from p1");
+        assert_ne!(p3, p2, "distinct from p2");
+
+        // Absolute targets reserve siblings in the target's own folder.
+        let elsewhere = TempDir::new().unwrap();
+        let abs_target = elsewhere.path().join("shared/model.gguf");
+        let abs_partial = d1
+            .reserve_partial(abs_target.to_str().unwrap())
+            .unwrap()
+            .expect("absolute target reservation succeeds");
+        assert!(
+            std::path::Path::new(&abs_partial).is_file(),
+            "absolute sibling partial exists on disk"
+        );
+        assert_eq!(
+            std::path::Path::new(&abs_partial).parent(),
+            abs_target.parent(),
+            "absolute sibling partial shares the target's directory"
+        );
+
+        // Non-AlreadyExists errors from open (NUL byte in filename) and from
+        // create_dir_all (file blocking parent directory) surface as Err.
+        assert!(
+            d1.reserve_partial("models/bad\0name").is_err(),
+            "invalid filename surfaces open error"
+        );
+        d1.write("blocked", b"not-a-dir").unwrap();
+        assert!(
+            d1.reserve_partial("blocked/model.bin").is_err(),
+            "file where parent dir belongs surfaces create_dir_all error"
+        );
+    }
 }

@@ -1,8 +1,9 @@
 //! The data folder over `std::fs`.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use scriber_core::ports::{Files, PortError, fail};
 
@@ -10,13 +11,17 @@ use scriber_core::ports::{Files, PortError, fail};
 /// [`scriber_core::store`]'s.
 pub struct DataDir {
     root: PathBuf,
+    next_partial: AtomicU64,
 }
 
 impl DataDir {
     /// The data folder at `root`, which need not exist yet.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            next_partial: AtomicU64::new(0),
+        }
     }
 
     /// The folder's root.
@@ -56,5 +61,17 @@ impl Files for DataDir {
 
     fn rename(&self, from: &str, to: &str) -> Result<(), PortError> {
         std::fs::rename(self.root.join(from), self.root.join(to)).map_err(fail)
+    }
+
+    fn reserve_partial(&self, target: &str) -> Result<Option<String>, PortError> {
+        let seq = self.next_partial.fetch_add(1, Ordering::Relaxed);
+        let partial = format!("{target}.part.{}.{seq}", std::process::id());
+        let file = self.root.join(&partial);
+        std::fs::create_dir_all(file.parent().unwrap_or(&self.root)).map_err(fail)?;
+        match OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(_handle) => Ok(Some(partial)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(fail(e)),
+        }
     }
 }

@@ -239,11 +239,18 @@ impl Transcriber for FakeTranscriber {
 pub(crate) struct FakeFiles {
     pub(crate) files: RefCell<BTreeMap<String, Vec<u8>>>,
     pub(crate) fail_write: Cell<bool>,
+    pub(crate) fail_reserve: Cell<bool>,
     pub(crate) fail_read: Cell<bool>,
     pub(crate) fail_list: Cell<bool>,
     pub(crate) fail_remove: Cell<bool>,
     pub(crate) fail_append: Cell<bool>,
     pub(crate) fail_rename: Cell<bool>,
+    /// Next sequence number handed out by [`Files::reserve_partial`].
+    pub(crate) next_partial: Cell<u64>,
+    /// Number of forced reservation collisions (`Ok(None)`) before checking the map.
+    pub(crate) reserve_collisions: Cell<usize>,
+    /// Sibling partial paths successfully reserved via [`Files::reserve_partial`].
+    pub(crate) reserved: RefCell<Vec<String>>,
     /// Makes a write fail when its path ends with this.
     pub(crate) fail_write_suffix: RefCell<Option<String>>,
     /// Makes a read fail when its path ends with this.
@@ -364,6 +371,28 @@ impl Files for FakeFiles {
             .ok_or_else(|| PortError("no such file".to_string()))?;
         let _: Option<_> = files.insert(to.to_string(), bytes);
         Ok(())
+    }
+
+    fn reserve_partial(&self, target: &str) -> Result<Option<String>, PortError> {
+        if self.fail_reserve.get() {
+            return Err(PortError("disk full".to_string()));
+        }
+        let seq = self.next_partial.get().saturating_add(1);
+        self.next_partial.set(seq);
+        let partial = format!("{target}.part.{seq}");
+        let remaining_collisions = self.reserve_collisions.get();
+        if remaining_collisions > 0 {
+            self.reserve_collisions
+                .set(remaining_collisions.saturating_sub(1));
+            return Ok(None);
+        }
+        let mut files = self.files.borrow_mut();
+        if files.contains_key(&partial) {
+            return Ok(None);
+        }
+        let _: Option<_> = files.insert(partial.clone(), Vec::new());
+        self.reserved.borrow_mut().push(partial.clone());
+        Ok(Some(partial))
     }
 }
 
