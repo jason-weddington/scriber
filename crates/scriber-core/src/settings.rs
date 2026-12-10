@@ -4,13 +4,14 @@
 //! `library_open`, `vocabulary`, `cleanup`, `summary_model`,
 //! `cleanup_model`, `library_width`, `input_device`, `silence_split_ms`,
 //! `keep_segments`, `learned_vocabulary`, `model_folder`, `toggle_shortcut`,
-//! `pause_shortcut` and `copy_sound`. Reading is lenient: a missing, unreadable or invalid file
+//! `pause_shortcut`, `copy_sound` and `speech_model`. Reading is lenient: a missing, unreadable or invalid file
 //! means the defaults (`summaries` and `library_open` true, `vocabulary`
 //! empty, `cleanup` false, both models `""`, meaning the engine's default
 //! model, `library_width` 220, `input_device` `""`, meaning the Mac's default
 //! input device, `silence_split_ms` 0, meaning no split, `keep_segments` false,
 //! `learned_vocabulary` empty, meaning `learned.txt` in the data folder,
-//! `model_folder` empty, meaning `models` in the data folder, `copy_sound` true),
+//! `model_folder` empty, meaning `models` in the data folder, `copy_sound` true,
+//! `speech_model` `""`, meaning Automatic),
 //! and each key is taken on its own, so a missing key or one of another type
 //! takes its default and unknown keys are ignored. `vocabulary` is kept only
 //! when it is an absolute path (it starts with `/`); anything else means `""`,
@@ -21,7 +22,7 @@
 //! kept exactly as stored when it is a string, else `""`.
 //! `silence_split_ms` is kept when it is a non-negative integer that is 0 or
 //! in [`SILENCE_SPLIT_MIN_MS`]..=[`SILENCE_SPLIT_MAX_MS`]; anything else (out
-//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. Saving writes the file beside itself and renames it
+//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. `speech_model` is kept only when it is a recognized exact catalog ID ([`crate::speech::SpeechModel::from_id`]); missing, `""` or another type means `""` (Automatic), and an unrecognized non-empty string normalizes to `""` (Automatic) and is reported as [`SpeechModelInput::Dropped`] by [`load_with_speech_model`]. Saving writes the file beside itself and renames it
 //! into place.
 
 use serde::Serialize;
@@ -29,6 +30,7 @@ use serde_json::{Map, Value};
 
 use crate::model::Settings;
 use crate::ports::{Files, PortError, fail};
+use crate::speech::SpeechModel;
 
 /// The library drawer's default width in pixels.
 pub const LIBRARY_WIDTH_DEFAULT: u64 = 220;
@@ -73,11 +75,39 @@ struct Disk {
     toggle_shortcut: String,
     pause_shortcut: String,
     copy_sound: bool,
+    speech_model: String,
 }
 
-/// The saved settings, or the defaults where there are none.
+/// How a raw `speech_model` input was classified when normalized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechModelInput {
+    /// Absent, wrong-type on disk, or `""` (Automatic).
+    Automatic,
+    /// A recognized exact catalog model identifier.
+    Recognized(SpeechModel),
+    /// An unrecognized non-empty string, normalized to Automatic.
+    Dropped,
+}
+
+/// Classifies a raw `speech_model` string value: `""` is Automatic, exact
+/// catalog identifiers ([`SpeechModel::from_id`]) are kept, and any other
+/// non-empty string is dropped to Automatic.
 #[must_use]
-pub fn load(files: &dyn Files) -> Settings {
+pub fn classify_speech_model(raw: &str) -> SpeechModelInput {
+    if raw.is_empty() {
+        SpeechModelInput::Automatic
+    } else if let Some(model) = SpeechModel::from_id(raw) {
+        SpeechModelInput::Recognized(model)
+    } else {
+        SpeechModelInput::Dropped
+    }
+}
+
+/// The saved settings, or the defaults where there are none, together with
+/// how `speech_model` was classified (wrong-type stored values are treated as
+/// absent, i.e. [`SpeechModelInput::Automatic`]).
+#[must_use]
+pub fn load_with_speech_model(files: &dyn Files) -> (Settings, SpeechModelInput) {
     let object = files
         .read(SETTINGS)
         .ok()
@@ -116,47 +146,65 @@ pub fn load(files: &dyn Files) -> Settings {
             },
             str::to_string,
         );
-    Settings {
-        summaries: flag("summaries", true),
-        library_open: flag("library_open", true),
-        vocabulary: object
-            .get("vocabulary")
-            .and_then(Value::as_str)
-            .filter(|path| path.starts_with('/'))
-            .unwrap_or_default()
-            .to_string(),
-        cleanup: flag("cleanup", false),
-        summary_model: text("summary_model"),
-        cleanup_model: text("cleanup_model"),
-        library_width: object
-            .get("library_width")
-            .and_then(Value::as_u64)
-            .map_or(LIBRARY_WIDTH_DEFAULT, |w| {
-                w.clamp(LIBRARY_WIDTH_MIN, LIBRARY_WIDTH_MAX)
-            }),
-        input_device: text("input_device"),
-        silence_split_ms: object
-            .get("silence_split_ms")
-            .and_then(Value::as_u64)
-            .filter(|ms| *ms == 0 || (SILENCE_SPLIT_MIN_MS..=SILENCE_SPLIT_MAX_MS).contains(ms))
-            .unwrap_or(0),
-        keep_segments: flag("keep_segments", false),
-        learned_vocabulary: object
-            .get("learned_vocabulary")
-            .and_then(Value::as_str)
-            .filter(|path| path.starts_with('/'))
-            .unwrap_or_default()
-            .to_string(),
-        model_folder: object
-            .get("model_folder")
-            .and_then(Value::as_str)
-            .filter(|path| path.starts_with('/'))
-            .unwrap_or_default()
-            .to_string(),
-        toggle_shortcut,
-        pause_shortcut,
-        copy_sound: flag("copy_sound", true),
-    }
+    let speech_input = object
+        .get("speech_model")
+        .and_then(Value::as_str)
+        .map_or(SpeechModelInput::Automatic, classify_speech_model);
+    let speech_model = match speech_input {
+        SpeechModelInput::Recognized(model) => model.id().to_string(),
+        SpeechModelInput::Automatic | SpeechModelInput::Dropped => String::new(),
+    };
+    (
+        Settings {
+            summaries: flag("summaries", true),
+            library_open: flag("library_open", true),
+            vocabulary: object
+                .get("vocabulary")
+                .and_then(Value::as_str)
+                .filter(|path| path.starts_with('/'))
+                .unwrap_or_default()
+                .to_string(),
+            cleanup: flag("cleanup", false),
+            summary_model: text("summary_model"),
+            cleanup_model: text("cleanup_model"),
+            library_width: object
+                .get("library_width")
+                .and_then(Value::as_u64)
+                .map_or(LIBRARY_WIDTH_DEFAULT, |w| {
+                    w.clamp(LIBRARY_WIDTH_MIN, LIBRARY_WIDTH_MAX)
+                }),
+            input_device: text("input_device"),
+            silence_split_ms: object
+                .get("silence_split_ms")
+                .and_then(Value::as_u64)
+                .filter(|ms| *ms == 0 || (SILENCE_SPLIT_MIN_MS..=SILENCE_SPLIT_MAX_MS).contains(ms))
+                .unwrap_or(0),
+            keep_segments: flag("keep_segments", false),
+            learned_vocabulary: object
+                .get("learned_vocabulary")
+                .and_then(Value::as_str)
+                .filter(|path| path.starts_with('/'))
+                .unwrap_or_default()
+                .to_string(),
+            model_folder: object
+                .get("model_folder")
+                .and_then(Value::as_str)
+                .filter(|path| path.starts_with('/'))
+                .unwrap_or_default()
+                .to_string(),
+            toggle_shortcut,
+            pause_shortcut,
+            copy_sound: flag("copy_sound", true),
+            speech_model,
+        },
+        speech_input,
+    )
+}
+
+/// The saved settings, or the defaults where there are none.
+#[must_use]
+pub fn load(files: &dyn Files) -> Settings {
+    load_with_speech_model(files).0
 }
 
 /// Keeps `s`, atomically.
@@ -181,6 +229,7 @@ pub fn save(files: &dyn Files, s: &Settings) -> Result<(), PortError> {
         toggle_shortcut: s.toggle_shortcut.clone(),
         pause_shortcut: s.pause_shortcut.clone(),
         copy_sound: s.copy_sound,
+        speech_model: s.speech_model.clone(),
     };
     let bytes = serde_json::to_vec(&disk).map_err(fail)?;
     files.write(SETTINGS_PARTIAL, &bytes)?;

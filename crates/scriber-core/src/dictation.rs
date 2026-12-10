@@ -42,6 +42,7 @@ use crate::library::{self, CleanupRecord, clean_summary, entry_path, valid_id};
 use crate::model::{Action, Download, Phase, Snapshot};
 use crate::ports::{Captured, Library, PortError, Ports, TranscribeHint};
 use crate::settings;
+use crate::speech::SpeechModel;
 use crate::store;
 use crate::sync::lock;
 use crate::transcript::{is_silent, join, kept_transcription, trim_trailing_silence};
@@ -253,10 +254,11 @@ impl Job {
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
             Work::Download(source) => {
-                let result = download::fetch(source, ports.files, ports.downloader, progress);
                 let configured = settings::load(ports.files).model_folder;
-                let target = store::model_path(ports.files);
+                let target = store::model_path_in(&configured);
                 let partial = format!("{target}.part");
+                let result =
+                    download::fetch_to(&target, source, ports.files, ports.downloader, progress);
                 log_model(
                     ports,
                     &DownloadLine {
@@ -610,6 +612,8 @@ pub struct Dictation {
     /// The turns and context terms of the recording being filed, as they
     /// stood when its cleanup job was built, for `context.json`.
     recorded_context: Option<library::RecordedContext>,
+    /// The user's saved speech model preference; `None` means Automatic.
+    requested_model: Option<SpeechModel>,
 }
 
 impl Dictation {
@@ -675,7 +679,7 @@ impl Dictation {
         let job = if ports.transcriber.missing_model().is_some() {
             this.fetch = Fetch::Running(0);
             let configured = settings::load(ports.files).model_folder;
-            let target = store::model_path(ports.files);
+            let target = store::model_path_in(&configured);
             let partial = format!("{target}.part");
             log_model(
                 ports,
@@ -690,7 +694,7 @@ impl Dictation {
             Job(Work::Download(source))
         } else {
             let configured = settings::load(ports.files).model_folder;
-            let target = store::model_path(ports.files);
+            let target = store::model_path_in(&configured);
             let partial = format!("{target}.part");
             log_model(
                 ports,
@@ -844,6 +848,23 @@ impl Dictation {
         Ok(())
     }
 
+    /// Updates the revisioned saved speech model preference. When `requested`
+    /// differs from the current saved preference, advances `revision` and
+    /// returns `Some(snapshot)`; when unchanged, returns `None` without
+    /// changing `revision`.
+    pub fn set_requested_model(
+        &mut self,
+        requested: Option<SpeechModel>,
+        ports: &Ports<'_>,
+    ) -> Option<Snapshot> {
+        if self.requested_model == requested {
+            return None;
+        }
+        self.requested_model = requested;
+        self.revision = self.revision.wrapping_add(1);
+        Some(self.snapshot(ports))
+    }
+
     /// The state found on disk: finished with the last session's kept
     /// transcript; failed with the segments of a session that never finished
     /// (a crash, a quit mid-transcription) waiting for Retry; or idle. It
@@ -851,8 +872,10 @@ impl Dictation {
     /// [`DictationError::LocalModel`].
     #[must_use]
     pub fn recover(ports: &Ports<'_>) -> Self {
+        let requested_model = SpeechModel::from_id(&settings::load(ports.files).speech_model);
         let mut this = Self {
             started: started(ports),
+            requested_model,
             ..Self::default()
         };
         let stored = store::stored(ports.files).unwrap_or_default();
@@ -900,6 +923,7 @@ impl Dictation {
             model_error: self.model_error(ports),
             download: match self.fetch {
                 Fetch::Running(received) => Some(Download {
+                    model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: received,
                     total_bytes: self.source.as_ref().map_or(0, |s| s.bytes),
                 }),
@@ -918,6 +942,8 @@ impl Dictation {
                 None
             },
             post_processing: self.phase == Phase::Transcribing && self.cleaning.is_some(),
+            requested_model: self.requested_model,
+            effective_model: ports.transcriber.active_model(),
         }
     }
 

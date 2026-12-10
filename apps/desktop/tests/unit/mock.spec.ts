@@ -29,6 +29,7 @@ import {
   Mock,
   MOCK_DEFAULT_INPUT,
   MOCK_DEFAULT_MODEL,
+  MOCK_EFFECTIVE_MODEL,
   MOCK_INPUTS,
   MOCK_MODELS,
   MOCK_SUMMARY,
@@ -40,6 +41,7 @@ import {
   NO_INPUT,
   NOT_IN_LIBRARY,
   NOTHING_HEARD,
+  parseSpeechModel,
   partFailed,
   storedPauseShortcut,
   storedShortcut,
@@ -136,11 +138,14 @@ async function settled(): Promise<void> {
 test.describe('the mock speaks the Rust JSON shapes', () => {
   test('every snapshot field, with the types the fixture allows', async () => {
     const allowedTypes = types([shapes.snapshot ?? {}, shapes.snapshotFailed ?? {}, shapes.snapshotPaused ?? {}, shapes.snapshotDownloading ?? {}, shapes.snapshotPostProcessing ?? {}]);
-    const downloading = new Mock('?model=download');
+    const downloading = new Mock('?model=download&speechModel=parakeet-tdt-0.6b-v3');
     const failed = new Mock('?model=fail');
     await finished(failed);
     const snapshots = [downloading.snapshot(), failed.snapshot(), new Mock('?leftover=1').snapshot()];
     expect(downloading.snapshot().download).not.toBeNull();
+    expect(downloading.snapshot().download?.model).toBe(MOCK_EFFECTIVE_MODEL);
+    expect(downloading.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+    expect(downloading.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
     expect(failed.snapshot().modelError).not.toBeNull();
     for (const phase of PHASES) snapshots.push((await at(phase)).snapshot());
     for (const s of snapshots) {
@@ -446,8 +451,8 @@ test('summaries off, or Ollama down, keep the excerpt; nothing is archived from 
 
 test('settings round-trip, and the library calls fail on request', async () => {
   const mock = new Mock('?libraryOpen=0&summaries=off');
-  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).toEqual({
+  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' });
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: '/x/terms.txt',
@@ -459,9 +464,9 @@ test('settings round-trip, and the library calls fail on request', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '',
   });
-  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
+  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' });
   await expect(mock.libraryGet('../segments')).rejects.toThrow(NOT_IN_LIBRARY);
   for (const call of ['library_list', 'library_get', 'library_copy', 'settings_get', 'settings_set'] as const) {
     const failing = new Mock(`?fail=${call}&library=1`);
@@ -470,7 +475,7 @@ test('settings round-trip, and the library calls fail on request', async () => {
       library_get: () => failing.libraryGet('20261026-090000'),
       library_copy: () => failing.libraryCopy('20261026-090000'),
       settings_get: () => failing.settingsGet(),
-      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true }),
+      settings_set: () => failing.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' }),
     }[call];
     await expect(attempt(), call).rejects.toThrow(`Mock failure: ${call}`);
   }
@@ -494,9 +499,9 @@ test('the copy sound starts on, and ?copySound=off turns it off', async () => {
 test('the vocabulary file is kept like the engine keeps it', async () => {
   const mock = new Mock('');
   expect((await mock.settingsGet()).vocabulary, 'the default, as a path').toBe(MOCK_VOCABULARY);
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
-  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
-  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).toEqual({
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' });
+  expect((await mock.settingsSet({ summaries: false, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' })).vocabulary, "'' keeps it").toBe('/x/terms.txt');
+  expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: MOCK_VOCABULARY,
@@ -508,10 +513,10 @@ test('the vocabulary file is kept like the engine keeps it', async () => {
     silenceSplitMs: 0,
     keepSegments: false,
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
-    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true
+    modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '',
   });
   // Stored as '': a later '' keeps the default rather than an old path.
-  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true })).vocabulary).toBe(MOCK_VOCABULARY);
+  expect((await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' })).vocabulary).toBe(MOCK_VOCABULARY);
   expect(mock.handle.saved.map((s) => s.vocabulary), 'saved as sent').toEqual(['/x/terms.txt', '', MOCK_VOCABULARY, '']);
 });
 
@@ -646,7 +651,7 @@ test('the model folder panel picks ?picked=, a default, or nothing, and fails on
 test('opening the vocabulary file records the resolved path, or fails like the engine', async () => {
   const mock = new Mock('');
   await mock.vocabularyOpen();
-  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true });
+  await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' });
   await mock.vocabularyOpen();
   expect(mock.handle.opened).toEqual([MOCK_VOCABULARY, '/x/terms.txt']);
   const failing = new Mock('?fail=vocabulary_open');
@@ -660,7 +665,7 @@ test('the models are kept like the engine keeps them', async () => {
   expect([got.summaryModel, got.cleanupModel], 'the defaults, by name').toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
   expect((await new Mock('?summaryModel=llama3:70b').settingsGet()).summaryModel).toBe('llama3:70b');
   expect((await new Mock('?cleanupModel=llama3:70b').settingsGet()).cleanupModel).toBe('llama3:70b');
-  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true };
+  const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '' };
   await mock.settingsSet({ ...base, summaryModel: 'gemma3:4b', cleanupModel: 'llama3:8b' });
   const kept = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
   expect([kept.summaryModel, kept.cleanupModel], "'' keeps them").toEqual(['gemma3:4b', 'llama3:8b']);
@@ -1286,4 +1291,82 @@ test('a saved pause shortcut comes back and is saved verbatim', async () => {
 test('a toggle on the pause chord leaves the mock with no pause shortcut', async () => {
   expect((await new Mock('?toggleShortcut=Opt+Cmd+P').settingsGet()).pauseShortcut).toBe('');
   expect((await new Mock('?toggleShortcut=Opt+Cmd+P&pauseShortcut=Cmd+Opt+P').settingsGet()).pauseShortcut).toBe('');
+});
+
+test('speechModel normalizes, keeps requested/effective independent, and advances revision/notifies only on changed request', async () => {
+  expect(shapes.snapshot?.requestedModel).toBe('parakeet-tdt-0.6b-v3');
+  expect(shapes.snapshot?.effectiveModel).toBe('whisper-large-v3-turbo');
+  expect(shapes.snapshotFailed?.requestedModel).toBeNull();
+  expect((shapes.snapshotDownloading?.download as Record<string, unknown> | undefined)?.model).toBe('whisper-large-v3-turbo');
+  expect(shapes.settings?.speechModel).toBe('parakeet-tdt-0.6b-v3');
+
+  expect(parseSpeechModel(undefined)).toBeNull();
+  expect(parseSpeechModel('')).toBeNull();
+  expect(parseSpeechModel('parakeet-tdt-0.6b-v3')).toBe('parakeet-tdt-0.6b-v3');
+  expect(parseSpeechModel('qwen3-asr-1.7b')).toBe('qwen3-asr-1.7b');
+  expect(parseSpeechModel('whisper-large-v3-turbo')).toBe('whisper-large-v3-turbo');
+  expect(parseSpeechModel('unknown-model')).toBeNull();
+  expect(parseSpeechModel(' parakeet-tdt-0.6b-v3 ')).toBeNull();
+
+  const mock = new Mock('');
+  const seen: Snapshot[] = [];
+  mock.onChange((s) => seen.push(s));
+  const initialRev = mock.snapshot().revision;
+  expect(mock.snapshot().requestedModel).toBeNull();
+  expect(mock.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+  expect((await mock.settingsGet()).speechModel).toBe('');
+
+  // Unchanged Automatic ('' or unknown normalized to '') adds no revision or event.
+  const sameAuto = await mock.settingsSet({ ...(await mock.settingsGet()), summaries: false, speechModel: '' });
+  expect(sameAuto.speechModel).toBe('');
+  const unknownAuto = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'bogus-id' });
+  expect(unknownAuto.speechModel).toBe('');
+  expect(mock.snapshot().revision).toBe(initialRev);
+  expect(seen).toEqual([]);
+
+  // Changing to a recognized ID bumps revision once and notifies once; effectiveModel stays independent.
+  const picked = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' });
+  expect(picked.speechModel).toBe('parakeet-tdt-0.6b-v3');
+  expect(mock.snapshot().revision).toBe(initialRev + 1);
+  expect(mock.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+  expect(mock.snapshot().effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]?.revision).toBe(initialRev + 1);
+  expect(seen[0]?.requestedModel).toBe('parakeet-tdt-0.6b-v3');
+  expect(seen[0]?.effectiveModel).toBe(MOCK_EFFECTIVE_MODEL);
+
+  // Repeating the same recognized ID is a no-op for revision and notification.
+  await mock.settingsSet({ ...(await mock.settingsGet()), summaries: true, speechModel: 'parakeet-tdt-0.6b-v3' });
+  expect(mock.snapshot().revision).toBe(initialRev + 1);
+  expect(seen).toHaveLength(1);
+
+  // Changing via unknown string normalizes to Automatic and notifies once.
+  const resetByUnknown = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'unknown-reset' });
+  expect(resetByUnknown.speechModel).toBe('');
+  expect(mock.snapshot().revision).toBe(initialRev + 2);
+  expect(mock.snapshot().requestedModel).toBeNull();
+  expect(seen).toHaveLength(2);
+  expect(seen[1]?.requestedModel).toBeNull();
+
+  // Omitting speechModel at runtime defaults to Automatic when changing back from a recognized ID.
+  await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'qwen3-asr-1.7b' });
+  const current = await mock.settingsGet();
+  const withoutSpeechModel = Object.fromEntries(
+    Object.entries(current).filter(([k]) => k !== 'speechModel'),
+  ) as unknown as typeof current;
+  const resetByOmit = await mock.settingsSet(withoutSpeechModel);
+  expect(resetByOmit.speechModel).toBe('');
+  expect(mock.snapshot().requestedModel).toBeNull();
+  expect(mock.snapshot().revision).toBe(initialRev + 4);
+  expect(seen).toHaveLength(4);
+
+  // Failed settingsSet leaves revision and requestedModel untouched and emits no notification.
+  const failing = new Mock('?fail=settings_set&speechModel=parakeet-tdt-0.6b-v3');
+  const failSeen: Snapshot[] = [];
+  failing.onChange((s) => failSeen.push(s));
+  const failRev = failing.snapshot().revision;
+  await expect(failing.settingsSet({ ...(await failing.settingsGet()), speechModel: 'qwen3-asr-1.7b' })).rejects.toThrow('Mock failure: settings_set');
+  expect(failing.snapshot().revision).toBe(failRev);
+  expect(failing.snapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+  expect(failSeen).toEqual([]);
 });

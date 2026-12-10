@@ -15,7 +15,9 @@ mod tests {
         DOWNLOADING, Dictation, DictationError, ModelLifecycle, download_failed, model_missing,
         work,
     };
-    use scriber_core::download::{MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source, fetch_to};
+    use scriber_core::download::{
+        MODEL_BYTES, MODEL_SHA256, MODEL_URL, PARTIAL, Source, fetch, fetch_to,
+    };
     use scriber_core::model::{Action, Download, Phase};
     use scriber_core::ports::Files as _;
     use scriber_core::speech::SpeechModel;
@@ -159,6 +161,7 @@ mod tests {
             assert_eq!(
                 s.download,
                 Some(Download {
+                    model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: 0,
                     total_bytes: custom.bytes,
                 }),
@@ -272,8 +275,9 @@ mod tests {
             (
                 None,
                 Some(Download {
+                    model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: 0,
-                    total_bytes: MODEL_BYTES
+                    total_bytes: MODEL_BYTES,
                 })
             ),
             "downloading, not an error"
@@ -419,8 +423,9 @@ mod tests {
             (s.download, s.revision),
             (
                 Some(Download {
+                    model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: 2,
-                    total_bytes: 4
+                    total_bytes: 4,
                 }),
                 before + 1
             ),
@@ -1106,5 +1111,104 @@ mod tests {
             None,
             "partial removed after rename failure"
         );
+    }
+
+    #[test]
+    fn running_download_resolves_target_once_even_if_model_folder_changes_mid_transfer() {
+        let blocks: &[&[u8]] = &[b"first-half", b"second-half"];
+        let body = blocks.concat();
+        let w = missing(blocks);
+        w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
+        w.files
+            .write(
+                "settings.json",
+                br#"{"model_folder":"/first/models","speech_model":"parakeet-tdt-0.6b-v3"}"#,
+            )
+            .unwrap();
+        let p = w.ports();
+        let mut d = Dictation::launch_from(source(blocks), &p);
+        let starting = d.snapshot(&p);
+        assert_eq!(
+            starting.requested_model,
+            Some(SpeechModel::ParakeetTdt06bV3),
+            "saved requested model is reported independently"
+        );
+        assert_eq!(
+            starting.effective_model,
+            SpeechModel::Qwen3Asr17b,
+            "active transcriber identity is reported independently"
+        );
+        assert_eq!(
+            starting.download,
+            Some(Download {
+                model: SpeechModel::WhisperLargeV3Turbo,
+                received_bytes: 0,
+                total_bytes: u64::try_from(body.len()).unwrap(),
+            }),
+            "legacy download reports WhisperLargeV3Turbo independently"
+        );
+
+        let job = w.queue.jobs.borrow_mut().remove(0);
+        // Mutate settings.json's model_folder while the download streams.
+        let outcome = job.run(&p, &|_received| {
+            w.files
+                .write(
+                    "settings.json",
+                    br#"{"model_folder":"/second/models","speech_model":"qwen3-asr-1.7b"}"#,
+                )
+                .unwrap();
+        });
+        let _after = d.complete(outcome, &p);
+
+        assert_eq!(
+            file(&w, "/first/models/ggml-large-v3-turbo.bin").as_deref(),
+            Some(body.as_slice()),
+            "download promoted into the original resolved folder"
+        );
+        assert_eq!(
+            file(&w, "/first/models/ggml-large-v3-turbo.bin.part"),
+            None,
+            "original partial file removed"
+        );
+        assert_eq!(
+            file(&w, "/second/models/ggml-large-v3-turbo.bin"),
+            None,
+            "later model_folder is untouched"
+        );
+        assert_eq!(
+            model_log(&w).last(),
+            Some(&json!({
+                "event": "download",
+                "configured": "/first/models",
+                "target": "/first/models/ggml-large-v3-turbo.bin",
+                "partial": "/first/models/ggml-large-v3-turbo.bin.part",
+                "outcome": "downloaded",
+                "error": null
+            })),
+            "DownloadLine logs the exact target actually fetched"
+        );
+    }
+
+    #[test]
+    fn fetch_wrapper_targets_legacy_store_model_path() {
+        let blocks: &[&[u8]] = &[b"legacy-bin"];
+        let w = missing(blocks);
+        w.files
+            .write("settings.json", br#"{"model_folder":"/legacy/models"}"#)
+            .unwrap();
+        let reported = RefCell::new(Vec::new());
+        assert_eq!(
+            fetch(&source(blocks), &w.files, &w.downloader, &|b| {
+                reported.borrow_mut().push(b);
+            }),
+            Ok(()),
+            "fetch wrapper succeeds"
+        );
+        assert_eq!(
+            file(&w, "/legacy/models/ggml-large-v3-turbo.bin").as_deref(),
+            Some(b"legacy-bin".as_slice()),
+            "fetch wrapper writes to store::model_path"
+        );
+        assert_eq!(*reported.borrow(), [10], "fetch wrapper forwards progress");
     }
 }

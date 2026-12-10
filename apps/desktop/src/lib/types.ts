@@ -6,8 +6,13 @@ export type Phase = 'idle' | 'ready' | 'recording' | 'paused' | 'transcribing' |
 
 export type Action = 'new' | 'record' | 'pause' | 'resume' | 'done' | 'discard' | 'retry' | 'copy' | 'accept' | 'downloadModel' | 'undoLearn';
 
+/** Stable catalog identifier for a local speech recognition model. */
+export type SpeechModelId = 'parakeet-tdt-0.6b-v3' | 'qwen3-asr-1.7b' | 'whisper-large-v3-turbo';
+
 /** How far the speech model's download has got. */
 export interface Download {
+  /** The speech model family this download is fetching. */
+  model: SpeechModelId;
   receivedBytes: number;
   totalBytes: number;
 }
@@ -44,6 +49,10 @@ export interface Snapshot {
   rawText: string | null;
   /** True exactly while phase is 'transcribing' and the local-AI cleanup pass is outstanding; false in every other state. */
   postProcessing: boolean;
+  /** The user's saved speech model preference; null means Automatic. */
+  requestedModel: SpeechModelId | null;
+  /** The speech model the active transcriber port currently runs. */
+  effectiveModel: SpeechModelId;
 }
 
 /** One recording in the library, as the drawer lists it. */
@@ -88,6 +97,8 @@ export interface Settings {
   pauseShortcut: string;
   /** Whether the menu bar plays the system's soft Pop once the finished transcript lands on the clipboard. */
   copySound: boolean;
+  /** The user's saved speech model preference, as a catalog ID, or '' for Automatic. */
+  speechModel: string;
 }
 
 /** The input devices the microphone menu offers. */

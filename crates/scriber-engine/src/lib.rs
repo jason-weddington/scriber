@@ -678,6 +678,32 @@ struct SettingsLine<'a> {
     dropped: bool,
 }
 
+/// A `model-log.jsonl` line when an unrecognized non-empty `speech_model`
+/// preference is dropped to Automatic.
+#[derive(Serialize)]
+struct SpeechModelLine {
+    event: &'static str,
+    origin: &'static str,
+    requested: Option<SpeechModel>,
+    effective: SpeechModel,
+    outcome: &'static str,
+}
+
+/// Writes a safe dropped `speech_model` diagnostic to `model-log.jsonl`
+/// without including any raw invalid string.
+fn log_dropped_speech_model(files: &dyn Files, origin: &'static str, effective: SpeechModel) {
+    let line = SpeechModelLine {
+        event: "speech_model",
+        origin,
+        requested: None,
+        effective,
+        outcome: "dropped",
+    };
+    if let Ok(text) = serde_json::to_string(&line) {
+        scriber_core::store::log_model(files, &text);
+    }
+}
+
 /// A phase's [`Phase::Display`] name, as `menubar-log.jsonl` carries it.
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
@@ -863,6 +889,14 @@ impl Engine {
         // Launched with the lock held, so a job it queues cannot record its
         // outcome in the placeholder session.
         let mut guard = lock(&inner.session);
+        let (_, speech_input) = settings::load_with_speech_model(&inner.files);
+        if speech_input == settings::SpeechModelInput::Dropped {
+            log_dropped_speech_model(
+                &inner.files,
+                "startup",
+                inner.adapters.transcriber.active_model(),
+            );
+        }
         guard.dictation = match (model_lifecycle, model) {
             (ModelLifecycle::Eager, ModelSource::Local(_)) => Dictation::launch_local(&ports),
             (ModelLifecycle::Eager, ModelSource::Download(source)) => {
@@ -1550,33 +1584,38 @@ impl Engine {
     /// `summary_model` and `cleanup_model`: empty keeps
     /// the saved one, and [`EngineConfig::summary_model`] is saved as `""`.
     /// `input_device` is saved verbatim: `""` means the Mac's default input
-    /// device.
+    /// device. `speech_model` keeps exact catalog IDs and `""` (Automatic);
+    /// an unrecognized non-empty string normalizes to `""` and logs a safe
+    /// dropped record to `model-log.jsonl` on success. When the normalized
+    /// speech model preference changes, the session revision advances and an
+    /// ordered [`Event::State`] is published under the session lock; an
+    /// unchanged normalized preference or a write failure publishes no event
+    /// and leaves the revision unchanged.
     ///
     /// # Errors
     ///
     /// [`EngineError::Settings`]: the file cannot be written;
     /// [`EngineError::ShutDown`]: the engine has shut down.
     pub fn set_settings(&self, mut s: Settings) -> Result<Settings, EngineError> {
-        if self.0.shut.load(Ordering::SeqCst) {
-            return Err(EngineError::ShutDown);
-        }
+        let mut session = lock(&self.0.session);
+        self.refuse_if_shut()?;
         let requested = s.model_folder.clone();
+        let saved = settings::load(&self.0.files);
         if s.vocabulary.is_empty() {
-            s.vocabulary = settings::load(&self.0.files).vocabulary;
+            s.vocabulary = saved.vocabulary;
         } else if s.vocabulary == self.default_vocabulary() {
             s.vocabulary = String::new();
         }
         if s.learned_vocabulary.is_empty() {
-            s.learned_vocabulary = settings::load(&self.0.files).learned_vocabulary;
+            s.learned_vocabulary = saved.learned_vocabulary;
         } else if s.learned_vocabulary == self.default_learned_vocabulary() {
             s.learned_vocabulary = String::new();
         }
         if s.model_folder.is_empty() {
-            s.model_folder = settings::load(&self.0.files).model_folder;
+            s.model_folder = saved.model_folder;
         } else if s.model_folder == self.default_model_folder() {
             s.model_folder = String::new();
         }
-        let saved = settings::load(&self.0.files);
         s.keep_segments = saved.keep_segments;
         for (model, kept) in [
             (&mut s.summary_model, saved.summary_model),
@@ -1588,6 +1627,15 @@ impl Engine {
                 model.clear();
             }
         }
+        let speech_input = settings::classify_speech_model(&s.speech_model);
+        let requested_model = match speech_input {
+            settings::SpeechModelInput::Recognized(model) => Some(model),
+            settings::SpeechModelInput::Automatic => None,
+            settings::SpeechModelInput::Dropped => {
+                s.speech_model.clear();
+                None
+            }
+        };
         settings::save(&self.0.files, &s).map_err(|e| EngineError::Settings(e.to_string()))?;
         let answered = self.settings();
         let line = SettingsLine {
@@ -1600,6 +1648,21 @@ impl Engine {
         if let Ok(text) = serde_json::to_string(&line) {
             scriber_core::store::log_model(&self.0.files, &text);
         }
+        if speech_input == settings::SpeechModelInput::Dropped {
+            log_dropped_speech_model(
+                &self.0.files,
+                "settings",
+                self.0.adapters.transcriber.active_model(),
+            );
+        }
+        let ports = self.0.ports();
+        if let Some(snapshot) = session
+            .dictation
+            .set_requested_model(requested_model, &ports)
+        {
+            (self.0.events)(Event::State(snapshot));
+        }
+        drop(session);
         self.0.keep_warm.refresh(|| self.settings());
         Ok(answered)
     }

@@ -160,6 +160,7 @@ impl Drop for FakeContext {
 #[derive(Clone, Default)]
 pub(crate) struct FakeTranscriber {
     pub(crate) model: Option<PathBuf>,
+    pub(crate) active: Option<SpeechModel>,
     pub(crate) answers: Arc<Mutex<VecDeque<Result<String, String>>>>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     pub(crate) warms: Arc<AtomicU32>,
@@ -345,7 +346,7 @@ impl FakeTranscriber {
 
 impl Transcriber for FakeTranscriber {
     fn active_model(&self) -> SpeechModel {
-        SpeechModel::WhisperLargeV3Turbo
+        self.active.unwrap_or(SpeechModel::WhisperLargeV3Turbo)
     }
 
     fn missing_model(&self) -> Option<String> {

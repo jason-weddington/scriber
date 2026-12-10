@@ -14,6 +14,7 @@ mod tests {
         sound, toggle,
     };
     use scriber_core::model::{Action, Phase, Snapshot};
+    use scriber_core::speech::SpeechModel;
 
     use crate::common::World;
 
@@ -88,6 +89,8 @@ mod tests {
             partial: String::new(),
             raw_text: None,
             post_processing: false,
+            requested_model: None,
+            effective_model: SpeechModel::WhisperLargeV3Turbo,
         }
     }
 

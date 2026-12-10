@@ -200,7 +200,8 @@ impl ServerConfig {
 }
 
 /// Persists `SCRIBER_MODEL_FOLDER` into `settings.json` before `Engine::open`,
-/// preserving every other saved setting.
+/// preserving every other saved setting and any dropped `speech_model` startup
+/// diagnostic.
 pub(crate) fn persist_model_folder(
     data_dir: &Path,
     model_folder: Option<&str>,
@@ -209,8 +210,11 @@ pub(crate) fn persist_model_folder(
         return Ok(());
     };
     let files = DataDir::new(data_dir.to_path_buf());
-    let mut settings = scriber_core::settings::load(&files);
+    let (mut settings, speech_input) = scriber_core::settings::load_with_speech_model(&files);
     settings.model_folder = folder.to_string();
+    if speech_input == scriber_core::settings::SpeechModelInput::Dropped {
+        settings.speech_model = "dropped".to_string();
+    }
     scriber_core::settings::save(&files, &settings).map_err(|e| {
         StartupError::new(
             "model_folder",

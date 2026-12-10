@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use scriber_core::model::{Action, LibraryEntry, Phase, Settings, Snapshot};
 use scriber_engine::{
-    DataDir, Event, LexiconSource, ModelSource, ShutdownReport, Source, StreamRecorder,
+    DataDir, Event, LexiconSource, ModelSource, ShutdownReport, Source, SpeechModel, StreamRecorder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1723,6 +1723,8 @@ impl ServerHooks for BootstrapHook {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             };
             hub.publish(Event::Level(0.42));
             hub.publish(Event::Level(0.43));
@@ -3349,4 +3351,225 @@ async fn assert_drained_server_refusals(state: &ServerState, engine: &scriber_en
     );
     let _sent = stop_tx.send(true);
     let _joined = srv_task.await;
+}
+
+fn sorted_object_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn websocket_speech_model_shapes_omission_and_ordered_fanout() {
+    let dir = TempDir::new().unwrap();
+    let bridge: Value = serde_json::from_str(BRIDGE_FIXTURE).unwrap();
+    let bundle = FakeEngineBundle {
+        transcriber: FakeTranscriber {
+            active: Some(SpeechModel::Qwen3Asr17b),
+            ..FakeTranscriber::default()
+        },
+        ..FakeEngineBundle::default()
+    };
+    let cfg = base_config(
+        &dir,
+        dir.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    let mut srv = TestServer::start(cfg, bundle, Arc::new(NoopHooks)).await;
+
+    let mut c1 = TestWsClient::connect(srv.addr).await;
+    let (_h1, boot1) = c1.hello(TEST_TOKEN).await;
+    let mut c2 = TestWsClient::connect(srv.addr).await;
+    let (_h2, _boot2) = c2.hello(TEST_TOKEN).await;
+
+    let boot_payload = &boot1["payload"];
+    assert_eq!(
+        sorted_object_keys(boot_payload),
+        sorted_object_keys(&bridge["snapshot"]),
+        "bootstrap Snapshot matches bridge-shapes.json keys"
+    );
+    assert_eq!(boot_payload["requestedModel"], json!(null));
+    assert_eq!(boot_payload["effectiveModel"], json!("qwen3-asr-1.7b"));
+    let rev0 = boot_payload["revision"].as_u64().unwrap();
+
+    let (get_rep, _) = c1.call(1, "settings_get", json!({})).await;
+    assert_eq!(
+        sorted_object_keys(&get_rep["ok"]),
+        sorted_object_keys(&bridge["settings"]),
+        "settings_get matches bridge-shapes.json keys"
+    );
+    assert_eq!(get_rep["ok"]["speechModel"], json!(""));
+
+    // Client 2 changes speechModel -> Client 1 receives ordered dictation-changed event.
+    let mut updated = get_rep["ok"].clone();
+    updated["speechModel"] = json!("parakeet-tdt-0.6b-v3");
+    let (set_rep, _) = c2
+        .call(2, "settings_set", json!({ "settings": updated }))
+        .await;
+    assert_eq!(set_rep["ok"]["speechModel"], json!("parakeet-tdt-0.6b-v3"));
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), c1.recv_json())
+        .await
+        .expect("c1 receives speechModel change event");
+    assert_eq!(ev1["event"], json!(DICTATION_EVENT));
+    assert_eq!(ev1["payload"]["revision"], json!(rev0 + 1));
+    assert_eq!(
+        ev1["payload"]["requestedModel"],
+        json!("parakeet-tdt-0.6b-v3")
+    );
+    assert_eq!(ev1["payload"]["effectiveModel"], json!("qwen3-asr-1.7b"));
+
+    // Unchanged speechModel emits no new revision or dictation-changed event
+    // (any event already buffered on c2 can only be the earlier rev0 + 1 update).
+    let mut same = set_rep["ok"].clone();
+    same["summaries"] = json!(false);
+    let (same_rep, same_evs) = c2
+        .call(3, "settings_set", json!({ "settings": same }))
+        .await;
+    assert_eq!(same_rep["ok"]["speechModel"], json!("parakeet-tdt-0.6b-v3"));
+    assert!(
+        same_evs
+            .iter()
+            .all(|ev| ev["payload"]["revision"].as_u64() <= Some(rev0 + 1)),
+        "unchanged speechModel emits no new revision event: {same_evs:?}"
+    );
+    let (mid_state, _) = c1.call(7, "dictation_state", json!({})).await;
+    assert_eq!(
+        mid_state["ok"]["revision"],
+        json!(rev0 + 1),
+        "unchanged speechModel leaves revision unchanged"
+    );
+
+    // Omitting speechModel on settings_set input defaults to Automatic (""),
+    // bumping revision and broadcasting requestedModel: null.
+    let mut omitted = same.clone();
+    let _removed = omitted.as_object_mut().unwrap().remove("speechModel");
+    let (omit_rep, _) = c2
+        .call(4, "settings_set", json!({ "settings": omitted }))
+        .await;
+    assert_eq!(omit_rep["ok"]["speechModel"], json!(""));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), c1.recv_json())
+        .await
+        .expect("c1 receives Automatic change event from omitted speechModel");
+    assert_eq!(ev2["payload"]["revision"], json!(rev0 + 2));
+    assert_eq!(ev2["payload"]["requestedModel"], json!(null));
+    assert_eq!(ev2["payload"]["effectiveModel"], json!("qwen3-asr-1.7b"));
+
+    // Unrelated unknown field is still rejected even when speechModel is omitted.
+    let mut bad = omitted;
+    let _ins = bad
+        .as_object_mut()
+        .unwrap()
+        .insert("extraUnknown".to_string(), json!(1));
+    let (bad_rep, _) = c2.call(5, "settings_set", json!({ "settings": bad })).await;
+    assert!(
+        bad_rep.get("err").is_some(),
+        "unknown field rejected on settings_set: {bad_rep}"
+    );
+
+    let (state_rep, _) = c1.call(6, "dictation_state", json!({})).await;
+    assert_eq!(state_rep["ok"]["revision"], json!(rev0 + 2));
+    assert_eq!(state_rep["ok"]["requestedModel"], json!(null));
+    assert_eq!(state_rep["ok"]["effectiveModel"], json!("qwen3-asr-1.7b"));
+
+    drop(c1);
+    drop(c2);
+    let _rep = srv.stop("signal").await;
+}
+
+#[tokio::test]
+async fn server_startup_model_folder_override_preserves_speech_preference_and_dropped_diagnostic() {
+    // 1. Valid speech_model survives SCRIBER_MODEL_FOLDER rewrite with no dropped log.
+    let dir_ok = TempDir::new().unwrap();
+    let data_ok = dir_ok.path().join("data");
+    let env_models_ok = dir_ok.path().join("env-models");
+    std::fs::create_dir_all(&data_ok).unwrap();
+    std::fs::write(
+        data_ok.join("settings.json"),
+        br#"{"speech_model":"parakeet-tdt-0.6b-v3","summaries":false}"#,
+    )
+    .unwrap();
+    let mut cfg_ok = base_config(
+        &dir_ok,
+        dir_ok.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    cfg_ok.data_dir = data_ok.clone();
+    cfg_ok.model_folder = Some(env_models_ok.to_string_lossy().into_owned());
+    let mut srv_ok =
+        TestServer::start(cfg_ok, FakeEngineBundle::default(), Arc::new(NoopHooks)).await;
+    let got_ok = query_model_folder(srv_ok.addr).await;
+    assert_eq!(got_ok.model_folder, env_models_ok.to_string_lossy());
+    assert_eq!(got_ok.speech_model, "parakeet-tdt-0.6b-v3");
+    assert!(!got_ok.summaries);
+    let mut c_ok = TestWsClient::connect(srv_ok.addr).await;
+    let (_h, boot_ok) = c_ok.hello(TEST_TOKEN).await;
+    assert_eq!(
+        boot_ok["payload"]["requestedModel"],
+        json!("parakeet-tdt-0.6b-v3")
+    );
+    let log_ok = std::fs::read_to_string(data_ok.join("model-log.jsonl")).unwrap_or_default();
+    assert!(
+        !log_ok.contains("\"speech_model\""),
+        "recognized speech_model emits no dropped startup log: {log_ok}"
+    );
+    drop(c_ok);
+    let _rep_ok = srv_ok.stop("signal").await;
+}
+
+#[tokio::test]
+async fn server_startup_model_folder_override_preserves_dropped_speech_model_diagnostic() {
+    // Invalid non-empty speech_model preserves its startup dropped diagnostic
+    // across SCRIBER_MODEL_FOLDER rewrite, using adapter active_model and leaking no raw sentinel.
+    let dir_drop = TempDir::new().unwrap();
+    let data_drop = dir_drop.path().join("data");
+    let env_models_drop = dir_drop.path().join("env-models");
+    let sentinel = "SERVER-STARTUP-SECRET-INVALID-MODEL";
+    std::fs::create_dir_all(&data_drop).unwrap();
+    std::fs::write(
+        data_drop.join("settings.json"),
+        format!(r#"{{"speech_model":"{sentinel}","summaries":false}}"#),
+    )
+    .unwrap();
+    let mut cfg_drop = base_config(
+        &dir_drop,
+        dir_drop.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    cfg_drop.data_dir = data_drop.clone();
+    cfg_drop.model_folder = Some(env_models_drop.to_string_lossy().into_owned());
+    let bundle_drop = FakeEngineBundle {
+        transcriber: FakeTranscriber {
+            active: Some(SpeechModel::ParakeetTdt06bV3),
+            ..FakeTranscriber::default()
+        },
+        ..FakeEngineBundle::default()
+    };
+    let mut srv_drop = TestServer::start(cfg_drop, bundle_drop, Arc::new(NoopHooks)).await;
+    let got_drop = query_model_folder(srv_drop.addr).await;
+    assert_eq!(got_drop.model_folder, env_models_drop.to_string_lossy());
+    assert_eq!(got_drop.speech_model, "", "normalized to Automatic");
+    assert!(!got_drop.summaries, "other settings preserved");
+
+    let raw_log = std::fs::read_to_string(data_drop.join("model-log.jsonl")).unwrap();
+    assert!(
+        !raw_log.contains(sentinel),
+        "no raw sentinel in model-log.jsonl: {raw_log}"
+    );
+    let speech_lines: Vec<Value> = raw_log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v.get("event") == Some(&json!("speech_model")))
+        .collect();
+    assert_eq!(
+        speech_lines,
+        vec![json!({
+            "event": "speech_model",
+            "origin": "startup",
+            "requested": null,
+            "effective": "parakeet-tdt-0.6b-v3",
+            "outcome": "dropped"
+        })],
+        "startup dropped record preserved across SCRIBER_MODEL_FOLDER rewrite"
+    );
+    let _rep_drop = srv_drop.stop("signal").await;
 }

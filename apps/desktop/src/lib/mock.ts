@@ -90,7 +90,18 @@ import {
   SILENCE_SPLIT_MAX_MS,
   SILENCE_SPLIT_MIN_MS,
 } from './format';
-import type { Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot } from './types';
+import type { Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot, SpeechModelId } from './types';
+
+/** The catalog speech model IDs recognized by the core. */
+const SPEECH_MODELS: readonly SpeechModelId[] = ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'];
+
+/** The speech model the mock's active transcriber and legacy download report. */
+export const MOCK_EFFECTIVE_MODEL: SpeechModelId = 'whisper-large-v3-turbo';
+
+/** Parses an exact catalog speech model ID, normalizing empty, omitted or unknown values to null (Automatic). */
+export function parseSpeechModel(value: string | undefined): SpeechModelId | null {
+  return value !== undefined && (SPEECH_MODELS as readonly string[]).includes(value) ? (value as SpeechModelId) : null;
+}
 
 /** The version the mock reports, so a mock can never pass for the real app. */
 export const MOCK_VERSION = '0.0.0-mock';
@@ -609,6 +620,8 @@ export class Mock {
   private inputs: InputDevices;
   private microphone: string | null = null;
   private settings: Settings;
+  /** The revisioned saved speech model preference; null means Automatic. */
+  private requestedModel: SpeechModelId | null;
   /** Date.now() at the session's first Record, else null. */
   private started: number | null = null;
   /** The mock's learned.txt, newest first. */
@@ -660,6 +673,8 @@ export class Mock {
     this.failing = params.get('fail');
     this.fullscreenOn = params.get('fullscreen') === '1';
     this.ollamaDown = params.get('ollama') === 'down';
+    const initialSpeechModel = parseSpeechModel(params.get('speechModel') ?? undefined);
+    this.requestedModel = initialSpeechModel;
     this.settings = {
       summaries: params.get('summaries') !== 'off',
       libraryOpen: params.get('libraryOpen') !== '0',
@@ -678,6 +693,7 @@ export class Mock {
       // Raw; the read rule is applied in resolved(), like the core's load.
       pauseShortcut: (params.get('pauseShortcut') ?? '').replaceAll(' ', '+'),
       copySound: params.get('copySound') !== 'off',
+      speechModel: initialSpeechModel ?? '',
     };
     const inputs = params.get('inputs');
     this.inputs =
@@ -762,13 +778,18 @@ export class Mock {
       error: this.error,
       notice: this.notice,
       modelError: this.modelError(),
-      download: this.received === null ? null : ({ receivedBytes: this.received, totalBytes: MODEL_BYTES } satisfies Download),
+      download:
+        this.received === null
+          ? null
+          : ({ model: MOCK_EFFECTIVE_MODEL, receivedBytes: this.received, totalBytes: MODEL_BYTES } satisfies Download),
       libraryRevision: this.libraryRevision,
       microphone: this.microphone,
       learned: [...this.learned],
       partial: join(this.slots.map((s) => (s.state === 'heard' ? s.text : null))),
       rawText: this.phase === 'finished' ? this.raw : null,
       postProcessing: this.phase === 'transcribing' && this.cleaning,
+      requestedModel: this.requestedModel,
+      effectiveModel: MOCK_EFFECTIVE_MODEL,
     };
   }
 
@@ -833,6 +854,7 @@ export class Mock {
       modelFolder: this.settings.modelFolder || DEFAULT_MODEL_FOLDER,
       toggleShortcut: storedShortcut(this.settings.toggleShortcut),
       pauseShortcut: storedPauseShortcut(this.settings.pauseShortcut, storedShortcut(this.settings.toggleShortcut)),
+      speechModel: this.requestedModel ?? '',
     };
   }
 
@@ -847,6 +869,9 @@ export class Mock {
       settings.learnedVocabulary === '' ? this.settings.learnedVocabulary : settings.learnedVocabulary === DEFAULT_LEARNED_VOCABULARY ? '' : settings.learnedVocabulary;
     const modelFolder =
       settings.modelFolder === '' ? this.settings.modelFolder : settings.modelFolder === DEFAULT_MODEL_FOLDER ? '' : settings.modelFolder;
+    const nextRequested = parseSpeechModel(settings.speechModel);
+    const prevRequested = this.requestedModel;
+    this.requestedModel = nextRequested;
     this.settings = {
       ...settings,
       vocabulary,
@@ -856,8 +881,14 @@ export class Mock {
       cleanupModel: stored(settings.cleanupModel, this.settings.cleanupModel),
       // settings.json owns the hidden key: a change made in the app never touches it.
       keepSegments: this.settings.keepSegments,
+      speechModel: nextRequested ?? '',
     };
-    return this.resolved();
+    const answered = this.resolved();
+    if (nextRequested !== prevRequested) {
+      this.revision += 1;
+      this.announce();
+    }
+    return answered;
   }
 
   /** The installed Ollama models, or a rejection under ?ollama=down. */

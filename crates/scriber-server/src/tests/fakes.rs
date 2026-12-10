@@ -31,6 +31,8 @@ use crate::server::websocket_accept_key;
 pub(crate) struct FakeTranscriber {
     /// If set, model is missing while this path is not a file.
     pub(crate) model: Option<PathBuf>,
+    /// Reported active model identity; defaults to `SpeechModel::WhisperLargeV3Turbo`.
+    pub(crate) active: Option<SpeechModel>,
     /// Queued answers; defaults to `"hello from server"`.
     pub(crate) answers: Arc<Mutex<VecDeque<Result<String, String>>>>,
     /// Exact sample slices passed to each `transcribe` call.
@@ -88,7 +90,7 @@ impl FakeTranscriber {
 
 impl Transcriber for FakeTranscriber {
     fn active_model(&self) -> SpeechModel {
-        SpeechModel::WhisperLargeV3Turbo
+        self.active.unwrap_or(SpeechModel::WhisperLargeV3Turbo)
     }
 
     fn missing_model(&self) -> Option<String> {

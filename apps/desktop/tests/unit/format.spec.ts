@@ -56,6 +56,8 @@ const base: Snapshot = {
   partial: '',
   rawText: null,
   postProcessing: false,
+  requestedModel: null,
+  effectiveModel: 'whisper-large-v3-turbo',
 };
 
 test('recorded time reads m:ss, then h:mm:ss, rounded down', () => {
@@ -252,12 +254,12 @@ test('sizes read like Finder: powers of 1000, one decimal below 10', () => {
 });
 
 test('the download shows whole percent and bytes, and why Record waits', () => {
-  expect(percent({ receivedBytes: 0, totalBytes: 100 })).toBe(0);
-  expect(percent({ receivedBytes: 999, totalBytes: 1000 })).toBe(99);
-  expect(percent({ receivedBytes: 1000, totalBytes: 1000 })).toBe(100);
-  expect(percent({ receivedBytes: 2000, totalBytes: 1000 })).toBe(100);
-  expect(percent({ receivedBytes: 5, totalBytes: 0 })).toBe(0);
-  expect(downloadText({ receivedBytes: 680_000_000, totalBytes: 1_624_555_275 })).toBe(
+  expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 0, totalBytes: 100 })).toBe(0);
+  expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 999, totalBytes: 1000 })).toBe(99);
+  expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 1000, totalBytes: 1000 })).toBe(100);
+  expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 2000, totalBytes: 1000 })).toBe(100);
+  expect(percent({ model: 'whisper-large-v3-turbo', receivedBytes: 5, totalBytes: 0 })).toBe(0);
+  expect(downloadText({ model: 'whisper-large-v3-turbo', receivedBytes: 680_000_000, totalBytes: 1_624_555_275 })).toBe(
     'Downloading the speech model: 41% (680 MB of 1.6 GB).',
   );
 });

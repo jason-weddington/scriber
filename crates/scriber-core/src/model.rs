@@ -7,6 +7,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::speech::SpeechModel;
+
 /// Where a dictation session is. `docs/design.md` has the transition table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,12 +138,18 @@ pub struct Snapshot {
     /// True exactly while the phase is `transcribing` and the local-AI
     /// cleanup pass is outstanding; false in every other state.
     pub post_processing: bool,
+    /// The user's saved speech model preference; `None` means Automatic.
+    pub requested_model: Option<SpeechModel>,
+    /// The speech model the active transcriber port currently runs.
+    pub effective_model: SpeechModel,
 }
 
 /// How far the speech model's download has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Download {
+    /// The speech model family this download is fetching.
+    pub model: SpeechModel,
     /// Bytes received so far.
     pub received_bytes: u64,
     /// The model's size in bytes.
@@ -216,6 +224,11 @@ pub struct Settings {
     pub pause_shortcut: String,
     /// Whether the menu bar plays the system's soft sound once the finished transcript lands on the clipboard; on by default. Read leniently from disk and read by [`crate::menubar::sound`]; the shell caches it.
     pub copy_sound: bool,
+    /// The user's saved speech model preference, as an exact catalog ID, or
+    /// `""` for Automatic. Missing on bridge input defaults to `""` while
+    /// unrelated unknown fields are still refused.
+    #[serde(default)]
+    pub speech_model: String,
 }
 
 /// The input devices the microphone menu offers.

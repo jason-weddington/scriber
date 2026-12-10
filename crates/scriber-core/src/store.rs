@@ -257,17 +257,23 @@ pub fn model_folder(files: &dyn Files) -> String {
     }
 }
 
+/// The legacy Whisper `.bin` model path for a normalized `model_folder`
+/// setting (`""` for [`MODEL`], else `<model_folder>/ggml-large-v3-turbo.bin`).
+#[must_use]
+pub fn model_path_in(configured_folder: &str) -> String {
+    if configured_folder.is_empty() {
+        MODEL.to_string()
+    } else {
+        format!("{}/{MODEL_FILE}", configured_folder.trim_end_matches('/'))
+    }
+}
+
 /// The speech model's path: [`MODEL`] (`models/ggml-large-v3-turbo.bin`) in
 /// the data folder, or `model_folder`'s [`MODEL_FILE`] when the settings name
 /// another (absolute) folder.
 #[must_use]
 pub fn model_path(files: &dyn Files) -> String {
-    let configured = crate::settings::load(files).model_folder;
-    if configured.is_empty() {
-        MODEL.to_string()
-    } else {
-        format!("{}/{MODEL_FILE}", configured.trim_end_matches('/'))
-    }
+    model_path_in(&crate::settings::load(files).model_folder)
 }
 
 /// The path for catalog speech model `model`: `models/<filename>` in the data

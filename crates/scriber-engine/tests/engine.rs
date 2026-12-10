@@ -20,7 +20,7 @@ mod tests {
         Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
         ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
         OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
-        StreamRecorder, VocabularyOrder, WordList, level_sink,
+        SpeechModel, StreamRecorder, VocabularyOrder, WordList, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -2133,6 +2133,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: String::new(),
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2143,7 +2144,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2171,7 +2172,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2188,7 +2189,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2204,7 +2205,7 @@ mod tests {
         let _saved = engine.set_settings(off).unwrap();
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
-            saved(&dir).ends_with(",\"copy_sound\":false}"),
+            saved(&dir).ends_with(",\"copy_sound\":false,\"speech_model\":\"\"}"),
             "stored false: {}",
             saved(&dir)
         );
@@ -2251,7 +2252,8 @@ mod tests {
     fn settings_that_cannot_be_saved_are_an_error() {
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::default();
-        let (engine, _rx) = fakes.open(config(&dir));
+        let (engine, rx) = fakes.open(config(&dir));
+        let before = engine.state();
         std::fs::create_dir_all(dir.path().join("settings.json")).unwrap();
         let saved = engine.set_settings(Settings {
             summaries: false,
@@ -2269,11 +2271,22 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: "parakeet-tdt-0.6b-v3".to_string(),
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
             "an error: {saved:?}"
         );
+        assert_eq!(
+            engine.state(),
+            before,
+            "failed write leaves published state and revision unchanged"
+        );
+        // Any Event::State emitted after open in Eager mode can only be the
+        // unchanged revision-0 startup warm completion, never a settings change.
+        while let Ok(Event::State(snap)) = rx.try_recv() {
+            assert_eq!(snap, before, "failed write emits no changed Event::State");
+        }
     }
 
     #[test]
@@ -2306,6 +2319,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: String::new(),
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2333,6 +2347,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: String::new(),
         };
         let kept = Settings {
             summaries: false,
@@ -2364,6 +2379,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                speech_model: String::new(),
             })
             .unwrap();
         let back = engine
@@ -2383,6 +2399,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                speech_model: String::new(),
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2422,6 +2439,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                speech_model: String::new(),
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -2824,6 +2842,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                speech_model: String::new(),
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -2957,6 +2976,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: String::new(),
         }
     }
 
@@ -4611,6 +4631,15 @@ mod tests {
         entered.recv_timeout(PATIENCE).unwrap();
 
         let _done = engine.stop().unwrap();
+        let state_during_decode = engine.state();
+        assert_eq!(
+            (
+                state_during_decode.requested_model,
+                state_during_decode.effective_model
+            ),
+            (None, SpeechModel::WhisperLargeV3Turbo),
+            "Engine::state returns speech identities without blocking on decode context lock"
+        );
         let seen = observed.lock().unwrap().clone();
         assert!(
             seen.iter().any(|(phase, st)| *phase == Phase::Transcribing
@@ -4618,6 +4647,30 @@ mod tests {
                 && st.is_installed()
                 && st.can_download),
             "model_status returned from Event::State during gated decode: {seen:?}"
+        );
+
+        // Changing speech_model while decode holds the context lock publishes
+        // Event::State whose callback can still call callback-safe model_status
+        // and set_ollama_cloud_key without deadlocking or waiting on decode.
+        let updated = engine
+            .set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            updated.speech_model, "parakeet-tdt-0.6b-v3",
+            "speech_model saved while decode holds context lock"
+        );
+        assert_eq!(
+            engine.state().requested_model,
+            Some(SpeechModel::ParakeetTdt06bV3),
+            "requested_model updated while decode holds context lock"
+        );
+        assert_eq!(
+            engine.state().effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "effective_model remains active_model while decode holds context lock"
         );
 
         decode_gate.send(()).unwrap();
@@ -5674,5 +5727,566 @@ mod tests {
             "state matches emitted failure event"
         );
         let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn dropped_speech_model_logs_exact_safe_record_on_startup_and_settings_without_raw_sentinel() {
+        // Startup dropped diagnostic with default Whisper identity and no raw sentinel.
+        let dir = TempDir::new().unwrap();
+        let startup_sentinel = "SECRET-STARTUP-MODEL-TOKEN-98765";
+        write(
+            &dir,
+            "settings.json",
+            format!(r#"{{"speech_model":"{startup_sentinel}"}}"#).as_bytes(),
+        );
+        let (engine, _rx) = Fakes::default().open(config(&dir));
+        assert_eq!(
+            engine.settings().speech_model,
+            "",
+            "normalized to Automatic"
+        );
+        assert_eq!(
+            engine.state().requested_model,
+            None,
+            "startup requested is None"
+        );
+        assert_eq!(
+            engine.state().effective_model,
+            SpeechModel::WhisperLargeV3Turbo,
+            "startup effective is Whisper"
+        );
+        let raw_log = std::fs::read_to_string(dir.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            !raw_log.contains(startup_sentinel),
+            "startup raw invalid string never reaches model-log.jsonl: {raw_log}"
+        );
+        let startup_records: Vec<Value> = model_log(&dir)
+            .into_iter()
+            .filter(|v| v.get("event") == Some(&json!("speech_model")))
+            .collect();
+        assert_eq!(
+            startup_records,
+            vec![json!({
+                "event": "speech_model",
+                "origin": "startup",
+                "requested": null,
+                "effective": "whisper-large-v3-turbo",
+                "outcome": "dropped"
+            })],
+            "exact startup dropped speech_model record"
+        );
+        let _r1 = engine.shutdown();
+
+        // Startup with non-Whisper adapter identity reports that adapter identity in effective.
+        let dir_alt = TempDir::new().unwrap();
+        write(
+            &dir_alt,
+            "settings.json",
+            br#"{"speech_model":"unknown-alt-sentinel"}"#,
+        );
+        let fakes_alt = Fakes::with(FakeTranscriber {
+            active: Some(SpeechModel::ParakeetTdt06bV3),
+            ..FakeTranscriber::default()
+        });
+        let (engine_alt, _rx_alt) = fakes_alt.open(config(&dir_alt));
+        let alt_records: Vec<Value> = model_log(&dir_alt)
+            .into_iter()
+            .filter(|v| v.get("event") == Some(&json!("speech_model")))
+            .collect();
+        assert_eq!(
+            alt_records,
+            vec![json!({
+                "event": "speech_model",
+                "origin": "startup",
+                "requested": null,
+                "effective": "parakeet-tdt-0.6b-v3",
+                "outcome": "dropped"
+            })],
+            "startup dropped record uses adapter active_model in effective"
+        );
+        let _r2 = engine_alt.shutdown();
+    }
+
+    #[test]
+    fn startup_absent_empty_wrong_type_and_recognized_speech_models_log_no_drop() {
+        for payload in [
+            None,
+            Some("{}"),
+            Some(r#"{"speech_model":""}"#),
+            Some(r#"{"speech_model":null}"#),
+            Some(r#"{"speech_model":42}"#),
+            Some(r#"{"speech_model":true}"#),
+            Some(r#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#),
+            Some(r#"{"speech_model":"qwen3-asr-1.7b"}"#),
+            Some(r#"{"speech_model":"whisper-large-v3-turbo"}"#),
+        ] {
+            let d = TempDir::new().unwrap();
+            if let Some(body) = payload {
+                write(&d, "settings.json", body.as_bytes());
+            }
+            let (e, _rx) = Fakes::default().open(config(&d));
+            let dropped: Vec<Value> = model_log(&d)
+                .into_iter()
+                .filter(|v| v.get("event") == Some(&json!("speech_model")))
+                .collect();
+            assert!(
+                dropped.is_empty(),
+                "no dropped record on startup for {payload:?}: {dropped:?}"
+            );
+            let _rep = e.shutdown();
+        }
+    }
+
+    #[test]
+    fn dropped_speech_model_logs_exact_safe_record_on_settings_submission_without_raw_sentinel() {
+        let dir_set = TempDir::new().unwrap();
+        let fakes_set = Fakes::with(FakeTranscriber {
+            active: Some(SpeechModel::Qwen3Asr17b),
+            ..FakeTranscriber::default()
+        });
+        let (engine_set, _rx_set) = fakes_set.open(config(&dir_set));
+        let ok_set = engine_set
+            .set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine_set.settings()
+            })
+            .unwrap();
+        assert_eq!(ok_set.speech_model, "parakeet-tdt-0.6b-v3");
+        assert!(
+            model_log(&dir_set)
+                .iter()
+                .all(|v| v.get("event") != Some(&json!("speech_model"))),
+            "recognized speech_model emits no speech_model log record"
+        );
+
+        let settings_sentinel = "SECRET-SETTINGS-MODEL-TOKEN-54321";
+        let dropped_set = engine_set
+            .set_settings(Settings {
+                speech_model: settings_sentinel.to_string(),
+                ..engine_set.settings()
+            })
+            .unwrap();
+        assert_eq!(dropped_set.speech_model, "", "normalized to Automatic");
+        assert!(
+            !saved(&dir_set).contains(settings_sentinel),
+            "settings.json never stores raw invalid string"
+        );
+        assert!(
+            saved(&dir_set).contains(r#""speech_model":"""#),
+            "settings.json stores normalized Automatic"
+        );
+        let raw_set_log = std::fs::read_to_string(dir_set.path().join("model-log.jsonl")).unwrap();
+        assert!(
+            !raw_set_log.contains(settings_sentinel),
+            "settings raw invalid string never reaches model-log.jsonl"
+        );
+        let entries = model_log(&dir_set);
+        let speech_entries: Vec<Value> = entries
+            .iter()
+            .filter(|v| v.get("event") == Some(&json!("speech_model")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            speech_entries,
+            vec![json!({
+                "event": "speech_model",
+                "origin": "settings",
+                "requested": null,
+                "effective": "qwen3-asr-1.7b",
+                "outcome": "dropped"
+            })],
+            "exact settings dropped record using adapter active_model"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|v| v.get("event") == Some(&json!("settings"))),
+            "existing folder SettingsLine preserved"
+        );
+        let _r3 = engine_set.shutdown();
+
+        // Reopening after normalized settings save emits no startup dropped record.
+        let (reopened, _rx_re) = Fakes::default().open(config(&dir_set));
+        let startup_after: Vec<Value> = model_log(&dir_set)
+            .into_iter()
+            .filter(|v| v.get("origin") == Some(&json!("startup")))
+            .collect();
+        assert!(
+            startup_after.is_empty(),
+            "relaunch after normalized settings write emits no startup drop: {startup_after:?}"
+        );
+        let _r4 = reopened.shutdown();
+    }
+
+    fn assert_startup_download_identities(lifecycle: ModelLifecycle, label: &str) {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
+        );
+        let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
+        let mut fakes = Fakes::with(FakeTranscriber {
+            model: Some(model_path),
+            active: Some(SpeechModel::Qwen3Asr17b),
+            ..FakeTranscriber::default()
+        });
+        let (dl_gated, gate_tx) = FakeDownloader {
+            body: b"abcd".to_vec(),
+            ..FakeDownloader::default()
+        }
+        .gated();
+        fakes.downloader = dl_gated;
+        let cfg = EngineConfig {
+            model: ModelSource::Download(Source {
+                url: "https://example.test/m.bin".to_string(),
+                bytes: 4,
+                sha256: ABCD.to_string(),
+            }),
+            model_lifecycle: lifecycle,
+            ..config(&dir)
+        };
+        let (engine, rx) = fakes.open(cfg);
+        let state = engine.state();
+        assert_eq!(
+            (state.requested_model, state.effective_model),
+            (
+                Some(SpeechModel::ParakeetTdt06bV3),
+                SpeechModel::Qwen3Asr17b
+            ),
+            "{label}: saved requested_model and adapter active_model independent"
+        );
+        if lifecycle == ModelLifecycle::Eager {
+            let dl_state = state.download.expect("eager download starts at launch");
+            assert_eq!(
+                dl_state.model,
+                SpeechModel::WhisperLargeV3Turbo,
+                "{label}: legacy Download.model is WhisperLargeV3Turbo"
+            );
+            gate_tx.send(()).unwrap();
+            let progress =
+                until(&rx, |s| s.download.is_some_and(|d| d.received_bytes == 4)).unwrap();
+            assert_eq!(
+                (
+                    progress.requested_model,
+                    progress.effective_model,
+                    progress.download.map(|d| d.model)
+                ),
+                (
+                    Some(SpeechModel::ParakeetTdt06bV3),
+                    SpeechModel::Qwen3Asr17b,
+                    Some(SpeechModel::WhisperLargeV3Turbo)
+                ),
+                "{label}: Event::State download progress keeps all three identities independent"
+            );
+            let done = until(&rx, |s| s.download.is_none()).unwrap();
+            assert_eq!(
+                (done.requested_model, done.effective_model),
+                (
+                    Some(SpeechModel::ParakeetTdt06bV3),
+                    SpeechModel::Qwen3Asr17b
+                ),
+                "{label}: Event::State download completion keeps requested and effective"
+            );
+        }
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn startup_initializes_requested_model_across_all_four_combinations_separately_from_active_and_download()
+     {
+        for (label, lifecycle) in [
+            ("eager_download", ModelLifecycle::Eager),
+            ("managed_download", ModelLifecycle::Managed),
+        ] {
+            assert_startup_download_identities(lifecycle, label);
+        }
+        for (label, lifecycle) in [
+            ("eager_local", ModelLifecycle::Eager),
+            ("managed_local", ModelLifecycle::Managed),
+        ] {
+            let dir = TempDir::new().unwrap();
+            write(
+                &dir,
+                "settings.json",
+                br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
+            );
+            let model_path = dir.path().join("models/ggml-large-v3-turbo.bin");
+            let fakes = Fakes::with(FakeTranscriber {
+                model: Some(model_path.clone()),
+                active: Some(SpeechModel::Qwen3Asr17b),
+                ..FakeTranscriber::default()
+            });
+            let cfg = EngineConfig {
+                model: ModelSource::Local(model_path),
+                model_lifecycle: lifecycle,
+                ..config(&dir)
+            };
+            let (engine, _rx) = fakes.open(cfg);
+            let state = engine.state();
+            assert_eq!(
+                (state.requested_model, state.effective_model, state.download),
+                (
+                    Some(SpeechModel::ParakeetTdt06bV3),
+                    SpeechModel::Qwen3Asr17b,
+                    None
+                ),
+                "{label}: local launch initializes requested_model and reports active_model"
+            );
+            let _rep = engine.shutdown();
+        }
+    }
+
+    type DeliveredState = (u64, Option<SpeechModel>, SpeechModel);
+    type DeliveredLog = Arc<Mutex<Vec<DeliveredState>>>;
+
+    fn open_callback_checking_engine(dir: &TempDir) -> (Engine, DeliveredLog, Arc<AtomicUsize>) {
+        let fakes = Fakes::default();
+        let engine_slot: Arc<std::sync::OnceLock<Engine>> = Arc::new(std::sync::OnceLock::new());
+        let delivered: DeliveredLog = Arc::default();
+        let callback_checks: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let events_cb: Arc<dyn Fn(Event) + Send + Sync> = {
+            let engine_slot = Arc::clone(&engine_slot);
+            let delivered = Arc::clone(&delivered);
+            let callback_checks = Arc::clone(&callback_checks);
+            Arc::new(move |ev| {
+                if let Event::State(snap) = ev {
+                    delivered.lock().unwrap().push((
+                        snap.revision,
+                        snap.requested_model,
+                        snap.effective_model,
+                    ));
+                    if let Some(eng) = engine_slot.get() {
+                        // Callback-safe methods must never deadlock when called from
+                        // Event::State published by set_settings.
+                        let _status = eng.model_status();
+                        eng.set_ollama_cloud_key(Some("cb-safe-key".to_string()));
+                        let _prev = callback_checks.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        let recorder = fakes.recorder.clone();
+        let transcriber = fakes.transcriber.clone();
+        let downloader = fakes.downloader.clone();
+        let encoder = fakes.encoder.clone();
+        let summarizer = fakes.summarizer.clone();
+        let cleaner = fakes.cleaner.clone();
+        let warmer = fakes.warmer.clone();
+        let engine = Engine::with_adapters(
+            managed_config(dir),
+            move |_level| scriber_engine::Adapters {
+                recorder: Box::new(recorder),
+                transcriber: Box::new(transcriber),
+                downloader: Box::new(downloader),
+                clock: Box::new(crate::common::FakeClock),
+                encoder: Box::new(encoder),
+                summarizer: Box::new(summarizer),
+                cleaner: Box::new(cleaner),
+                warmer: Arc::new(warmer),
+            },
+            events_cb,
+        );
+        assert!(engine_slot.set(engine.clone()).is_ok(), "engine slot set");
+        (engine, delivered, callback_checks)
+    }
+
+    #[test]
+    fn set_settings_serializes_concurrent_writes_with_ordered_revisions_and_no_op_and_failure_semantics()
+     {
+        let dir = TempDir::new().unwrap();
+        let (engine, delivered, callback_checks) = open_callback_checking_engine(&dir);
+
+        // 1. Unchanged Automatic (including invalid string normalized to Automatic) emits no event.
+        let initial_rev = engine.state().revision;
+        let _s0 = engine
+            .set_settings(Settings {
+                summaries: false,
+                speech_model: String::new(),
+                ..engine.settings()
+            })
+            .unwrap();
+        let _s1 = engine
+            .set_settings(Settings {
+                speech_model: "invalid-while-already-automatic".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().revision,
+            initial_rev,
+            "unchanged normalized Automatic adds no revision"
+        );
+        assert!(
+            delivered.lock().unwrap().is_empty(),
+            "unchanged normalized Automatic publishes no Event::State"
+        );
+
+        // 2. Changed choice bumps revision once and publishes one ordered event; repeating is a no-op.
+        let _s2 = engine
+            .set_settings(Settings {
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().revision,
+            initial_rev + 1,
+            "changed choice bumps revision once"
+        );
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(
+                initial_rev + 1,
+                Some(SpeechModel::ParakeetTdt06bV3),
+                SpeechModel::WhisperLargeV3Turbo
+            )],
+            "single ordered Event::State on change"
+        );
+        assert_eq!(
+            callback_checks.load(Ordering::SeqCst),
+            1,
+            "callback-safe methods ran from set_settings Event::State"
+        );
+        let _s3 = engine
+            .set_settings(Settings {
+                summaries: true,
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                ..engine.settings()
+            })
+            .unwrap();
+        assert_eq!(
+            engine.state().revision,
+            initial_rev + 1,
+            "unchanged recognized choice adds no revision"
+        );
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            1,
+            "unchanged recognized choice publishes no Event::State"
+        );
+
+        // 3. Failed write leaves prior disk setting, published state, revision, and model log unchanged.
+        assert_failed_settings_write_leaves_state_unchanged(
+            &dir,
+            &engine,
+            &delivered,
+            initial_rev + 1,
+        );
+
+        // 4. Overlapping concurrent set_settings writes serialize coherently with strictly
+        // increasing revisions and final disk/state/last-event agreement.
+        assert_concurrent_set_settings_ordered(&engine, &delivered);
+        let _rep = engine.shutdown();
+    }
+
+    fn assert_failed_settings_write_leaves_state_unchanged(
+        dir: &TempDir,
+        engine: &Engine,
+        delivered: &Mutex<Vec<DeliveredState>>,
+        expected_rev: u64,
+    ) {
+        let log_before_fail = model_log(dir);
+        let disk_before_fail = saved(dir);
+        std::fs::create_dir_all(dir.path().join("settings.json.partial")).unwrap();
+        let err_valid = engine.set_settings(Settings {
+            speech_model: "qwen3-asr-1.7b".to_string(),
+            ..engine.settings()
+        });
+        assert!(
+            matches!(err_valid, Err(EngineError::Settings(_))),
+            "partial write failure returns Settings error: {err_valid:?}"
+        );
+        let err_invalid = engine.set_settings(Settings {
+            speech_model: "FAIL-WRITE-SENTINEL".to_string(),
+            ..engine.settings()
+        });
+        assert!(
+            matches!(err_invalid, Err(EngineError::Settings(_))),
+            "partial write failure with invalid speech_model returns Settings error: {err_invalid:?}"
+        );
+        assert_eq!(saved(dir), disk_before_fail, "prior disk setting intact");
+        assert_eq!(
+            engine.settings().speech_model,
+            "parakeet-tdt-0.6b-v3",
+            "readback still sees prior setting"
+        );
+        assert_eq!(
+            (engine.state().revision, engine.state().requested_model),
+            (expected_rev, Some(SpeechModel::ParakeetTdt06bV3)),
+            "published state and revision unchanged on failed write"
+        );
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            1,
+            "no Event::State published on failed write"
+        );
+        assert_eq!(
+            model_log(dir),
+            log_before_fail,
+            "no model-log entry written on failed save"
+        );
+        std::fs::remove_dir(dir.path().join("settings.json.partial")).unwrap();
+    }
+
+    fn assert_concurrent_set_settings_ordered(
+        engine: &Engine,
+        delivered: &Mutex<Vec<DeliveredState>>,
+    ) {
+        let choices = [
+            "parakeet-tdt-0.6b-v3",
+            "qwen3-asr-1.7b",
+            "whisper-large-v3-turbo",
+            "",
+        ];
+        let base_settings = engine.settings();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let eng = engine.clone();
+                let bar = Arc::clone(&barrier);
+                let base = base_settings.clone();
+                thread::spawn(move || {
+                    let _wait = bar.wait();
+                    for choice in choices.into_iter().cycle().skip(tid).take(8) {
+                        let _ans = eng
+                            .set_settings(Settings {
+                                speech_model: choice.to_string(),
+                                ..base.clone()
+                            })
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let all = delivered.lock().unwrap().clone();
+        assert!(all.len() > 1, "concurrent updates published events");
+        for pair in all.windows(2) {
+            assert_eq!(
+                pair[1].0,
+                pair[0].0.wrapping_add(1),
+                "Event::State revisions strictly increase by 1: {pair:?}"
+            );
+            assert_ne!(
+                pair[1].1, pair[0].1,
+                "no duplicate unchanged preference event emitted: {pair:?}"
+            );
+        }
+        let final_state = engine.state();
+        let final_disk = SpeechModel::from_id(&engine.settings().speech_model);
+        let last_event = *all.last().unwrap();
+        assert_eq!(
+            final_state.requested_model, final_disk,
+            "final published state matches persisted settings.json"
+        );
+        assert_eq!(
+            (final_state.revision, final_state.requested_model),
+            (last_event.0, last_event.1),
+            "final state matches last delivered Event::State"
+        );
     }
 }

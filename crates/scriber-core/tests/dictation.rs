@@ -22,6 +22,7 @@ mod tests {
     use scriber_core::cleanup::PROMPT;
     use scriber_core::ports::Ports;
     use scriber_core::settings::SETTINGS;
+    use scriber_core::speech::SpeechModel;
     use serde_json::{Value, json};
 
     use crate::common::{World, at as time, captured_speech, speech};
@@ -210,6 +211,8 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
             "idle"
         );
@@ -6143,5 +6146,121 @@ mod tests {
                 "{label}: retry filters typed result through kept_transcription"
             );
         }
+    }
+
+    #[test]
+    fn requested_and_effective_model_identities_are_revisioned_and_survive_session_and_jobs() {
+        let w = World::default();
+        w.files
+            .write(
+                "settings.json",
+                br#"{"speech_model":"parakeet-tdt-0.6b-v3"}"#,
+            )
+            .unwrap();
+        w.transcriber.model.set(SpeechModel::Qwen3Asr17b);
+        let p = w.ports();
+
+        // All four launch combinations initialize requested_model from disk
+        // and report active_model independently.
+        let src = scriber_core::download::Source::default();
+        for (label, d) in [
+            ("eager_local", Dictation::launch_local(&p)),
+            ("eager_download", Dictation::launch_from(src.clone(), &p)),
+            ("managed_local", Dictation::launch_managed_local(&p)),
+            ("managed_download", Dictation::launch_managed_from(src, &p)),
+        ] {
+            let s = d.snapshot(&p);
+            assert_eq!(
+                (s.requested_model, s.effective_model),
+                (
+                    Some(SpeechModel::ParakeetTdt06bV3),
+                    SpeechModel::Qwen3Asr17b
+                ),
+                "{label}: initialized requested_model and port effective_model"
+            );
+        }
+
+        // Changing settings.json directly does not alter the revisioned snapshot
+        // until set_requested_model commits it.
+        let mut d = Dictation::launch_local(&p);
+        let before = d.snapshot(&p);
+        w.files
+            .write("settings.json", br#"{"speech_model":"qwen3-asr-1.7b"}"#)
+            .unwrap();
+        assert_eq!(
+            d.snapshot(&p),
+            before,
+            "snapshot uses revisioned requested_model rather than re-reading disk"
+        );
+
+        // Unchanged requested_model returns None and leaves revision unchanged.
+        assert_eq!(
+            d.set_requested_model(Some(SpeechModel::ParakeetTdt06bV3), &p),
+            None,
+            "unchanged preference returns None"
+        );
+        assert_eq!(
+            d.snapshot(&p).revision,
+            before.revision,
+            "unchanged preference keeps revision"
+        );
+
+        // Changed requested_model advances revision by 1 and survives New,
+        // recording, transcribing, job completion, and Discard.
+        let updated = d
+            .set_requested_model(Some(SpeechModel::Qwen3Asr17b), &p)
+            .expect("changed preference returns snapshot");
+        assert_eq!(
+            (
+                updated.revision,
+                updated.requested_model,
+                updated.effective_model
+            ),
+            (
+                before.revision + 1,
+                Some(SpeechModel::Qwen3Asr17b),
+                SpeechModel::Qwen3Asr17b
+            ),
+            "changed preference bumps revision"
+        );
+
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let job = d.done(&p).unwrap().unwrap();
+        let transcribing = d.snapshot(&p);
+        let mid_update = d
+            .set_requested_model(None, &p)
+            .expect("changing to Automatic while transcribing returns snapshot");
+        assert_eq!(
+            (
+                mid_update.revision,
+                mid_update.phase,
+                mid_update.requested_model,
+                mid_update.effective_model
+            ),
+            (
+                transcribing.revision + 1,
+                Phase::Transcribing,
+                None,
+                SpeechModel::Qwen3Asr17b
+            ),
+            "preference change during transcribing stays in phase and bumps revision"
+        );
+        let finished = d.complete(w.run(&job), &p);
+        assert_eq!(
+            (
+                finished.phase,
+                finished.requested_model,
+                finished.effective_model
+            ),
+            (Phase::Finished, None, SpeechModel::Qwen3Asr17b),
+            "job completion preserves updated requested_model"
+        );
+        d.discard(&p).unwrap();
+        assert_eq!(
+            d.snapshot(&p).requested_model,
+            None,
+            "discard keeps requested_model"
+        );
     }
 }

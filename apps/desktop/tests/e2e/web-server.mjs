@@ -118,6 +118,18 @@ const MIME_TYPES = {
 
 const MAX_FRAME_BYTES = 1_048_576;
 
+/** @typedef {import('../../src/lib/types').SpeechModelId} SpeechModelId */
+
+const SPEECH_MODELS = new Set(['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo']);
+
+/**
+ * @param {unknown} value
+ * @returns {SpeechModelId | null}
+ */
+function parseSpeechModel(value) {
+  return typeof value === 'string' && SPEECH_MODELS.has(value) ? /** @type {SpeechModelId} */ (value) : null;
+}
+
 /** @returns {Snapshot} */
 export function makeDefaultSnapshot() {
   return {
@@ -137,6 +149,8 @@ export function makeDefaultSnapshot() {
     partial: '',
     rawText: null,
     postProcessing: false,
+    requestedModel: null,
+    effectiveModel: 'whisper-large-v3-turbo',
   };
 }
 
@@ -158,6 +172,7 @@ export function makeDefaultSettings() {
     toggleShortcut: 'Opt+Cmd+D',
     pauseShortcut: 'Opt+Cmd+P',
     copySound: true,
+    speechModel: '',
   };
 }
 
@@ -273,6 +288,8 @@ export async function startStandInServer(options) {
         revision: snapshot.revision + 1,
         phase: 'ready',
         libraryRevision: snapshot.libraryRevision,
+        requestedModel: snapshot.requestedModel,
+        effectiveModel: snapshot.effectiveModel,
       };
       return { ok: snapshot };
     }
@@ -344,6 +361,8 @@ export async function startStandInServer(options) {
         revision: snapshot.revision + 1,
         phase: 'idle',
         libraryRevision: snapshot.libraryRevision,
+        requestedModel: snapshot.requestedModel,
+        effectiveModel: snapshot.effectiveModel,
       };
       return { ok: snapshot };
     }
@@ -652,14 +671,29 @@ export async function startStandInServer(options) {
           case 'settings_get':
             replyOk(settings);
             return;
-          case 'settings_set':
+          case 'settings_set': {
             if (!isRecord(args.settings)) {
               replyErr('Invalid settings payload.');
               return;
             }
-            settings = /** @type {Settings} */ (/** @type {unknown} */ (structuredClone(args.settings)));
+            const nextSettings = /** @type {Settings} */ (/** @type {unknown} */ (structuredClone(args.settings)));
+            const nextRequested = parseSpeechModel(nextSettings.speechModel);
+            nextSettings.speechModel = nextRequested ?? '';
+            settings = nextSettings;
+            const changed = nextRequested !== snapshot.requestedModel;
+            if (changed) {
+              snapshot = {
+                ...snapshot,
+                revision: snapshot.revision + 1,
+                requestedModel: nextRequested,
+              };
+            }
             replyOk(settings);
+            if (changed) {
+              broadcastEvent('dictation-changed', snapshot);
+            }
             return;
+          }
           case 'ollama_models':
             replyOk(models);
             return;

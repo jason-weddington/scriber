@@ -61,6 +61,8 @@ mod tests {
                 partial: "First thought.\n\nSecond thought.".to_string(),
                 raw_text: None,
                 post_processing: true,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
         );
     }
@@ -86,6 +88,8 @@ mod tests {
                 partial: "First thought.\n\nsecond thought".to_string(),
                 raw_text: Some("First thought.\n\nsecond thought".to_string()),
                 post_processing: false,
+                requested_model: Some(SpeechModel::ParakeetTdt06bV3),
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
         );
         round_trip(
@@ -112,8 +116,14 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
         );
+    }
+
+    #[test]
+    fn snapshot_downloading_and_paused() {
         round_trip(
             "snapshotDownloading",
             &Snapshot {
@@ -127,6 +137,7 @@ mod tests {
                 notice: None,
                 model_error: None,
                 download: Some(Download {
+                    model: SpeechModel::WhisperLargeV3Turbo,
                     received_bytes: 812_277_637,
                     total_bytes: 1_624_555_275,
                 }),
@@ -136,6 +147,8 @@ mod tests {
                 partial: String::new(),
                 raw_text: None,
                 post_processing: false,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
         );
         round_trip(
@@ -157,6 +170,8 @@ mod tests {
                 partial: "First thought.".to_string(),
                 raw_text: None,
                 post_processing: false,
+                requested_model: None,
+                effective_model: SpeechModel::WhisperLargeV3Turbo,
             },
         );
     }
@@ -189,6 +204,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                speech_model: "parakeet-tdt-0.6b-v3".to_string(),
             },
         );
         let settings = Settings {
@@ -207,11 +223,12 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            speech_model: "parakeet-tdt-0.6b-v3".to_string(),
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3"}"#),
             "camelCase, last key"
         );
     }
@@ -363,6 +380,27 @@ mod tests {
             serde_json::from_value::<Settings>(no_input_device).is_err(),
             "settings: missing inputDevice"
         );
+        let (_, no_speech_model) = altered("settings", "speechModel");
+        assert_eq!(
+            serde_json::from_value::<Settings>(no_speech_model)
+                .unwrap()
+                .speech_model,
+            "",
+            "settings: omitted speechModel defaults to Automatic"
+        );
+        let mut no_speech_with_extra = fixture("settings");
+        let _: Option<Value> = no_speech_with_extra
+            .as_object_mut()
+            .unwrap()
+            .remove("speechModel");
+        let _: Option<Value> = no_speech_with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknownField".to_string(), json!("x"));
+        assert!(
+            serde_json::from_value::<Settings>(no_speech_with_extra).is_err(),
+            "settings: omitting speechModel still refuses unrelated unknown fields"
+        );
         for bad in [json!(300.5), json!(-1)] {
             let mut settings = fixture("settings");
             let _: Option<Value> = settings
@@ -454,6 +492,41 @@ mod tests {
             serde_json::from_value::<Snapshot>(no_raw).unwrap().raw_text,
             None,
             "a missing rawText reads as none"
+        );
+        let (_, no_effective) = altered("snapshot", "effectiveModel");
+        assert!(
+            serde_json::from_value::<Snapshot>(no_effective).is_err(),
+            "a missing effectiveModel is refused"
+        );
+        let (_, no_requested) = altered("snapshot", "requestedModel");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(no_requested)
+                .unwrap()
+                .requested_model,
+            None,
+            "a missing requestedModel reads as Automatic (None)"
+        );
+        let mut dl_missing_model = fixture("snapshotDownloading");
+        let _: Option<Value> = dl_missing_model
+            .get_mut("download")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        assert!(
+            serde_json::from_value::<Snapshot>(dl_missing_model).is_err(),
+            "a missing download.model is refused"
+        );
+        let mut dl_extra_field = fixture("snapshotDownloading");
+        let _: Option<Value> = dl_extra_field
+            .get_mut("download")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), json!(1));
+        assert!(
+            serde_json::from_value::<Snapshot>(dl_extra_field).is_err(),
+            "an unknown field in download is refused"
         );
     }
 

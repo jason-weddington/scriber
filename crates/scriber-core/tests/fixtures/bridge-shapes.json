@@ -15,7 +15,9 @@
     "learned": ["tightbeam"],
     "partial": "First thought.\n\nsecond thought",
     "rawText": "First thought.\n\nsecond thought",
-    "postProcessing": false
+    "postProcessing": false,
+    "requestedModel": "parakeet-tdt-0.6b-v3",
+    "effectiveModel": "whisper-large-v3-turbo"
   },
   "snapshotFailed": {
     "revision": 7,
@@ -33,7 +35,9 @@
     "learned": [],
     "partial": "First thought.",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "requestedModel": null,
+    "effectiveModel": "whisper-large-v3-turbo"
   },
   "snapshotPaused": {
     "revision": 4,
@@ -51,7 +55,9 @@
     "learned": [],
     "partial": "First thought.",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "requestedModel": null,
+    "effectiveModel": "whisper-large-v3-turbo"
   },
   "snapshotPostProcessing": {
     "revision": 5,
@@ -69,7 +75,9 @@
     "learned": [],
     "partial": "First thought.\n\nSecond thought.",
     "rawText": null,
-    "postProcessing": true
+    "postProcessing": true,
+    "requestedModel": null,
+    "effectiveModel": "whisper-large-v3-turbo"
   },
   "snapshotDownloading": {
     "revision": 1,
@@ -82,6 +90,7 @@
     "notice": null,
     "modelError": null,
     "download": {
+      "model": "whisper-large-v3-turbo",
       "receivedBytes": 812277637,
       "totalBytes": 1624555275
     },
@@ -90,7 +99,9 @@
     "learned": [],
     "partial": "",
     "rawText": null,
-    "postProcessing": false
+    "postProcessing": false,
+    "requestedModel": null,
+    "effectiveModel": "whisper-large-v3-turbo"
   },
   "libraryEntry": {
     "id": "20261026-140309",
@@ -112,7 +123,8 @@
     "modelFolder": "/data/models",
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
-    "copySound": true
+    "copySound": true,
+    "speechModel": "parakeet-tdt-0.6b-v3"
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",

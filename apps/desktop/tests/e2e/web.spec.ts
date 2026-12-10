@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
 import AxeBuilder from '@axe-core/playwright';
@@ -2274,6 +2275,7 @@ test('enforces Done clipboard association rules, feedback projection, early/late
 
     // ClipboardItem unavailable and throwing constructor paths on Copy.
     await page.evaluate(() => {
+      (window as unknown as { __origClipboardItem?: typeof ClipboardItem }).__origClipboardItem = window.ClipboardItem;
       function BadClipboardItem(): never {
         throw new Error('ctor boom');
       }
@@ -2291,6 +2293,10 @@ test('enforces Done clipboard association rules, feedback projection, early/late
     await expect(status(page)).toHaveText(
       'Could not copy to the clipboard: clipboard unavailable. Use Copy to try again. Learned: EditedTerm.',
     );
+    await page.evaluate(() => {
+      const orig = (window as unknown as { __origClipboardItem?: typeof ClipboardItem }).__origClipboardItem;
+      Object.defineProperty(window, 'ClipboardItem', { configurable: true, value: orig });
+    });
 
     // Done directly replying with failed phase cancels association cleanly.
     setPaused(120, 2);
@@ -2313,6 +2319,171 @@ test('enforces Done clipboard association rules, feedback projection, early/late
     await press(page, 'Done');
     await expect(page.getByRole('alert')).toHaveText('Direct failure.');
 
+    // Restore resolving clipboard harness mode before the speech-field duplicate & cross-client preference cases.
+    await page.evaluate(() => {
+      (window as unknown as { __clipHarness: { mode: string } }).__clipHarness.mode = 'resolve';
+    });
+
+    // Contradictory duplicate revisions for speech fields: requestedModel, effectiveModel, and download.model.
+    for (const [idx, mismatch] of [
+      {
+        label: 'requestedModel',
+        base: { requestedModel: null as Snapshot['requestedModel'], effectiveModel: 'whisper-large-v3-turbo' as const, download: null },
+        dup: { requestedModel: 'parakeet-tdt-0.6b-v3' as const, effectiveModel: 'whisper-large-v3-turbo' as const, download: null },
+      },
+      {
+        label: 'effectiveModel',
+        base: { requestedModel: null as Snapshot['requestedModel'], effectiveModel: 'whisper-large-v3-turbo' as const, download: null },
+        dup: { requestedModel: null as Snapshot['requestedModel'], effectiveModel: 'qwen3-asr-1.7b' as const, download: null },
+      },
+      {
+        label: 'download.model',
+        base: {
+          requestedModel: null as Snapshot['requestedModel'],
+          effectiveModel: 'whisper-large-v3-turbo' as const,
+          download: { model: 'whisper-large-v3-turbo' as const, receivedBytes: 100, totalBytes: 1000 },
+        },
+        dup: {
+          requestedModel: null as Snapshot['requestedModel'],
+          effectiveModel: 'whisper-large-v3-turbo' as const,
+          download: { model: 'parakeet-tdt-0.6b-v3' as const, receivedBytes: 100, totalBytes: 1000 },
+        },
+      },
+    ].entries()) {
+      const startRev = 130 + idx * 5;
+      setPaused(startRev, 2);
+      await expect(status(page)).toContainText('Paused');
+      server.setOnCall((ctx) => {
+        if (ctx.call === 'dictation_act' && ctx.args.action === 'done') {
+          const replySnap: Snapshot = {
+            ...makeDefaultSnapshot(),
+            revision: startRev + 1,
+            phase: 'transcribing',
+            pending: 1,
+            libraryRevision: 2,
+            ...mismatch.base,
+          };
+          ctx.replyOk(replySnap);
+          setTimeout(() => {
+            if (mismatch.base.download !== null) {
+              // Identical non-null download duplicate is tolerated first.
+              server.broadcastEvent('dictation-changed', replySnap);
+            }
+            server.broadcastEvent('dictation-changed', {
+              ...replySnap,
+              ...mismatch.dup,
+            });
+            server.broadcastEvent('dictation-changed', {
+              ...makeDefaultSnapshot(),
+              revision: startRev + 2,
+              phase: 'finished',
+              text: `Contradicted ${mismatch.label}.`,
+              rawText: `Contradicted ${mismatch.label}.`,
+              notice: 'Copied to the clipboard.',
+              libraryRevision: 2,
+            });
+          }, 20);
+          return true;
+        }
+        return false;
+      });
+      await press(page, 'Done');
+      await expect(page.locator('#transcript')).toHaveValue(`Contradicted ${mismatch.label}.`);
+      await expect(status(page)).toHaveText('The transcript is ready.');
+    }
+
+    // Ordered speech preference change from another authenticated client between transcribing reply and finish
+    // preserves Done clipboard association and copies automatically.
+    const req = createRequire(import.meta.url);
+    const { WebSocket: NodeWs } = req('ws') as {
+      WebSocket: new (url: string) => {
+        send: (data: string) => void;
+        close: () => void;
+        on: (ev: string, fn: (...args: unknown[]) => void) => void;
+      };
+    };
+    const peer = new NodeWs(`ws://127.0.0.1:${String(server.port)}/ws`);
+    await new Promise<void>((resolvePeer, rejectPeer) => {
+      peer.on('error', rejectPeer);
+      peer.on('open', () => {
+        peer.send(JSON.stringify({ hello: { token: '' } }));
+      });
+      peer.on('message', (raw: unknown) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if ('hello' in msg) resolvePeer();
+      });
+    });
+
+    try {
+      setPaused(150, 2);
+      await expect(status(page)).toContainText('Paused');
+      let resolveTranscribingReply!: () => void;
+      const transcribingReplied = new Promise<void>((r) => {
+        resolveTranscribingReply = r;
+      });
+      server.setOnCall((ctx) => {
+        if (ctx.call === 'dictation_act' && ctx.args.action === 'done') {
+          const trans: Snapshot = {
+            ...makeDefaultSnapshot(),
+            revision: 151,
+            phase: 'transcribing',
+            pending: 1,
+            libraryRevision: 2,
+            requestedModel: null,
+            effectiveModel: 'whisper-large-v3-turbo',
+          };
+          server.setSnapshot(trans);
+          ctx.replyOk(trans);
+          resolveTranscribingReply();
+          return true;
+        }
+        return false;
+      });
+
+      const doneClick = press(page, 'Done');
+      await transcribingReplied;
+      await doneClick;
+
+      // Second authenticated client submits speechModel change while Client 1 is transcribing.
+      const peerSettingsAck = new Promise<Record<string, unknown>>((resolveAck) => {
+        peer.on('message', (raw: unknown) => {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (msg.id === 901) resolveAck(msg);
+        });
+      });
+      peer.send(
+        JSON.stringify({
+          id: 901,
+          call: 'settings_set',
+          args: { settings: { ...makeDefaultSettings(), speechModel: 'parakeet-tdt-0.6b-v3' } },
+        }),
+      );
+      const ack = await peerSettingsAck;
+      expect((ack.ok as Settings).speechModel).toBe('parakeet-tdt-0.6b-v3');
+      // Stand-in advanced revision to 152 with requestedModel: 'parakeet-tdt-0.6b-v3' and broadcast dictation-changed.
+      expect(server.getSnapshot().revision).toBe(152);
+      expect(server.getSnapshot().requestedModel).toBe('parakeet-tdt-0.6b-v3');
+
+      // Finish transcription at revision 153.
+      const finAfterPref: Snapshot = {
+        ...server.getSnapshot(),
+        revision: 153,
+        phase: 'finished',
+        pending: 0,
+        text: 'Cross-client speech preference text.',
+        rawText: 'Cross-client speech preference text.',
+        notice: 'Copied to the clipboard.',
+        libraryRevision: 2,
+      };
+      server.setSnapshot(finAfterPref);
+      server.broadcastEvent('dictation-changed', finAfterPref);
+
+      await expect(page.locator('#transcript')).toHaveValue('Cross-client speech preference text.');
+      await expect(status(page)).toHaveText('Copied to the clipboard.');
+    } finally {
+      peer.close();
+    }
+
     // Assert ONLY locally anchored finishes (plus explicit Copy) wrote successfully; foreign/retry/gap/contradicted/empty never wrote!
     const writtenTexts = await page.evaluate(() => {
       const h = (window as unknown as {
@@ -2330,6 +2501,7 @@ test('enforces Done clipboard association rules, feedback projection, early/late
       'Event-first text.',
       'Edited fallback draft.',
       'Edited fallback draft.',
+      'Cross-client speech preference text.',
     ]);
   } finally {
     await server.close();
@@ -2842,6 +3014,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
     copySound: false,
+    speechModel: 'parakeet-tdt-0.6b-v3',
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -3477,7 +3650,7 @@ test('handles post-auth 4401 interrupting Settings, transient reconnect suppress
         new MessageEvent('message', {
           data: JSON.stringify({
             event: 'dictation-changed',
-            payload: { revision: 99, phase: 'ready', text: '', recordedMs: 0, segments: 0, pending: 0, error: null, notice: null, modelError: null, download: null, libraryRevision: 0, microphone: null, learned: [], partial: '', rawText: null, postProcessing: false },
+            payload: { revision: 99, phase: 'ready', text: '', recordedMs: 0, segments: 0, pending: 0, error: null, notice: null, modelError: null, download: null, libraryRevision: 0, microphone: null, learned: [], partial: '', rawText: null, postProcessing: false, requestedModel: null, effectiveModel: 'whisper-large-v3-turbo' },
           }),
         }),
       );
@@ -3537,6 +3710,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
     copySound: true,
+    speechModel: 'parakeet-tdt-0.6b-v3',
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3554,6 +3728,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
     copySound: false,
+    speechModel: 'qwen3-asr-1.7b',
   };
 
   let releaseStaleEntryA: (() => void) | null = null;

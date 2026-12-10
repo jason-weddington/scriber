@@ -236,6 +236,11 @@ function isValidHelloResponse(msg: unknown): boolean {
   return isRecord(msg) && isRecord(msg.hello) && typeof msg.hello.version === 'string' && msg.hello.platform === 'web';
 }
 
+function downloadsEqual(a: Snapshot['download'], b: Snapshot['download']): boolean {
+  if (a === null || b === null) return a === b;
+  return a.model === b.model && a.receivedBytes === b.receivedBytes && a.totalBytes === b.totalBytes;
+}
+
 function snapshotsEqual(a: Snapshot, b: Snapshot): boolean {
   return (
     a.revision === b.revision &&
@@ -252,7 +257,9 @@ function snapshotsEqual(a: Snapshot, b: Snapshot): boolean {
     a.partial === b.partial &&
     a.rawText === b.rawText &&
     a.postProcessing === b.postProcessing &&
-    JSON.stringify(a.download) === JSON.stringify(b.download) &&
+    a.requestedModel === b.requestedModel &&
+    a.effectiveModel === b.effectiveModel &&
+    downloadsEqual(a.download, b.download) &&
     JSON.stringify(a.learned) === JSON.stringify(b.learned)
   );
 }
