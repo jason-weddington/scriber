@@ -1993,6 +1993,58 @@ mod tests {
     }
 
     #[test]
+    fn a_grounded_terminal_email_cleanup_reaches_the_clipboard() {
+        let w = World::default();
+        let raw = "Send the invoice to jane dot doe at example dot com.";
+        let expected = "Send the invoice to jane.doe@example.com.";
+        let reply = r#"{"replacements":[{"from":"jane dot doe at example dot com","to":"jane.doe@example.com"}],"learned":[],"transcript":"Send the invoice to jane.doe@example.com."}"#;
+        let (mut d, job) = to_cleanup(&w, raw);
+        let s = cleaned(&w, &mut d, &job, Ok(reply));
+        assert_eq!(s.phase, Phase::Finished, "finished");
+        assert_eq!(s.text, expected, "cleaned terminal address");
+        assert_eq!(s.notice.as_deref(), Some(COPIED), "copied");
+        assert_eq!(
+            *w.clipboard.writes.borrow(),
+            [expected],
+            "terminal email reaches the clipboard"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(raw),
+            "raw text kept"
+        );
+        assert_eq!(entry_file(&w, "cleanup.reply.txt"), None, "no reply kept");
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("cleaned")),
+            "label"
+        );
+    }
+
+    #[test]
+    fn an_accepted_email_cleanup_leaves_default_learned_list_unwritten() {
+        let w = World::default();
+        let raw = "Email jane dot doe at example dot com.";
+        let expected = "Email jane.doe@example.com.";
+        let reply = r#"{"replacements":[{"from":"jane dot doe at example dot com","to":"jane.doe@example.com"}],"learned":["jane.doe@example.com"],"transcript":"Email jane.doe@example.com."}"#;
+        let (mut d, job) = to_cleanup(&w, raw);
+        let s = cleaned(&w, &mut d, &job, Ok(reply));
+        assert_eq!(s.text, expected, "cleaned");
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("cleaned")),
+            "accepted"
+        );
+        assert!(s.learned.is_empty(), "email is never shown as learned");
+        assert!(learning_log(&w).is_empty(), "no learning log line");
+        assert_eq!(
+            learned_file(&w),
+            None,
+            "default learned.txt stays unwritten"
+        );
+    }
+
+    #[test]
     fn a_rejected_cleanup_learns_nothing() {
         let w = World::default();
         let raw = "I want A-I-J-U on the board.";

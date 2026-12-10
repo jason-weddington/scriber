@@ -45,14 +45,15 @@ mod tests {
 
     #[test]
     fn the_constants_are_pinned() {
-        const S1: &str = "You correct a dictated transcript. Make only four kinds of change.";
+        const S1: &str = "You correct a dictated transcript. Make only five kinds of change.";
         const S2: &str = "First, where a word or phrase was misheard and sounds closely like one of the glossary terms (and fits the sentence), replace it with that term spelled exactly as in the glossary; never replace an unrelated name or foreign word just because it starts with a similar sound.";
         const S_APP: &str = "A glossary line of the form \"TERM (spoken: WORDS)\" means the speaker says WORDS aloud for TERM (multiple alternatives are separated by \" or \"), so where the transcript has any of those spoken forms, or something that sounds closely like them, write TERM spelled exactly as it appears before the parenthesis; never write \"(spoken:\" or the parenthesis in the transcript.";
         const S3: &str = "Second, where the speaker explicitly spells out a word or name inside the transcript (for example, \"X is spelled A-B-C\"), use that spelling in normal title case (not all-caps unless it is an acronym) everywhere that word or name appears in the transcript (fixing any phonetic mishearing, including when joined to another word), while keeping the speaker's spelling sentence intact unless they were correcting a false start.";
         const S4: &str = "Third, where the speaker corrected themselves while speaking (a false start, a repeated phrase, or words such as \"I mean\" or \"what I actually meant was\"), work out what they were trying to say. If their final restatement says it cleanly, keep that restatement exactly as spoken. If it does not, write what they were trying to say in words that match the rest of the transcript, its vocabulary and its tone, adding as few words they did not say as you can. Either way, delete the abandoned words.";
         const S5: &str = "Fourth, where a clock time followed by a.m. or p.m. has a dot between the hour and the minutes, change the dot to a colon: 9.43 a.m. becomes 9:43 a.m. Leave every other number unchanged, including version numbers and decimals.";
+        const S_EMAIL: &str = "Fifth, where the speaker dictates an email address, write it in standard lowercase local@domain form with no spaces: \"jane.doe at example.com\" becomes \"jane.doe@example.com\", \"jane dot doe at example dot com\" becomes \"jane.doe@example.com\", \"alex underscore smith at company dot org\" becomes \"alex_smith@company.org\", and \"sam plus billing at acme dot io\" becomes \"sam+billing@acme.io\". Keep surrounding sentence punctuation, and leave non-email phrases like \"look at example.com\" or \"hosted at github.com\" unchanged.";
         const S6: &str = "Change nothing else: keep every other word, the word order, the spelling, the punctuation and the paragraph breaks exactly as they are. Do not rephrase, summarize, add, explain or answer anything else in the transcript.";
-        const S7: &str = "Record every change you make (or any spelled-out word, with `from` and `to` equal when already spelled right) in `replacements`, every new word or proper name the speaker spelled out in `learned` in normal title case, and the corrected transcript in `transcript` (unchanged when nothing needs changing).";
+        const S7: &str = "Record every change you make (or any spelled-out word, with `from` and `to` equal when already spelled right) in `replacements`, every new word or proper name the speaker spelled out in `learned` in normal title case (never email addresses), and the corrected transcript in `transcript` (unchanged when nothing needs changing).";
         assert_eq!(MAX_TERMS, 200, "terms");
         assert_eq!(MIN_WORDS_FOR_RATIO, 20, "ratio floor");
         assert_eq!(NEW_WORDS_MIN, 3, "new words min");
@@ -64,15 +65,15 @@ mod tests {
         );
         assert_eq!(
             PROMPT,
-            [S1, S2, S_APP, S3, S4, S5, S6, S7].join(" "),
+            [S1, S2, S_APP, S3, S4, S5, S_EMAIL, S6, S7].join(" "),
             "prompt"
         );
         assert!(
             PROMPT
-                .starts_with("You correct a dictated transcript. Make only four kinds of change."),
+                .starts_with("You correct a dictated transcript. Make only five kinds of change."),
             "opens with rule one"
         );
-        assert!(!PROMPT.contains("three kinds"), "four rules");
+        assert!(!PROMPT.contains("four kinds"), "five rules");
         assert!(
             !PROMPT.contains("Reply with the corrected transcript only"),
             "no closing reply sentence"
@@ -1292,6 +1293,612 @@ mod tests {
             learned_terms(raw, &reply, &terms(&["--other"])),
             ["Aiju"],
             "when the symbol spelling is not in the glossary, spelling still qualifies"
+        );
+    }
+
+    #[test]
+    fn filter_keeps_grounded_email_replacements_across_separator_forms() {
+        for (raw, from, to, transcript) in [
+            (
+                "Email Jane.Doe@Example.com now.",
+                "Jane.Doe@Example.com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com now.",
+            ),
+            (
+                "Email jane dot doe at example dot com now.",
+                "jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com now.",
+            ),
+            (
+                "Email jane period doe at example period com now.",
+                "jane period doe at example period com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com now.",
+            ),
+            (
+                "Email alex underscore smith at company dot org now.",
+                "alex underscore smith at company dot org",
+                "alex_smith@company.org",
+                "Email alex_smith@company.org now.",
+            ),
+            (
+                "Email sam plus billing at acme dot io now.",
+                "sam plus billing at acme dot io",
+                "sam+billing@acme.io",
+                "Email sam+billing@acme.io now.",
+            ),
+            (
+                "Email a dash b at my dash site dot com now.",
+                "a dash b at my dash site dot com",
+                "a-b@my-site.com",
+                "Email a-b@my-site.com now.",
+            ),
+            (
+                "Email a hyphen b at my hyphen site dot co dot uk now.",
+                "a hyphen b at my hyphen site dot co dot uk",
+                "a-b@my-site.co.uk",
+                "Email a-b@my-site.co.uk now.",
+            ),
+            (
+                "Email jane.doe at example.com now.",
+                "jane.doe at example.com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com now.",
+            ),
+            (
+                "Email jane dot doe @ example dot com now.",
+                "jane dot doe @ example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com now.",
+            ),
+            (
+                "Email alex_smith @ company dot org now.",
+                "alex_smith @ company dot org",
+                "alex_smith@company.org",
+                "Email alex_smith@company.org now.",
+            ),
+            (
+                "Email sam+billing at acme.io now.",
+                "sam+billing at acme.io",
+                "sam+billing@acme.io",
+                "Email sam+billing@acme.io now.",
+            ),
+            (
+                "Email a-b at my-site dot com now.",
+                "a-b at my-site dot com",
+                "a-b@my-site.com",
+                "Email a-b@my-site.com now.",
+            ),
+            (
+                "Email dev2 period ops at team-1.example.com now.",
+                "dev2 period ops at team-1.example.com",
+                "dev2.ops@team-1.example.com",
+                "Email dev2.ops@team-1.example.com now.",
+            ),
+        ] {
+            let reply = reply_with(vec![replacement(from, to)], transcript);
+            assert_eq!(
+                filter(raw, &reply, &[]),
+                reply,
+                "grounded email replacement {from:?} -> {to:?} in {raw:?} survives"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_keeps_grounded_email_replacements_with_surrounding_punctuation() {
+        for (raw, from, to, transcript) in [
+            // Short (3 tokens -> 1 token) with >40% Levenshtein distance: survives only via email grounding.
+            (
+                "Email x period y@z.io now.",
+                "x period y@z.io",
+                "x.y@z.io",
+                "Email x.y@z.io now.",
+            ),
+            // Surrounding sentence punctuation and wrappers preserved.
+            (
+                "Email jane dot doe at example dot com.",
+                "jane dot doe at example dot com.",
+                "jane.doe@example.com.",
+                "Email jane.doe@example.com.",
+            ),
+            (
+                "Email (jane dot doe at example dot com), please.",
+                "(jane dot doe at example dot com),",
+                "(jane.doe@example.com),",
+                "Email (jane.doe@example.com), please.",
+            ),
+            (
+                "Is it jane dot doe at example dot com?",
+                "jane dot doe at example dot com?",
+                "jane.doe@example.com?",
+                "Is it jane.doe@example.com?",
+            ),
+            (
+                "Hello. Jane dot doe at example dot com. Next.",
+                "Jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "Hello. jane.doe@example.com. Next.",
+            ),
+            (
+                "Email jane dot doe at example dot com - thanks.",
+                "jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com - thanks.",
+            ),
+            (
+                "Email jane dot doe at example dot com...",
+                "jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com...",
+            ),
+        ] {
+            let reply = reply_with(vec![replacement(from, to)], transcript);
+            assert_eq!(
+                filter(raw, &reply, &[]),
+                reply,
+                "grounded email replacement {from:?} -> {to:?} in {raw:?} survives"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_reverts_ungrounded_email_replacements_including_long_and_numeric_sources() {
+        for (label, raw, from, to, transcript, expected) in [
+            (
+                "source matches email but raw has another address",
+                "Email bob at other.org.",
+                "jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com.",
+                "Email jane dot doe at example dot com.",
+            ),
+            (
+                "raw has address elsewhere but from does not match it",
+                "Email jane dot doe at example dot com and bob.",
+                "bob",
+                "jane.doe@example.com",
+                "Email jane dot doe at example dot com and jane.doe@example.com.",
+                "Email jane dot doe at example dot com and bob.",
+            ),
+            (
+                "long source bypassing generic short-substitution check",
+                "Email one two three four five today.",
+                "one two three four five",
+                "alice@example.com",
+                "Email alice@example.com today.",
+                "Email one two three four five today.",
+            ),
+            (
+                "long source with extra leading words",
+                "Send to jane dot doe at example dot com.",
+                "Send to jane dot doe at example dot com",
+                "jane.doe@example.com",
+                "jane.doe@example.com.",
+                "Send to jane dot doe at example dot com.",
+            ),
+            (
+                "numeric source bypassing generic short-substitution check",
+                "Email room 42 today.",
+                "room 42",
+                "room42@example.com",
+                "Email room42@example.com today.",
+                "Email room 42 today.",
+            ),
+            (
+                "numeric address with wrong digit",
+                "Email user 1 at example dot com.",
+                "user 1 at example dot com",
+                "user2@example.com",
+                "Email user2@example.com.",
+                "Email user 1 at example dot com.",
+            ),
+        ] {
+            let reply = reply_with(vec![replacement(from, to)], transcript);
+            assert_eq!(
+                filter(raw, &reply, &[]),
+                Reply::new(expected),
+                "ungrounded email replacement ({label}) is reverted and dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_reverts_email_replacements_with_bad_boundaries_or_separators_and_keeps_app_terms() {
+        use scriber_core::app_terms::AppTerm;
+
+        for (label, raw, from, to, transcript, expected) in [
+            (
+                "glued leading separator in raw",
+                "Email foo.jane at example.com.",
+                "jane at example.com",
+                "jane@example.com",
+                "Email foo.jane@example.com.",
+                "Email foo.jane at example.com.",
+            ),
+            (
+                "glued trailing domain label in raw",
+                "Email jane at example.com.org.",
+                "jane at example.com",
+                "jane@example.com",
+                "Email jane@example.com.org.",
+                "Email jane at example.com.org.",
+            ),
+            (
+                "glued trailing hyphen in raw",
+                "Email jane at example.com-extra.",
+                "jane at example.com",
+                "jane@example.com",
+                "Email jane@example.com-extra.",
+                "Email jane at example.com-extra.",
+            ),
+            (
+                "missing internal separator",
+                "Email jane doe at example dot com.",
+                "jane doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com.",
+                "Email jane doe at example dot com.",
+            ),
+            (
+                "different internal separator",
+                "Email jane dash doe at example dot com.",
+                "jane dash doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com.",
+                "Email jane dash doe at example dot com.",
+            ),
+            (
+                "non-email punctuation separator",
+                "Email jane, doe at example dot com.",
+                "jane, doe at example dot com",
+                "jane.doe@example.com",
+                "Email jane.doe@example.com.",
+                "Email jane, doe at example dot com.",
+            ),
+        ] {
+            let reply = reply_with(vec![replacement(from, to)], transcript);
+            assert_eq!(
+                filter(raw, &reply, &[]),
+                Reply::new(expected),
+                "ungrounded email replacement ({label}) is reverted and dropped"
+            );
+        }
+
+        // Explicit app-term spoken form still takes precedence over email source matching.
+        let app = [AppTerm {
+            term: "support@example.com".into(),
+            spoken: Some("support inbox".into()),
+        }];
+        let app_raw = "Email support inbox today.";
+        let app_reply = reply_with(
+            vec![replacement("support inbox", "support@example.com")],
+            "Email support@example.com today.",
+        );
+        assert_eq!(
+            filter(app_raw, &app_reply, &app),
+            app_reply,
+            "explicit app spoken form keeps precedence"
+        );
+    }
+
+    #[test]
+    fn accept_keeps_grounded_terminal_email_addresses() {
+        for (raw_text, reply_text) in [
+            (
+                "Send the report to jane dot doe at example dot com.",
+                "Send the report to jane.doe@example.com.",
+            ),
+            (
+                "Send the report to jane period doe at example period com?",
+                "Send the report to jane.doe@example.com?",
+            ),
+            (
+                "Send the report to (jane dot doe at example dot com)!",
+                "Send the report to (jane.doe@example.com)!",
+            ),
+            (
+                "Send the report to alex underscore smith at company dot org .",
+                "Send the report to alex_smith@company.org .",
+            ),
+            (
+                "Send the report to sam plus billing at acme dot io.",
+                "Send the report to sam+billing@acme.io.",
+            ),
+            (
+                "Send the report to a dash b at my hyphen site dot co dot uk.",
+                "Send the report to a-b@my-site.co.uk.",
+            ),
+            (
+                "Send the report to jane.doe @ example dot com.",
+                "Send the report to jane.doe@example.com.",
+            ),
+            (
+                "Send the report to foo at bar.com.",
+                "Send the report to foo@bar.com.",
+            ),
+        ] {
+            assert_eq!(
+                accept(raw_text, reply_text, &[]),
+                Ok(reply_text.to_string()),
+                "punctuated terminal email in {reply_text:?} is accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_rejects_non_suffix_malformed_and_mismatched_email_tails() {
+        for (label, raw_text, reply_text) in [
+            (
+                "address occurs only earlier in raw",
+                "Send the report to jane dot doe at example dot com and check the status later.",
+                "Send the report to jane.doe@example.com.",
+            ),
+            (
+                "trailing words dropped after spoken address",
+                "Send the report to jane dot doe at example dot com right now.",
+                "Send the report to jane.doe@example.com.",
+            ),
+            (
+                "raw shorter than address",
+                "One two three four.",
+                "One a b jane.doe@example.com.",
+            ),
+            (
+                "malformed: no dot in domain",
+                "Send the note to jane at example.",
+                "Send the note to jane@example.",
+            ),
+            (
+                "malformed: one-letter TLD",
+                "Send the note to jane at example dot c.",
+                "Send the note to jane@example.c.",
+            ),
+            (
+                "malformed: numeric TLD",
+                "Send the note to jane at example dot 12.",
+                "Send the note to jane@example.12.",
+            ),
+            (
+                "malformed: empty local part",
+                "Send the note to at example dot com.",
+                "Send the note to @example.com.",
+            ),
+            (
+                "malformed: empty domain label",
+                "Send the note to jane at dot com.",
+                "Send the note to jane@.com.",
+            ),
+            (
+                "malformed: leading dot in local part",
+                "Send the note to dot jane at example dot com.",
+                "Send the note to .jane@example.com.",
+            ),
+            (
+                "malformed: trailing dot in local part",
+                "Send the note to jane dot at example dot com.",
+                "Send the note to jane.@example.com.",
+            ),
+            (
+                "malformed: adjacent dots in local part",
+                "Send the note to jane dot dot doe at example dot com.",
+                "Send the note to jane..doe@example.com.",
+            ),
+            (
+                "malformed: adjacent dots in domain",
+                "Send the note to jane at example dot dot com.",
+                "Send the note to jane@example..com.",
+            ),
+            (
+                "malformed: leading hyphen in domain label",
+                "Send the note to jane at dash example dot com.",
+                "Send the note to jane@-example.com.",
+            ),
+            (
+                "malformed: trailing hyphen in domain label",
+                "Send the note to jane at example dash dot com.",
+                "Send the note to jane@example-.com.",
+            ),
+            (
+                "malformed: underscore in domain",
+                "Send the note to jane at ex underscore ample dot com.",
+                "Send the note to jane@ex_ample.com.",
+            ),
+            (
+                "malformed: multiple at signs",
+                "Send the note to jane at a at b dot com.",
+                "Send the note to jane@a@b.com.",
+            ),
+            (
+                "malformed: disallowed character in local part",
+                "Send the note to jane!doe at example dot com.",
+                "Send the note to jane!doe@example.com.",
+            ),
+            (
+                "malformed: trailing at sign",
+                "Send the note to jane at example dot com.",
+                "Send the note to jane@example.com@",
+            ),
+        ] {
+            assert_eq!(
+                accept(raw_text, reply_text, &[]),
+                Err(Reject::CutOff),
+                "terminal check rejects {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_rejects_separator_mismatched_and_glued_email_tails() {
+        for (label, raw_text, reply_text) in [
+            (
+                "missing internal dot in local part",
+                "Send the note to jane doe at example dot com.",
+                "Send the note to jane.doe@example.com.",
+            ),
+            (
+                "missing at separator",
+                "Send the note to jane dot doe example dot com.",
+                "Send the note to jane.doe@example.com.",
+            ),
+            (
+                "missing internal dot in domain",
+                "Send the note to jane dot doe at example com.",
+                "Send the note to jane.doe@example.com.",
+            ),
+            (
+                "different internal separator: dash for dot",
+                "Send the note to jane dash doe at example dot com.",
+                "Send the note to jane.doe@example.com.",
+            ),
+            (
+                "different internal separator: hyphen for underscore",
+                "Send the note to alex hyphen smith at company dot org.",
+                "Send the note to alex_smith@company.org.",
+            ),
+            (
+                "different internal separator: dot for plus",
+                "Send the note to sam dot billing at acme dot io.",
+                "Send the note to sam+billing@acme.io.",
+            ),
+            (
+                "different literal internal separator: underscore for hyphen",
+                "Send the note to a_b at example.com.",
+                "Send the note to a-b@example.com.",
+            ),
+            (
+                "glued leading separator before terminal address",
+                "Send the note to foo.jane at example dot com.",
+                "Send the note to jane@example.com.",
+            ),
+        ] {
+            assert_eq!(
+                accept(raw_text, reply_text, &[]),
+                Err(Reject::CutOff),
+                "terminal check rejects {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_exempts_grounded_emails_from_new_word_budget_and_rejects_ungrounded_ones() {
+        // Four grounded email conversions in a short reply (budget is 3).
+        let short_raw = "Email a at x.com, b at y.org, c at z.net, and d at w.io today.";
+        let short_reply = "Email a@x.com, b@y.org, c@z.net, and d@w.io today.";
+        assert_eq!(
+            accept(short_raw, short_reply, &[]),
+            Ok(short_reply.to_string()),
+            "four grounded emails in a short reply are exempt from the new-word budget"
+        );
+
+        let mixed_raw = "Please email a at x.com, b dot c at y dot org, d_e at z.net, and f plus g at w dot io today.";
+        let mixed_reply = "Please email a@x.com, b.c@y.org, d_e@z.net, and f+g@w.io today.";
+        assert_eq!(
+            accept(mixed_raw, mixed_reply, &[]),
+            Ok(mixed_reply.to_string()),
+            "four grounded emails with mixed separators are exempt from the new-word budget"
+        );
+
+        // Four invented addresses in a short reply with a matching ordinary tail.
+        let invented_raw = "Email one, two, three, and four today.";
+        let invented_reply = "Email a@x.com, b@y.org, c@z.net, and d@w.io today.";
+        assert_eq!(
+            accept(invented_raw, invented_reply, &[]),
+            Err(Reject::NewWords),
+            "four invented addresses exceed the new-word budget"
+        );
+
+        // Four malformed addresses receive no grounding exception.
+        let malformed_raw = "Email a at x, b at y.c, c at z.12, and d..e at w.io today.";
+        let malformed_reply = "Email a@x, b@y.c, c@z.12, and d..e@w.io today.";
+        assert_eq!(
+            accept(malformed_raw, malformed_reply, &[]),
+            Err(Reject::NewWords),
+            "four malformed addresses exceed the new-word budget"
+        );
+
+        // Four addresses with missing or different internal separators receive no grounding exception.
+        let bad_sep_raw = "Email jane doe at x.com, alex dash smith at y.org, sam dot tag at z.net, and bob at w com today.";
+        let bad_sep_reply =
+            "Email jane.doe@x.com, alex_smith@y.org, sam+tag@z.net, and bob@w.com today.";
+        assert_eq!(
+            accept(bad_sep_raw, bad_sep_reply, &[]),
+            Err(Reject::NewWords),
+            "four addresses with missing or wrong separators exceed the new-word budget"
+        );
+
+        // Boundary violations receive no grounding exception.
+        let boundary_raw =
+            "Email foo.a at x.com, b at y.org.net, c at z.io-extra, and d at w.dev@bad today.";
+        let boundary_reply = "Email a@x.com, b@y.org, c@z.io, and d@w.dev today.";
+        assert_eq!(
+            accept(boundary_raw, boundary_reply, &[]),
+            Err(Reject::NewWords),
+            "four boundary-violating email matches exceed the new-word budget"
+        );
+    }
+
+    #[test]
+    fn learned_terms_excludes_formatted_email_addresses() {
+        let lex = FakeLexicon::new(&["email", "send"]);
+        let some: Option<&dyn Lexicon> = Some(&lex);
+
+        // Address offered via Reply.learned only (even with inline spelling and title case).
+        let raw_spelled = "Email J-A-N-E jane dot doe at example dot com.";
+        let from_learned = Reply {
+            replacements: vec![],
+            learned: strings(&["Jane.Doe@Example.com", "jane.doe@example.com"]),
+            transcript: "Email J-A-N-E jane.doe@example.com.".to_string(),
+        };
+        assert_eq!(
+            learned_terms(raw_spelled, &from_learned, &[]),
+            Vec::<String>::new(),
+            "learned_terms excludes addresses from Reply.learned"
+        );
+        assert_eq!(
+            learned_terms_with_lexicon(raw_spelled, &from_learned, &[], some),
+            Vec::<String>::new(),
+            "learned_terms_with_lexicon excludes addresses from Reply.learned"
+        );
+
+        // Address offered via a replacement target only.
+        let from_replacement = Reply {
+            replacements: vec![replacement(
+                "jane dot doe at example dot com",
+                "Jane.Doe@Example.com",
+            )],
+            learned: vec![],
+            transcript: "Email J-A-N-E Jane.Doe@Example.com.".to_string(),
+        };
+        assert_eq!(
+            learned_terms(raw_spelled, &from_replacement, &[]),
+            Vec::<String>::new(),
+            "learned_terms excludes addresses from replacement targets"
+        );
+        assert_eq!(
+            learned_terms_with_lexicon(raw_spelled, &from_replacement, &[], some),
+            Vec::<String>::new(),
+            "learned_terms_with_lexicon excludes addresses from replacement targets"
+        );
+
+        // Address offered via both alongside a genuine spelled name: only the name is kept.
+        let mixed_raw = "Email A-I-J-U at aiju dot dev.";
+        let mixed = Reply {
+            replacements: vec![replacement("A-I-J-U at aiju dot dev", "aiju@aiju.dev")],
+            learned: strings(&["aiju@aiju.dev", "Aiju"]),
+            transcript: "Email Aiju at aiju@aiju.dev.".to_string(),
+        };
+        assert_eq!(
+            learned_terms(mixed_raw, &mixed, &[]),
+            ["Aiju"],
+            "non-address spelled term is still learned while address is excluded"
+        );
+        assert_eq!(
+            learned_terms_with_lexicon(mixed_raw, &mixed, &[], some),
+            ["Aiju"],
+            "with lexicon, non-address spelled term is still learned while address is excluded"
         );
     }
 }
