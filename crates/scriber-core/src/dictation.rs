@@ -595,7 +595,8 @@ fn expand_ranked(
 
 /// Builds a capability-budgeted [`TranscribeHint`] from the prompt terms,
 /// structured vocabulary terms, raw conversation turns, and model `budgets`.
-fn assemble_transcribe_hint(
+#[must_use]
+pub fn assemble_transcribe_hint(
     prompt_terms: &[String],
     vocab_terms: &[String],
     turns: &[String],

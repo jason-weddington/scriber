@@ -50,3 +50,5 @@ pub mod store;
 pub mod sync;
 pub mod transcript;
 pub mod vocabulary;
+
+pub use dictation::assemble_transcribe_hint;

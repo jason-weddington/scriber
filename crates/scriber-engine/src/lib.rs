@@ -54,6 +54,7 @@ mod clock;
 mod device;
 mod editor;
 mod encode;
+pub mod eval;
 pub mod extract;
 mod files;
 mod lexicon;
