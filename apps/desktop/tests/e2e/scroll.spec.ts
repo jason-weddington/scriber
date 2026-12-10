@@ -80,15 +80,15 @@ test('every control in Settings is reachable inside the modal scroll body at a c
   expect(fits, 'the window itself never scrolls').toBe(true);
 });
 
-test('all four Notices rows are reachable inside the modal scroll body at a constrained height', async ({ page }) => {
+test('all seven Notices rows are reachable inside the modal scroll body at a constrained height', async ({ page }) => {
   await page.setViewportSize({ width: 520, height: 240 });
   await open(page);
   await button(page, 'Settings').click();
   await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Notices', exact: true }).click();
   const body = page.locator('#settings .settings-body');
   const rows = page.locator('#settings .notices li');
-  await expect(rows).toHaveCount(4);
-  await expectEveryItemReachable(rows, { minItems: 4, container: body, checkAll: true });
+  await expect(rows).toHaveCount(7);
+  await expectEveryItemReachable(rows, { minItems: 7, container: body, checkAll: true });
   const fits = await page.evaluate(
     () =>
       document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,

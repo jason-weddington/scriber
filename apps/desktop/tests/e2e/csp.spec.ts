@@ -74,7 +74,7 @@ test('the built app runs under the production CSP with no violations and decodes
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Notices', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'Notices' })).toBeVisible();
-  await expect(dialog.locator('.notices li')).toHaveCount(4);
+  await expect(dialog.locator('.notices li')).toHaveCount(7);
 
   const loadedFonts = await page.evaluate(async () => {
     await document.fonts.ready;

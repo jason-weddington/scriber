@@ -23,8 +23,9 @@ name = "scriber_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-# The engine: the logic and every real adapter but the clipboard. A group of
-# its own, so `cargo sort --grouped` keeps this order whatever the app is named.
+# The core (for About credits) and engine (the logic and every real adapter but
+# the clipboard). A group of their own, so `cargo sort --grouped` keeps this order.
+scriber-core = { path = "../../../crates/scriber-core" }
 scriber-engine = { path = "../../../crates/scriber-engine" }
 
 # Exact pins: `tauri build` refuses a crate whose major.minor differs from

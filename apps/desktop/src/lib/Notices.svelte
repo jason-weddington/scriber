@@ -1,6 +1,7 @@
 <script lang="ts">
-  // The app's notices: the shipped speech model, transcription library, fonts
-  // and icons, each with its author and licence.
+  // The app's notices: the speech models, transcription runtime, English word
+  // lists, fonts and icons Scriber ships or downloads, each with its holder
+  // and licence. CC BY 4.0 and Apache 2.0 carry GGUF conversion disclosures.
   import Icon from './Icon.svelte';
 
   const { onclose }: { onclose: () => void } = $props();
@@ -11,11 +12,51 @@
     backButton?.focus();
   });
 
-  const ROWS: { what: string; who: string; licence: string; href: string }[] = [
-    { what: 'Whisper large-v3-turbo', who: 'OpenAI', licence: 'MIT', href: 'https://opensource.org/license/mit' },
-    { what: 'whisper.cpp', who: 'ggml authors', licence: 'MIT', href: 'https://opensource.org/license/mit' },
-    { what: 'Instrument Sans, Commit Mono', who: 'Their authors', licence: 'SIL OFL 1.1', href: 'https://openfontlicense.org' },
-    { what: 'Font Awesome Free icons', who: 'Fonticons', licence: 'CC BY 4.0', href: 'https://creativecommons.org/licenses/by/4.0/' },
+  const ROWS: { what: string; who: string; licence: string; href: string; note?: string }[] = [
+    {
+      what: 'Parakeet TDT 0.6B v3',
+      who: 'NVIDIA',
+      licence: 'CC BY 4.0',
+      href: 'https://creativecommons.org/licenses/by/4.0/',
+      note: 'Converted to 8-bit GGUF for transcribe.cpp.',
+    },
+    {
+      what: 'Qwen3-ASR 1.7B',
+      who: 'Qwen',
+      licence: 'Apache 2.0',
+      href: 'https://www.apache.org/licenses/LICENSE-2.0',
+      note: 'Converted to 8-bit GGUF for transcribe.cpp.',
+    },
+    {
+      what: 'Whisper large-v3-turbo',
+      who: 'OpenAI',
+      licence: 'MIT',
+      href: 'https://github.com/openai/whisper/blob/main/LICENSE',
+    },
+    {
+      what: 'transcribe.cpp',
+      who: 'Handy Computer',
+      licence: 'MIT',
+      href: 'https://github.com/handy-computer/transcribe.cpp/blob/main/LICENSE',
+    },
+    {
+      what: 'SCOWL 2020.12.07 English Word Lists',
+      who: 'Kevin Atkinson and contributors',
+      licence: 'Copyright notice',
+      href: 'https://github.com/en-wl/wordlist/blob/rel-2020.12.07/scowl/Copyright',
+    },
+    {
+      what: 'Instrument Sans, Commit Mono',
+      who: 'Their authors',
+      licence: 'SIL OFL 1.1',
+      href: 'https://openfontlicense.org',
+    },
+    {
+      what: 'Font Awesome Free icons',
+      who: 'Fonticons',
+      licence: 'CC BY 4.0',
+      href: 'https://creativecommons.org/licenses/by/4.0/',
+    },
   ];
 </script>
 
@@ -30,6 +71,7 @@
         <span class="what">{r.what}</span>
         <span class="who">{r.who}</span>
         <a href={r.href} target="_blank" rel="noreferrer">{r.licence}</a>
+        {#if r.note}<span class="note">{r.note}</span>{/if}
       </li>
     {/each}
   </ul>
@@ -74,6 +116,12 @@
   a:focus-visible {
     outline: 2px solid var(--accent-ink);
     outline-offset: 2px;
+  }
+
+  .notices .note {
+    grid-column: 1 / -1;
+    color: var(--faint);
+    font-size: 12px;
   }
 
   .head {

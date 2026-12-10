@@ -12,3 +12,5 @@ extend-exclude = ["CHANGELOG.md", "*.lock", "pnpm-lock.yaml", "apps/desktop/src-
 # Deliberate misspellings in the learning corpus (crates/scriber-core/tests/learn.rs, mock.spec.ts).
 Svelt = "Svelt"
 Ollamma = "Ollamma"
+# OpenType variable-font width axis tag in the verbatim Instrument Sans OFL copyright line.
+wdth = "wdth"

@@ -2656,14 +2656,14 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await expect(settingsDialog.getByText('Scriber 0.12.0-web-standin')).toBeVisible();
         await expectNoAxeViolations(page);
 
-        // Open Notices inside Web Settings: focus, 4 rows, both-theme axe, same-origin font decoding, Back focus.
+        // Open Notices inside Web Settings: focus, 7 rows, both-theme axe, same-origin font decoding, Back focus.
         const noticesBtn = settingsDialog.getByRole('button', { name: 'Notices', exact: true });
         await noticesBtn.click();
         const backBtn = settingsDialog.getByRole('button', { name: 'Back to settings', exact: true });
         await expect(backBtn).toBeVisible();
         await expect(backBtn).toBeFocused();
         await expect(settingsDialog.getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
-        await expect(settingsDialog.locator('.notices li')).toHaveCount(4);
+        await expect(settingsDialog.locator('.notices li')).toHaveCount(7);
         await expectNoAxeViolations(page);
         const loadedFonts = await page.evaluate(async () => {
           await document.fonts.ready;

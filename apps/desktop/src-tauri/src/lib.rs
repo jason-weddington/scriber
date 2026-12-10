@@ -10,7 +10,10 @@ use scriber_engine::{
     PortError, Settings, Snapshot, fail, menubar,
 };
 use tauri::image::Image;
-use tauri::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tauri::menu::{
+    AboutMetadata, HELP_SUBMENU_ID, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+    Submenu, WINDOW_SUBMENU_ID,
+};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -38,100 +41,53 @@ impl Clipboard for SystemClipboard {
 
 /// The bridge's commands, in a module: `#[tauri::command]` code trips a lint.
 #[expect(clippy::unreachable, reason = "macro expansion")]
+#[rustfmt::skip]
 mod commands {
-    use super::{
-        Action, AppHandle, Engine, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown,
-        Snapshot, State, menubar,
-    };
+    use super::{Action, AppHandle, Engine, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown, Snapshot, State, menubar};
 
     /// `dictation_state`: the session as it stands (never an error).
     #[tauri::command]
-    pub(crate) async fn dictation_state(engine: State<'_, Engine>) -> Result<Snapshot, String> {
-        Ok(engine.state())
-    }
-
+    pub(crate) async fn dictation_state(engine: State<'_, Engine>) -> Result<Snapshot, String> { Ok(engine.state()) }
     /// `dictation_act`: one action (`text` is the edited transcript for `copy`).
     #[tauri::command]
-    pub(crate) async fn dictation_act(
-        engine: State<'_, Engine>,
-        action: Action,
-        text: String,
-    ) -> Result<Snapshot, String> {
-        engine.act(action, &text).map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn dictation_act(engine: State<'_, Engine>, action: Action, text: String) -> Result<Snapshot, String> { engine.act(action, &text).map_err(|e| e.to_string()) }
     /// `library_list`: the recording library, newest first.
     #[tauri::command]
-    pub(crate) async fn library_list(
-        engine: State<'_, Engine>,
-    ) -> Result<Vec<LibraryEntry>, String> {
-        Ok(engine.library())
-    }
-
+    pub(crate) async fn library_list(engine: State<'_, Engine>) -> Result<Vec<LibraryEntry>, String> { Ok(engine.library()) }
     /// `library_get`: one library entry's transcript.
     #[tauri::command]
-    pub(crate) async fn library_get(
-        engine: State<'_, Engine>,
-        id: String,
-    ) -> Result<String, String> {
-        engine.library_transcript(&id).map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn library_get(engine: State<'_, Engine>, id: String) -> Result<String, String> { engine.library_transcript(&id).map_err(|e| e.to_string()) }
     /// `library_copy`: one library entry's transcript, onto the clipboard.
     #[tauri::command]
-    pub(crate) async fn library_copy(engine: State<'_, Engine>, id: String) -> Result<(), String> {
-        engine.library_copy(&id).map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn library_copy(engine: State<'_, Engine>, id: String) -> Result<(), String> { engine.library_copy(&id).map_err(|e| e.to_string()) }
     /// `settings_get`: the user's settings.
     #[tauri::command]
-    pub(crate) async fn settings_get(engine: State<'_, Engine>) -> Result<Settings, String> {
-        Ok(engine.settings())
-    }
-
+    pub(crate) async fn settings_get(engine: State<'_, Engine>) -> Result<Settings, String> { Ok(engine.settings()) }
     /// `settings_set`: saves the settings, moves the global shortcut to the saved one.
     #[tauri::command]
-    pub(crate) async fn settings_set(
-        app: AppHandle,
-        engine: State<'_, Engine>,
-        settings: Settings,
-    ) -> Result<Settings, String> {
+    pub(crate) async fn settings_set(app: AppHandle, engine: State<'_, Engine>, settings: Settings) -> Result<Settings, String> {
         let saved = engine.set_settings(settings).map_err(|e| e.to_string())?;
         // The cached setting is why a change takes effect without a relaunch, and this line is its only proof.
-        #[rustfmt::skip]
         let (outcome, error) = match app.try_state::<Shown>() {
             Some(shown) => { shown.copy_sound.store(saved.copy_sound, Ordering::SeqCst); ("cached", None) }
             None => ("failed", Some("no cached setting")),
         };
-        #[rustfmt::skip]
         engine.log_menubar(&menubar::Log::Sound { trigger: "settings", phase: &engine.state().phase.to_string(), previous: None, copy_sound: saved.copy_sound, reason: "cached", outcome, error });
         super::register_shortcuts(&app, engine.inner(), "settings");
         Ok(saved)
     }
-
     /// `vocabulary_open`: opens the glossary in the default text editor.
     #[tauri::command]
-    pub(crate) async fn vocabulary_open(engine: State<'_, Engine>) -> Result<(), String> {
-        engine.open_vocabulary().map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn vocabulary_open(engine: State<'_, Engine>) -> Result<(), String> { engine.open_vocabulary().map_err(|e| e.to_string()) }
     /// `learned_vocabulary_open`: opens the learned list in the default text editor.
     #[tauri::command]
-    pub(crate) async fn learned_vocabulary_open(engine: State<'_, Engine>) -> Result<(), String> {
-        engine.open_learned_vocabulary().map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn learned_vocabulary_open(engine: State<'_, Engine>) -> Result<(), String> { engine.open_learned_vocabulary().map_err(|e| e.to_string()) }
     /// `ollama_models`: the installed text models, sorted.
     #[tauri::command]
-    pub(crate) async fn ollama_models(engine: State<'_, Engine>) -> Result<Vec<String>, String> {
-        engine.ollama_models().map_err(|e| e.to_string())
-    }
-
+    pub(crate) async fn ollama_models(engine: State<'_, Engine>) -> Result<Vec<String>, String> { engine.ollama_models().map_err(|e| e.to_string()) }
     /// `input_devices`: the Mac's default input device and every other one, by name.
     #[tauri::command]
-    pub(crate) async fn input_devices(engine: State<'_, Engine>) -> Result<InputDevices, String> {
-        engine.input_devices().map_err(|e| e.to_string())
-    }
+    pub(crate) async fn input_devices(engine: State<'_, Engine>) -> Result<InputDevices, String> { engine.input_devices().map_err(|e| e.to_string()) }
 }
 
 /// The window's visibility (for the notification rule), the phase the tray last showed, the frames the pulse drew in this episode and the cached copy-sound setting.
@@ -427,6 +383,45 @@ fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
     });
 }
 
+/// The macOS application menu: Tauri's default roles and shortcuts, with native About credits from `scriber-core`.
+#[rustfmt::skip]
+fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let pkg = app.package_info();
+    let cfg = app.config();
+    let about = AboutMetadata {
+        name: Some(pkg.name.clone()),
+        version: Some(pkg.version.to_string()),
+        copyright: cfg.bundle.copyright.clone(),
+        authors: cfg.bundle.publisher.clone().map(|p| vec![p]),
+        credits: Some(scriber_core::speech::about_credits().to_string()),
+        ..Default::default()
+    };
+    let app_sub = Submenu::with_items(app, &pkg.name, true, &[
+        &PredefinedMenuItem::about(app, None, Some(about))?,
+        &PredefinedMenuItem::separator(app)?,
+        &PredefinedMenuItem::services(app, None)?,
+        &PredefinedMenuItem::separator(app)?,
+        &PredefinedMenuItem::hide(app, None)?,
+        &PredefinedMenuItem::hide_others(app, None)?,
+        &PredefinedMenuItem::separator(app)?,
+        &PredefinedMenuItem::quit(app, None)?,
+    ])?;
+    let file = Submenu::with_items(app, "File", true, &[&PredefinedMenuItem::close_window(app, None)?])?;
+    let edit = Submenu::with_items(app, "Edit", true, &[
+        &PredefinedMenuItem::undo(app, None)?, &PredefinedMenuItem::redo(app, None)?,
+        &PredefinedMenuItem::separator(app)?, &PredefinedMenuItem::cut(app, None)?,
+        &PredefinedMenuItem::copy(app, None)?, &PredefinedMenuItem::paste(app, None)?,
+        &PredefinedMenuItem::select_all(app, None)?,
+    ])?;
+    let view = Submenu::with_items(app, "View", true, &[&PredefinedMenuItem::fullscreen(app, None)?])?;
+    let window = Submenu::with_id_and_items(app, WINDOW_SUBMENU_ID, "Window", true, &[
+        &PredefinedMenuItem::minimize(app, None)?, &PredefinedMenuItem::maximize(app, None)?,
+        &PredefinedMenuItem::separator(app)?, &PredefinedMenuItem::close_window(app, None)?,
+    ])?;
+    let help = Submenu::with_id_and_items(app, HELP_SUBMENU_ID, "Help", true, &[])?;
+    Menu::with_items(app, &[&app_sub, &file, &edit, &view, &window, &help])
+}
+
 /// Builds and runs the app.
 ///
 /// # Errors
@@ -439,7 +434,7 @@ fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
 pub fn run() -> Result<(), tauri::Error> {
     #[rustfmt::skip]
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::vocabulary_open, commands::learned_vocabulary_open, commands::ollama_models, commands::input_devices];
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         // First, so a second launch focuses the open window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             reveal(app);
@@ -481,8 +476,11 @@ pub fn run() -> Result<(), tauri::Error> {
             Ok(())
         })
         .on_window_event(on_window_event)
-        .invoke_handler(handler)
-        .build(tauri::generate_context!())?;
+        .invoke_handler(handler);
+    if cfg!(target_os = "macos") {
+        builder = builder.menu(app_menu);
+    }
+    let app = builder.build(tauri::generate_context!())?;
     // The engine is shut down on Exit (Cmd-Q, the menu Quit), which runs before
     // AppKit's exit(), so the speech runtime's Metal context is freed first (design.md).
     app.run(|handle, event| match event {

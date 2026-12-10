@@ -627,7 +627,7 @@ test('Settings renders the five desktop sections in order with section headings 
   await expect(modal(page)).toHaveCSS('border-radius', '4px');
 });
 
-test('Notices opens from About with the four shipped rows and restores focus on Back', async ({ page }) => {
+test('Notices opens from About with the seven third-party rows and restores focus on Back', async ({ page }) => {
   await openSettings(page);
   const noticesBtn = modal(page).getByRole('button', { name: 'Notices', exact: true });
   await noticesBtn.click();
@@ -637,14 +637,36 @@ test('Notices opens from About with the four shipped rows and restores focus on 
   await expect(modal(page).getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
 
   const rows = modal(page).locator('.notices li');
-  await expect(rows).toHaveCount(4);
-  const expected = [
-    ['Whisper large-v3-turbo', 'OpenAI', 'MIT', 'https://opensource.org/license/mit'],
-    ['whisper.cpp', 'ggml authors', 'MIT', 'https://opensource.org/license/mit'],
-    ['Instrument Sans, Commit Mono', 'Their authors', 'SIL OFL 1.1', 'https://openfontlicense.org'],
-    ['Font Awesome Free icons', 'Fonticons', 'CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/'],
-  ] as const;
-  for (const [i, [what, who, licence, href]] of expected.entries()) {
+  await expect(rows).toHaveCount(7);
+  await expect(modal(page).locator('.notices')).not.toContainText('whisper.cpp');
+  const expected: readonly (readonly [string, string, string, string, string | null])[] = [
+    [
+      'Parakeet TDT 0.6B v3',
+      'NVIDIA',
+      'CC BY 4.0',
+      'https://creativecommons.org/licenses/by/4.0/',
+      'Converted to 8-bit GGUF for transcribe.cpp.',
+    ],
+    [
+      'Qwen3-ASR 1.7B',
+      'Qwen',
+      'Apache 2.0',
+      'https://www.apache.org/licenses/LICENSE-2.0',
+      'Converted to 8-bit GGUF for transcribe.cpp.',
+    ],
+    ['Whisper large-v3-turbo', 'OpenAI', 'MIT', 'https://github.com/openai/whisper/blob/main/LICENSE', null],
+    ['transcribe.cpp', 'Handy Computer', 'MIT', 'https://github.com/handy-computer/transcribe.cpp/blob/main/LICENSE', null],
+    [
+      'SCOWL 2020.12.07 English Word Lists',
+      'Kevin Atkinson and contributors',
+      'Copyright notice',
+      'https://github.com/en-wl/wordlist/blob/rel-2020.12.07/scowl/Copyright',
+      null,
+    ],
+    ['Instrument Sans, Commit Mono', 'Their authors', 'SIL OFL 1.1', 'https://openfontlicense.org', null],
+    ['Font Awesome Free icons', 'Fonticons', 'CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/', null],
+  ];
+  for (const [i, [what, who, licence, href, note]] of expected.entries()) {
     const row = rows.nth(i);
     await expect(row.locator('.what')).toHaveText(what);
     await expect(row.locator('.who')).toHaveText(who);
@@ -652,6 +674,11 @@ test('Notices opens from About with the four shipped rows and restores focus on 
     await expect(link).toHaveAttribute('href', href);
     await expect(link).toHaveAttribute('target', '_blank');
     await expect(link).toHaveAttribute('rel', 'noreferrer');
+    if (note !== null) {
+      await expect(row.locator('.note')).toHaveText(note);
+    } else {
+      await expect(row.locator('.note')).toHaveCount(0);
+    }
   }
 
   await page.keyboard.press('Enter');

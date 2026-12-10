@@ -260,7 +260,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
       await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Notices', exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Notices' })).toBeVisible();
-      await expect(page.locator('#settings .notices li')).toHaveCount(4);
+      await expect(page.locator('#settings .notices li')).toHaveCount(7);
+      await expect(page.locator('#settings .notices .note')).toHaveCount(2);
       await expectNoViolations(page);
     });
 

@@ -66,6 +66,136 @@ function constant(src: string, name: string): string {
   return m[1];
 }
 
+/** Strips Rust line and block comments while preserving string literals. */
+function stripRustComments(src: string): string {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < src.length) {
+        const c = src[i] ?? '';
+        out += c;
+        i++;
+        if (c === '\\' && i < src.length) {
+          out += src[i] ?? '';
+          i++;
+        } else if (c === '"') {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < src.length && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') {
+          depth++;
+          i += 2;
+        } else if (src[i] === '*' && src[i + 1] === '/') {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      continue;
+    }
+    out += ch ?? '';
+    i++;
+  }
+  return out;
+}
+
+/** Extracts the brace-balanced body of the first Rust function matching `sigRe`. */
+function extractFnBody(code: string, sigRe: RegExp): string {
+  const m = sigRe.exec(code);
+  if (!m) throw new Error(`function matching ${String(sigRe)} not found in lib.rs`);
+  let i = m.index + m[0].length;
+  let depth = 1;
+  const start = i;
+  while (i < code.length && depth > 0) {
+    const ch = code[i];
+    if (ch === '"') {
+      i++;
+      while (i < code.length) {
+        const c = code[i];
+        i++;
+        if (c === '\\') i++;
+        else if (c === '"') break;
+      }
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    i++;
+  }
+  if (depth !== 0) throw new Error(`unterminated function body for ${String(sigRe)}`);
+  return code.slice(start, i - 1);
+}
+
+/**
+ * Source-level tripwire tracing native macOS About credits in lib.rs:
+ * scriber_core::speech::about_credits() -> AboutMetadata::credits ->
+ * PredefinedMenuItem::about -> returned application Menu -> .menu(...) in run().
+ */
+function assertNativeAboutMenu(src: string): void {
+  const code = stripRustComments(src);
+  const runBody = extractFnBody(code, /\bpub\s+fn\s+run\s*\([^)]*\)\s*->[^{]*\{/);
+  const menuReg = /\.menu\(\s*([A-Za-z_]\w*)\s*\)/.exec(runBody);
+  if (!menuReg?.[1]) {
+    throw new Error('run() does not register an application menu via .menu(<fn>)');
+  }
+  const menuFn = menuReg[1];
+  const fnPrefix = new RegExp(`(?:#\\[[^\\]]*\\]\\s*)*fn\\s+${menuFn}\\s*\\(`).exec(code);
+  if (fnPrefix?.[0].includes('cfg(target_os')) {
+    throw new Error(`${menuFn} is gated out with #[cfg(target_os = ...)], skipping non-macOS clippy`);
+  }
+  const menuBody = extractFnBody(code, new RegExp(`\\bfn\\s+${menuFn}\\s*\\([^)]*\\)\\s*->\\s*tauri::Result<Menu<[^>]+>>\\s*\\{`));
+
+  const aboutDecl = /let\s+(\w+)\s*=\s*AboutMetadata\s*\{([\s\S]*?)\};/.exec(menuBody);
+  if (!aboutDecl?.[1] || !aboutDecl[2]) {
+    throw new Error(`${menuFn} does not construct AboutMetadata`);
+  }
+  const [, aboutVar, aboutFields] = aboutDecl;
+  if (!/\bname\s*:\s*Some\([^)]*\.name\b/.test(aboutFields)) {
+    throw new Error(`${menuFn} AboutMetadata does not preserve standard package name`);
+  }
+  if (!/\bversion\s*:\s*Some\([^)]*\.version\b/.test(aboutFields)) {
+    throw new Error(`${menuFn} AboutMetadata does not preserve standard package version`);
+  }
+  if (!/\bcredits\s*:\s*Some\(\s*scriber_core::speech::about_credits\(\)/.test(aboutFields)) {
+    throw new Error(`${menuFn} AboutMetadata::credits is not populated from scriber_core::speech::about_credits()`);
+  }
+
+  const appSubMatch = new RegExp(
+    `let\\s+(\\w+)\\s*=\\s*Submenu::with_items\\([\\s\\S]*?PredefinedMenuItem::about\\([^,]+,\\s*None,\\s*Some\\(${aboutVar}\\)\\)\\?[\\s\\S]*?\\)\\?;`,
+  ).exec(menuBody);
+  if (!appSubMatch?.[1]) {
+    throw new Error(`${menuFn} does not attach PredefinedMenuItem::about(..., Some(${aboutVar})) to an application Submenu`);
+  }
+  const appSubVar = appSubMatch[1];
+
+  const returnedMenu = /Menu::with_items\([^,]+,\s*&\[([\s\S]*?)\]\s*\)\s*$/.exec(menuBody.trim());
+  if (!returnedMenu?.[1] || !new RegExp(`&${appSubVar}\\b`).test(returnedMenu[1])) {
+    throw new Error(`${menuFn} does not return Menu::with_items including &${appSubVar}`);
+  }
+  for (const required of ['WINDOW_SUBMENU_ID', 'HELP_SUBMENU_ID', 'PredefinedMenuItem::quit', 'PredefinedMenuItem::copy', 'PredefinedMenuItem::fullscreen']) {
+    if (!menuBody.includes(required)) {
+      throw new Error(`${menuFn} is missing standard macOS menu entry ${required}`);
+    }
+  }
+}
+
 interface Call {
   fn: string;
   args: unknown[];
@@ -125,6 +255,27 @@ test.describe('bridge.ts against the Rust command signatures', () => {
   test('the parser sees every command, and every command is registered with the handler', () => {
     expect(rust.size).toBeGreaterThanOrEqual(2);
     expect(registered(src)).toEqual([...rust.keys()].sort());
+  });
+
+  test('run() registers the macOS application menu with PredefinedMenuItem::about credits from scriber_core::speech::about_credits()', () => {
+    assertNativeAboutMenu(src);
+
+    // Self-check: removing any link in the chain trips the contract check.
+    expect(() => {
+      assertNativeAboutMenu(src.replace('builder = builder.menu(app_menu);', ''));
+    }).toThrow(/does not register an application menu/);
+    expect(() => {
+      assertNativeAboutMenu(src.replace('PredefinedMenuItem::about(app, None, Some(about))?', 'PredefinedMenuItem::separator(app)?'));
+    }).toThrow(/PredefinedMenuItem::about/);
+    expect(() => {
+      assertNativeAboutMenu(src.replace('credits: Some(scriber_core::speech::about_credits().to_string()),', ''));
+    }).toThrow(/AboutMetadata::credits/);
+    expect(() => {
+      assertNativeAboutMenu(src.replace('scriber_core::speech::about_credits()', '"hardcoded"'));
+    }).toThrow(/scriber_core::speech::about_credits/);
+    expect(() => {
+      assertNativeAboutMenu(src.replace('&app_sub, ', ''));
+    }).toThrow(/does not return Menu::with_items including &app_sub/);
   });
 
   test('every bridge function sends the right command with exactly the Rust argument keys', async ({ page }) => {
