@@ -13,4 +13,4 @@ Reference code is on the branch `design/vortac-reskin`, which is not for landing
 
 The model list, sizes, downloads and selection come from the scriber crates, as set out in the multi-engine speech design. The mock holds them in the component.
 
-Refreshed after the approved multi-engine design (docs/design-multi-engine.md, r4): Qwen3-ASR 1.7B replaces Canary-Qwen 2.5B in the settings captures, the notices and the reference branch (f09385f). After Gate 1 the Whisper card shows the Q8_0 file: 0.9 GB, 1.0 GB memory (0803e05). Speeds are restated against that Whisper on one Apple silicon machine: Parakeet 3×, Qwen3-ASR 0.6× (1da00d3).
+Refreshed after the approved multi-engine design (docs/design-multi-engine.md, r4): Qwen3-ASR 1.7B replaces Canary-Qwen 2.5B in the settings captures, the notices and the reference branch (f09385f). After Gate 1 the Whisper card shows the Q8_0 file: 0.9 GB, 1.0 GB memory (0803e05). Speeds are restated against that Whisper on one Apple silicon machine: Parakeet 2.5×, Qwen3-ASR 0.6×, from the full 42-case run (latest reference commit on the branch).
