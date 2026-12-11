@@ -25,6 +25,8 @@ bash scripts/fetch-model.sh          # download the pinned Whisper Q8_0 GGUF mod
 bash scripts/smoke.sh                # real-model check: `say` + ffmpeg + the engine's SpeechRuntime adapter
 bash scripts/exit-check.sh [--control]   # Mac exit check: quitting with the model loaded must not abort
 cargo run --release -p scriber-engine --example eval -- --dataset <manifest.json> --model <path> --out <dir>   # model-agnostic ASR eval driver (real model; not in the gate)
+cargo run --release -p scriber-engine --example cleanup_eval -- --dataset <manifest.json> --mode guards --out <dir> --variant <name>   # deterministic cleanup guard replay eval (offline; not in the gate)
+cargo run --release -p scriber-engine --example cleanup_eval -- --dataset <manifest.json> --mode live --model <model> --out <dir> --variant <name>   # live local/cloud Ollama cleanup eval (not in the gate)
 cargo run --release -p scriber-engine --example extract -- <config.json>   # study-104 extraction: features, Silero spans, stage-2 transcripts (Mac, real model; not in the gate)
 ./release.sh                         # gate.sh release (full + mutants), then cog bump --auto, tag, push
 ```

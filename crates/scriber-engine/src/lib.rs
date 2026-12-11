@@ -50,6 +50,7 @@
 //! # Ok::<(), scriber_engine::EngineError>(())
 //! ```
 
+pub mod cleanup_eval;
 mod clock;
 mod device;
 mod editor;
