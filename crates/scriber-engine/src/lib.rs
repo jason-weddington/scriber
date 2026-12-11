@@ -68,7 +68,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use scriber_core::cleanup;
@@ -596,7 +596,6 @@ struct FileSignature {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerifiedCacheEntry {
-    path: PathBuf,
     sig: FileSignature,
     sha256: String,
 }
@@ -620,29 +619,335 @@ fn observe_regular_file(path: &Path) -> Option<FileSignature> {
     signature_from_metadata(meta.is_file(), meta.len(), meta.modified())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheRetention {
+    /// Retains independent verified entries per `(SpeechModel, PathBuf)`.
+    MultiPath,
+    /// Retains at most one verified path per [`SpeechModel`], evicting any
+    /// other cached path for that model whenever verification runs.
+    SinglePathPerModel,
+}
+
+#[derive(Default)]
+struct CatalogCacheState {
+    entries: BTreeMap<(SpeechModel, PathBuf), VerifiedCacheEntry>,
+    eviction_epoch: u64,
+}
+
+struct CatalogCache {
+    retention: CacheRetention,
+    state: Mutex<CatalogCacheState>,
+}
+
+impl CatalogCache {
+    fn new_multi_path() -> Self {
+        Self {
+            retention: CacheRetention::MultiPath,
+            state: Mutex::new(CatalogCacheState::default()),
+        }
+    }
+
+    fn new_single_path() -> Self {
+        Self {
+            retention: CacheRetention::SinglePathPerModel,
+            state: Mutex::new(CatalogCacheState::default()),
+        }
+    }
+
+    fn cache_matches(
+        entry: &VerifiedCacheEntry,
+        sig: &FileSignature,
+        expected_bytes: u64,
+        expected_sha256: &str,
+    ) -> bool {
+        entry.sig == *sig
+            && entry.sig.len == expected_bytes
+            && entry.sha256.eq_ignore_ascii_case(expected_sha256)
+    }
+
+    fn verify_with(
+        &self,
+        model: SpeechModel,
+        path: &Path,
+        expected_bytes: u64,
+        expected_sha256: &str,
+        observe: &impl Fn(&Path) -> Option<FileSignature>,
+        verify: &impl Fn(&Path, u64, &str) -> ModelInstallState,
+    ) -> ModelInstallState {
+        let start_epoch = lock(&self.state).eviction_epoch;
+        let before = observe(path);
+        if let Some(sig) = before.as_ref() {
+            let key = (model, path.to_path_buf());
+            if lock(&self.state).entries.get(&key).is_some_and(|entry| {
+                Self::cache_matches(entry, sig, expected_bytes, expected_sha256)
+            }) {
+                return ModelInstallState::Verified;
+            }
+        }
+        let state = verify(path, expected_bytes, expected_sha256);
+        let after = (state == ModelInstallState::Verified)
+            .then(|| observe(path))
+            .flatten();
+        let mut cache = lock(&self.state);
+        let key = (model, path.to_path_buf());
+        if self.retention == CacheRetention::SinglePathPerModel {
+            cache.entries.retain(|(m, _), _| *m != model);
+        }
+        match (before, after) {
+            (Some(b), Some(a))
+                if b == a && a.len == expected_bytes && cache.eviction_epoch == start_epoch =>
+            {
+                let _prev = cache.entries.insert(
+                    key,
+                    VerifiedCacheEntry {
+                        sig: a,
+                        sha256: expected_sha256.to_ascii_lowercase(),
+                    },
+                );
+            }
+            _ => {
+                let _removed = cache.entries.remove(&key);
+            }
+        }
+        state
+    }
+
+    fn evict_path(&self, model: SpeechModel, path: &Path) {
+        let mut cache = lock(&self.state);
+        cache.eviction_epoch = cache.eviction_epoch.wrapping_add(1);
+        let _removed = cache.entries.remove(&(model, path.to_path_buf()));
+    }
+
+    fn evict_model(&self, model: SpeechModel) {
+        let mut cache = lock(&self.state);
+        cache.eviction_epoch = cache.eviction_epoch.wrapping_add(1);
+        cache.entries.retain(|(m, _), _| *m != model);
+    }
+}
+
+fn specs_with_digests(artifact_digests: BTreeMap<SpeechModel, (u64, String)>) -> SpecsFn {
+    Arc::new(move |model| {
+        let mut spec = model.spec();
+        if let Some((bytes, sha)) = artifact_digests.get(&model) {
+            spec.bytes = *bytes;
+            spec.sha256.clone_from(sha);
+        }
+        spec
+    })
+}
+
+/// Standalone speech-model catalog inspector and downloader with an isolated
+/// multi-folder verification cache.
+///
+/// Inspects every pinned [`SpeechModel`] in any supplied folder without
+/// creating missing folders, and downloads a named catalog model into a target
+/// folder with exact size and SHA-256 verification and atomic promotion from
+/// an exclusive sibling partial. Neither operation touches any [`Engine`]
+/// instance or `settings.json` selection.
+pub struct Catalog {
+    cache: CatalogCache,
+    specs: SpecsFn,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Catalog {
+    /// Creates a standalone catalog using the pinned [`SpeechModel::spec`]
+    /// definitions and an isolated multi-folder verification cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cache: CatalogCache::new_multi_path(),
+            specs: Arc::new(SpeechModel::spec),
+        }
+    }
+
+    /// Test-boundary constructor overriding `(bytes, sha256)` only for models
+    /// present in `artifact_digests`, preserving pinned `filename` and `url`
+    /// and falling back to [`SpeechModel::spec`] for omitted models.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_digests(artifact_digests: BTreeMap<SpeechModel, (u64, String)>) -> Self {
+        Self {
+            cache: CatalogCache::new_multi_path(),
+            specs: specs_with_digests(artifact_digests),
+        }
+    }
+
+    fn source_for_spec(spec: &SpeechModelSpec, mirror_url: Option<&str>) -> Source {
+        match mirror_url {
+            Some(url) => spec.source_with_url(url),
+            None => spec.source(),
+        }
+    }
+
+    /// Reports the verification state of every catalog [`SpeechModel`] in
+    /// `folder` (`SpeechModel::ALL`), caching verified regular-file metadata
+    /// independently per `(SpeechModel, PathBuf)` without creating a missing
+    /// folder.
+    #[must_use]
+    pub fn install_state(&self, folder: &Path) -> BTreeMap<SpeechModel, ModelInstallState> {
+        self.install_state_with(folder, observe_regular_file, speech_runtime::verify_file)
+    }
+
+    fn install_state_with(
+        &self,
+        folder: &Path,
+        observe: impl Fn(&Path) -> Option<FileSignature>,
+        verify: impl Fn(&Path, u64, &str) -> ModelInstallState,
+    ) -> BTreeMap<SpeechModel, ModelInstallState> {
+        SpeechModel::ALL
+            .into_iter()
+            .map(|model| {
+                let spec = (self.specs)(model);
+                let path = folder.join(&spec.filename);
+                let state = self.cache.verify_with(
+                    model,
+                    &path,
+                    spec.bytes,
+                    &spec.sha256,
+                    &observe,
+                    &verify,
+                );
+                (model, state)
+            })
+            .collect()
+    }
+
+    /// Downloads `model` into `folder` over [`HttpDownloader`] using its
+    /// pinned catalog URL, byte length and SHA-256, reporting whole-percent
+    /// receipt progress via `progress` and returning the verified target path
+    /// after atomic promotion.
+    ///
+    /// Reaching `received_bytes == total_bytes` in `progress` reports body
+    /// receipt only; verification and atomic rename complete only when this
+    /// method returns `Ok`. On promotion, `(model, target_path)` is evicted
+    /// from this catalog's cache so the next scan verifies the promoted file.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError`] if sibling partial reservation, HTTP open/read, byte
+    /// count, SHA-256 verification or atomic rename fails. Any partial
+    /// reserved by this call is removed best-effort while any existing target
+    /// or other writer's partial is left untouched.
+    pub fn download_model(
+        &self,
+        model: SpeechModel,
+        folder: &Path,
+        progress: impl Fn(Download),
+    ) -> Result<PathBuf, PortError> {
+        self.download_model_with(model, folder, None, &HttpDownloader::default(), progress)
+    }
+
+    /// Downloads `model` into `folder` through `downloader`, optionally
+    /// replacing only the URL with `mirror_url` while keeping the catalog
+    /// model's pinned byte length and SHA-256.
+    ///
+    /// Reaching `received_bytes == total_bytes` in `progress` reports body
+    /// receipt only; verification and atomic rename complete only when this
+    /// method returns `Ok`. On promotion, `(model, target_path)` is evicted
+    /// from this catalog's cache so the next scan verifies the promoted file.
+    ///
+    /// # Errors
+    ///
+    /// [`PortError`] if sibling partial reservation, download open/read, byte
+    /// count, SHA-256 verification or atomic rename fails. Any partial
+    /// reserved by this call is removed best-effort while any existing target
+    /// or other writer's partial is left untouched.
+    pub fn download_model_with(
+        &self,
+        model: SpeechModel,
+        folder: &Path,
+        mirror_url: Option<&str>,
+        downloader: &dyn Downloader,
+        progress: impl Fn(Download),
+    ) -> Result<PathBuf, PortError> {
+        let spec = (self.specs)(model);
+        let source = Self::source_for_spec(&spec, mirror_url);
+        let files = DataDir::new(folder.to_path_buf());
+        let target_name = spec.filename;
+        let total_bytes = source.bytes;
+        let on_progress = |received_bytes| {
+            progress(Download {
+                model,
+                received_bytes,
+                total_bytes,
+            });
+        };
+        scriber_core::download::fetch_to(&target_name, &source, &files, downloader, &on_progress)
+            .map_err(PortError)?;
+        let target_path = folder.join(&target_name);
+        self.cache.evict_path(model, &target_path);
+        Ok(target_path)
+    }
+}
+
+static SHARED_CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+fn shared_catalog() -> &'static Catalog {
+    SHARED_CATALOG.get_or_init(Catalog::new)
+}
+
+/// Reports the verification state of every pinned catalog [`SpeechModel`] in
+/// `folder` (`SpeechModel::ALL`), backed by a process-shared multi-folder
+/// verification cache and leaving a missing folder absent.
+#[must_use]
+pub fn catalog_install_state(folder: &Path) -> BTreeMap<SpeechModel, ModelInstallState> {
+    shared_catalog().install_state(folder)
+}
+
+/// Downloads the pinned catalog artifact for `model` into `folder` via
+/// [`HttpDownloader`], verifying exact catalog size and SHA-256, atomically
+/// promoting from an exclusive sibling partial, and evicting
+/// `(model, target_path)` from the process-shared catalog cache on promotion
+/// without touching any [`Engine`] or selection.
+///
+/// # Errors
+///
+/// [`PortError`] if sibling partial reservation, HTTP open/read, byte count,
+/// SHA-256 verification or atomic rename fails.
+pub fn download_catalog_model(
+    model: SpeechModel,
+    folder: &Path,
+    progress: impl Fn(Download),
+) -> Result<PathBuf, PortError> {
+    download_catalog_model_with(model, folder, None, &HttpDownloader::default(), progress)
+}
+
+/// Downloads the pinned catalog artifact for `model` into `folder` through
+/// `downloader`, optionally replacing only the URL with `mirror_url` while
+/// keeping the pinned catalog byte length and SHA-256, and evicting
+/// `(model, target_path)` from the process-shared catalog cache on promotion
+/// without touching any [`Engine`] or selection.
+///
+/// # Errors
+///
+/// [`PortError`] if sibling partial reservation, download open/read, byte
+/// count, SHA-256 verification or atomic rename fails.
+pub fn download_catalog_model_with(
+    model: SpeechModel,
+    folder: &Path,
+    mirror_url: Option<&str>,
+    downloader: &dyn Downloader,
+    progress: impl Fn(Download),
+) -> Result<PathBuf, PortError> {
+    shared_catalog().download_model_with(model, folder, mirror_url, downloader, progress)
+}
+
 struct CatalogController {
     runtime: Arc<SpeechRuntime>,
     mirrors: BTreeMap<SpeechModel, String>,
     devices: Arc<dyn Fn() -> Vec<ComputeDevice> + Send + Sync>,
     device_selection: Option<DeviceSelection>,
     specs: Arc<dyn Fn(SpeechModel) -> SpeechModelSpec + Send + Sync>,
-    verified_cache: Mutex<BTreeMap<SpeechModel, VerifiedCacheEntry>>,
+    verified_cache: CatalogCache,
 }
 
 impl CatalogController {
-    fn cache_matches(
-        entry: &VerifiedCacheEntry,
-        path: &Path,
-        sig: &FileSignature,
-        expected_bytes: u64,
-        expected_sha256: &str,
-    ) -> bool {
-        entry.path == path
-            && entry.sig == *sig
-            && entry.sig.len == expected_bytes
-            && entry.sha256.eq_ignore_ascii_case(expected_sha256)
-    }
-
     fn scan_folder(
         &self,
         files: &DataDir,
@@ -691,41 +996,21 @@ impl CatalogController {
         observe: &impl Fn(&Path) -> Option<FileSignature>,
         verify: &impl Fn(&Path, u64, &str) -> ModelInstallState,
     ) -> ModelInstallState {
-        let before = observe(path);
-        if let Some(sig) = before.as_ref()
-            && lock(&self.verified_cache).get(&model).is_some_and(|entry| {
-                Self::cache_matches(entry, path, sig, expected_bytes, expected_sha256)
-            })
-        {
-            return ModelInstallState::Verified;
-        }
-        let state = verify(path, expected_bytes, expected_sha256);
-        let after = (state == ModelInstallState::Verified)
-            .then(|| observe(path))
-            .flatten();
-        let mut cache = lock(&self.verified_cache);
-        match (before, after) {
-            (Some(b), Some(a)) if b == a && a.len == expected_bytes => {
-                let _prev = cache.insert(
-                    model,
-                    VerifiedCacheEntry {
-                        path: path.to_path_buf(),
-                        sig: a,
-                        sha256: expected_sha256.to_ascii_lowercase(),
-                    },
-                );
-            }
-            _ => {
-                let _removed = cache.remove(&model);
-            }
-        }
-        state
+        self.verified_cache.verify_with(
+            model,
+            path,
+            expected_bytes,
+            expected_sha256,
+            observe,
+            verify,
+        )
     }
 
     fn evict_promoted(&self, model: SpeechModel, path: &Path, active: bool) {
-        let mut cache = lock(&self.verified_cache);
-        if active || cache.get(&model).is_some_and(|entry| entry.path == path) {
-            let _removed = cache.remove(&model);
+        if active {
+            self.verified_cache.evict_model(model);
+        } else {
+            self.verified_cache.evict_path(model, path);
         }
     }
 
@@ -1275,15 +1560,7 @@ impl Engine {
             Some(env) => {
                 let devs = env.devices.clone();
                 let devices: DevicesFn = Arc::new(move || devs.clone());
-                let digests = env.artifact_digests;
-                let specs: SpecsFn = Arc::new(move |model| {
-                    let mut spec = model.spec();
-                    if let Some((bytes, sha)) = digests.get(&model) {
-                        spec.bytes = *bytes;
-                        spec.sha256.clone_from(sha);
-                    }
-                    spec
-                });
+                let specs = specs_with_digests(env.artifact_digests);
                 let loader: Arc<dyn NativeLoader> = Arc::new(TestNativeLoader {
                     devices: env.devices,
                     on_load: env.on_load,
@@ -1343,7 +1620,7 @@ impl Engine {
                     devices,
                     device_selection: config.device_selection.clone(),
                     specs,
-                    verified_cache: Mutex::new(BTreeMap::new()),
+                    verified_cache: CatalogCache::new_single_path(),
                 };
                 let resolved = controller.resolve(files, requested_model);
                 let runtime = Arc::new(match loader_opt {
@@ -3095,8 +3372,17 @@ mod tests {
             devices: Arc::new(Vec::new),
             device_selection: None,
             specs,
-            verified_cache: std::sync::Mutex::new(super::BTreeMap::new()),
+            verified_cache: super::CatalogCache::new_single_path(),
         }
+    }
+
+    fn cached_paths(cache: &super::CatalogCache, model: SpeechModel) -> Vec<std::path::PathBuf> {
+        super::lock(&cache.state)
+            .entries
+            .keys()
+            .filter(|(m, _)| *m == model)
+            .map(|(_, path)| path.clone())
+            .collect()
     }
 
     struct CacheFixture {
@@ -3182,9 +3468,12 @@ mod tests {
             (super::ModelInstallState::Verified, 1),
             "cold scan verifies intact file once"
         );
-        assert!(
-            super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+        assert_eq!(
+            cached_paths(
+                &fx.controller.verified_cache,
+                SpeechModel::WhisperLargeV3Turbo
+            ),
+            vec![fx.whisper_path.clone()],
             "stable cold scan populates cache"
         );
 
@@ -3216,8 +3505,11 @@ mod tests {
             "changed expected digest fails closed"
         );
         assert!(
-            !super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(
+                &fx.controller.verified_cache,
+                SpeechModel::WhisperLargeV3Turbo
+            )
+            .is_empty(),
             "failed digest evicts cache"
         );
 
@@ -3238,6 +3530,7 @@ mod tests {
 
         let fx = cache_test_fixture();
         let body = b"synthetic-catalog-payload";
+        let m = SpeechModel::WhisperLargeV3Turbo;
         let _w1 = fx.controller.scan_folder(&fx.files, "");
 
         // Changed mtime in place misses cache and re-verifies.
@@ -3268,29 +3561,65 @@ mod tests {
             "changed size fails closed"
         );
         assert!(
-            !super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(&fx.controller.verified_cache, m).is_empty(),
             "changed size evicts cache"
         );
 
-        // Changed path (different folder) misses cache and updates cached path.
+        // Changed path (different folder) retains only the new path; returning to A re-verifies A.
         std::fs::write(&fx.whisper_path, body).unwrap();
         let _w2 = fx.controller.scan_folder(&fx.files, "");
         let alt_dir = fx.dir.path().join("alt-models");
         std::fs::create_dir_all(&alt_dir).unwrap();
-        let alt_whisper = alt_dir.join(SpeechModel::WhisperLargeV3Turbo.spec().filename);
+        let alt_str = alt_dir.to_str().unwrap();
+        let alt_whisper = alt_dir.join(m.spec().filename);
         std::fs::write(&alt_whisper, body).unwrap();
         assert_eq!(
-            scan_counting(&fx, alt_dir.to_str().unwrap(), &alt_whisper),
+            scan_counting(&fx, alt_str, &alt_whisper),
             (super::ModelInstallState::Verified, 1),
             "changed path misses cache and verifies new path"
         );
         assert_eq!(
-            super::lock(&fx.controller.verified_cache)
-                .get(&SpeechModel::WhisperLargeV3Turbo)
-                .map(|e| e.path.clone()),
-            Some(alt_whisper),
-            "cache updated to new verified path"
+            cached_paths(&fx.controller.verified_cache, m),
+            vec![alt_whisper.clone()],
+            "cache updated to retain only the new verified path"
+        );
+        assert_eq!(
+            scan_counting(&fx, "", &fx.whisper_path),
+            (super::ModelInstallState::Verified, 1),
+            "controller re-verifies A after scanning verified B"
+        );
+
+        // Switching to a folder B whose verification fails (Invalid or Missing) still evicts A.
+        std::fs::write(&alt_whisper, b"corrupt").unwrap();
+        assert_eq!(
+            scan_counting(&fx, alt_str, &alt_whisper),
+            (super::ModelInstallState::Invalid, 1),
+            "scanning corrupt B reports Invalid"
+        );
+        assert!(
+            cached_paths(&fx.controller.verified_cache, m).is_empty(),
+            "failed verification on B evicts A from controller cache"
+        );
+        assert_eq!(
+            scan_counting(&fx, "", &fx.whisper_path),
+            (super::ModelInstallState::Verified, 1),
+            "controller re-verifies A after failed Invalid scan on B"
+        );
+
+        std::fs::remove_file(&alt_whisper).unwrap();
+        assert_eq!(
+            scan_counting(&fx, alt_str, &alt_whisper),
+            (super::ModelInstallState::Missing, 1),
+            "scanning missing B reports Missing"
+        );
+        assert!(
+            cached_paths(&fx.controller.verified_cache, m).is_empty(),
+            "missing B evicts A from controller cache"
+        );
+        assert_eq!(
+            scan_counting(&fx, "", &fx.whisper_path),
+            (super::ModelInstallState::Verified, 1),
+            "controller re-verifies A after Missing scan on B"
         );
     }
 
@@ -3311,8 +3640,11 @@ mod tests {
             "removed file reports Missing"
         );
         assert!(
-            !super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(
+                &fx.controller.verified_cache,
+                SpeechModel::WhisperLargeV3Turbo
+            )
+            .is_empty(),
             "removal evicts cache"
         );
 
@@ -3348,8 +3680,11 @@ mod tests {
             "metadata ENOTDIR returns Invalid"
         );
         assert!(
-            !super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(
+                &fx.controller.verified_cache,
+                SpeechModel::WhisperLargeV3Turbo
+            )
+            .is_empty(),
             "metadata failure evicts cache"
         );
 
@@ -3378,8 +3713,11 @@ mod tests {
             "unavailable mtime invokes verifier"
         );
         assert!(
-            !super::lock(&fx.controller.verified_cache)
-                .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(
+                &fx.controller.verified_cache,
+                SpeechModel::WhisperLargeV3Turbo
+            )
+            .is_empty(),
             "unavailable mtime admits no cache entry"
         );
     }
@@ -3438,9 +3776,12 @@ mod tests {
         ];
         for (label, before_sig, after_sig) in cases {
             let _seed = fx.controller.scan_folder(&fx.files, "");
-            assert!(
-                super::lock(&fx.controller.verified_cache)
-                    .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            assert_eq!(
+                cached_paths(
+                    &fx.controller.verified_cache,
+                    SpeechModel::WhisperLargeV3Turbo
+                ),
+                vec![fx.whisper_path.clone()],
                 "{label}: cache seeded"
             );
             let step = AtomicUsize::new(0);
@@ -3464,8 +3805,11 @@ mod tests {
                 "{label}: returns verifier state"
             );
             assert!(
-                !super::lock(&fx.controller.verified_cache)
-                    .contains_key(&SpeechModel::WhisperLargeV3Turbo),
+                cached_paths(
+                    &fx.controller.verified_cache,
+                    SpeechModel::WhisperLargeV3Turbo
+                )
+                .is_empty(),
                 "{label}: instability evicts and refuses admission"
             );
         }
@@ -3523,10 +3867,12 @@ mod tests {
         let catalog = engine.0.catalog.as_ref().expect("catalog controller");
 
         // Seed prior cached entry at an older path; active promotion must evict it and leave no trusted entry.
-        let _seeded = super::lock(&catalog.verified_cache).insert(
-            SpeechModel::WhisperLargeV3Turbo,
+        let _seeded = super::lock(&catalog.verified_cache.state).entries.insert(
+            (
+                SpeechModel::WhisperLargeV3Turbo,
+                dir.path().join("other/whisper.gguf"),
+            ),
             super::VerifiedCacheEntry {
-                path: dir.path().join("other/whisper.gguf"),
                 sig: super::FileSignature {
                     len,
                     modified: SystemTime::UNIX_EPOCH,
@@ -3542,7 +3888,7 @@ mod tests {
             .0
             .record_catalog_promotion(SpeechModel::WhisperLargeV3Turbo, &target_rel);
         assert!(
-            !super::lock(&catalog.verified_cache).contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo).is_empty(),
             "active promotion leaves promoted path without a trusted cache entry"
         );
         assert!(
@@ -3566,7 +3912,7 @@ mod tests {
             "same-length replacement fails closed via cold verification"
         );
         assert!(
-            !super::lock(&catalog.verified_cache).contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo).is_empty(),
             "rejected replacement leaves no cache entry"
         );
 
@@ -3594,8 +3940,9 @@ mod tests {
             1,
             "post-promotion scan invokes verifier once"
         );
-        assert!(
-            super::lock(&catalog.verified_cache).contains_key(&SpeechModel::WhisperLargeV3Turbo),
+        assert_eq!(
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo),
+            vec![target_abs],
             "stable cold scan after promotion admits trusted cache entry"
         );
         let _rep = engine.shutdown();
@@ -3621,7 +3968,9 @@ mod tests {
             "stub downloader failed download"
         );
         assert!(
-            super::lock(&catalog.verified_cache).is_empty(),
+            super::lock(&catalog.verified_cache.state)
+                .entries
+                .is_empty(),
             "failed download leaves no trusted cache entry"
         );
 
@@ -3631,8 +3980,9 @@ mod tests {
         std::fs::create_dir_all(old_abs.parent().unwrap()).unwrap();
         std::fs::write(&old_abs, body).unwrap();
         let _seeded = catalog.scan_folder(&engine.0.files, "");
-        assert!(
-            super::lock(&catalog.verified_cache).contains_key(&SpeechModel::WhisperLargeV3Turbo),
+        assert_eq!(
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo),
+            vec![old_abs],
             "old path cached before retarget"
         );
 
@@ -3659,7 +4009,7 @@ mod tests {
             .0
             .record_catalog_promotion(SpeechModel::WhisperLargeV3Turbo, &old_rel);
         assert!(
-            !super::lock(&catalog.verified_cache).contains_key(&SpeechModel::WhisperLargeV3Turbo),
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo).is_empty(),
             "stale promotion evicts cached entry matching the stale promoted path"
         );
         assert!(
@@ -3674,12 +4024,689 @@ mod tests {
             .0
             .record_catalog_promotion(SpeechModel::WhisperLargeV3Turbo, &old_rel);
         assert_eq!(
-            super::lock(&catalog.verified_cache)
-                .get(&SpeechModel::WhisperLargeV3Turbo)
-                .map(|e| e.path.clone()),
-            Some(new_abs),
+            cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo),
+            vec![new_abs],
             "stale promotion for old path preserves cached entry for newer active path"
         );
         let _rep = engine.shutdown();
+    }
+
+    struct ScriptedDownloader {
+        reply: Result<Vec<u8>, String>,
+    }
+
+    impl Downloader for ScriptedDownloader {
+        fn open(&self, _url: &str) -> Result<Box<dyn Read>, PortError> {
+            match &self.reply {
+                Ok(bytes) => Ok(Box::new(std::io::Cursor::new(bytes.clone()))),
+                Err(msg) => Err(PortError(msg.clone())),
+            }
+        }
+    }
+
+    fn sorted_dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn scan_multi_key(
+        cache: &super::CatalogCache,
+        path: &std::path::Path,
+        exp_len: u64,
+        exp_sha: &str,
+    ) -> (super::ModelInstallState, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let state = cache.verify_with(
+            SpeechModel::WhisperLargeV3Turbo,
+            path,
+            exp_len,
+            exp_sha,
+            &super::observe_regular_file,
+            &|p, b, s| {
+                let _c = calls.fetch_add(1, Ordering::SeqCst);
+                super::speech_runtime::verify_file(p, b, s)
+            },
+        );
+        (state, calls.load(Ordering::SeqCst))
+    }
+
+    fn two_folder_cache_fixture() -> (
+        TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        u64,
+        String,
+        super::CatalogCache,
+    ) {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = TempDir::new().unwrap();
+        let folder_a = dir.path().join("folder-a");
+        let folder_b = dir.path().join("folder-b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let body = b"standalone-multi-folder-payload";
+        let len = u64::try_from(body.len()).unwrap();
+        let sha_lower = format!("{:x}", Sha256::digest(body));
+        let name = SpeechModel::WhisperLargeV3Turbo.spec().filename;
+        let path_a = folder_a.join(&name);
+        let path_b = folder_b.join(&name);
+        std::fs::write(&path_a, body).unwrap();
+        std::fs::write(&path_b, body).unwrap();
+        (
+            dir,
+            path_a,
+            path_b,
+            len,
+            sha_lower,
+            super::CatalogCache::new_multi_path(),
+        )
+    }
+
+    #[test]
+    fn standalone_catalog_cache_retains_multi_folder_entries_across_a_b_a_and_metadata_changes() {
+        use std::time::{Duration, SystemTime};
+
+        fn assert_send_sync<T: Send + Sync + Default>() {}
+        assert_send_sync::<super::Catalog>();
+        assert!(
+            std::ptr::eq(super::shared_catalog(), super::shared_catalog()),
+            "shared_catalog returns a single process-wide Catalog instance"
+        );
+
+        let (_dir, path_a, path_b, len, sha, cache) = two_folder_cache_fixture();
+
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "cold scan A verifies once"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "cold scan B verifies once"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha.to_ascii_uppercase()),
+            (super::ModelInstallState::Verified, 0),
+            "A stays cached after scanning B (case-insensitive digest)"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "B stays cached after re-scanning A"
+        );
+
+        let old_mtime = std::fs::metadata(&path_a).unwrap().modified().unwrap();
+        let shifted = old_mtime
+            .checked_add(Duration::from_secs(5))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path_a)
+            .unwrap()
+            .set_modified(shifted)
+            .unwrap();
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "mtime shift on A re-verifies A"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "B remains cached when A mtime shifts"
+        );
+
+        std::fs::remove_file(&path_a).unwrap();
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Missing, 1),
+            "removed A reports Missing"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "B remains cached when A is removed"
+        );
+    }
+
+    #[test]
+    fn standalone_catalog_cache_reverifies_affected_key_on_instability_and_expected_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let (_dir, path_a, path_b, len, sha, cache) = two_folder_cache_fixture();
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "seed A"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "seed B"
+        );
+
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
+        let step = AtomicUsize::new(0);
+        let unstable = cache.verify_with(
+            SpeechModel::WhisperLargeV3Turbo,
+            &path_a,
+            len,
+            &sha,
+            &|_| {
+                if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(super::FileSignature { len, modified: t1 })
+                } else {
+                    Some(super::FileSignature { len, modified: t2 })
+                }
+            },
+            &|_, _, _| super::ModelInstallState::Verified,
+        );
+        assert_eq!(
+            unstable,
+            super::ModelInstallState::Verified,
+            "unstable metadata returns cold verifier state without remapping"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "unstable metadata evicted A so next scan re-verifies"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "unstable metadata on A preserves B"
+        );
+
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len + 1, &sha),
+            (super::ModelInstallState::Invalid, 1),
+            "changed expected bytes re-verifies and fails closed"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "B remains cached when A checked with different expected bytes"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &sha),
+            (super::ModelInstallState::Verified, 1),
+            "A re-verifies after expected-bytes eviction"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_a, len, &"0".repeat(64)),
+            (super::ModelInstallState::Invalid, 1),
+            "changed expected digest re-verifies and fails closed"
+        );
+        assert_eq!(
+            scan_multi_key(&cache, &path_b, len, &sha),
+            (super::ModelInstallState::Verified, 0),
+            "B remains cached when A checked with different expected digest"
+        );
+    }
+
+    #[test]
+    fn download_source_choices_preserve_pinned_bytes_and_sha256() {
+        let mirror = "https://mirror.example.test/models/custom.gguf";
+        for model in SpeechModel::ALL {
+            let spec = model.spec();
+            let default_source = super::Catalog::source_for_spec(&spec, None);
+            assert_eq!(
+                default_source,
+                model.source(),
+                "{model}: default source matches pinned SpeechModel::source()"
+            );
+
+            let mirror_source = super::Catalog::source_for_spec(&spec, Some(mirror));
+            assert_eq!(
+                mirror_source.url, mirror,
+                "{model}: mirror overrides download URL"
+            );
+            assert_eq!(
+                mirror_source.bytes, spec.bytes,
+                "{model}: mirror preserves pinned byte length"
+            );
+            assert_eq!(
+                mirror_source.sha256, spec.sha256,
+                "{model}: mirror preserves pinned SHA-256"
+            );
+        }
+    }
+
+    fn synthetic_parakeet_catalog(body: &[u8]) -> (super::Catalog, u64) {
+        use std::collections::BTreeMap;
+
+        use sha2::{Digest as _, Sha256};
+
+        let len = u64::try_from(body.len()).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(SpeechModel::ParakeetTdt06bV3, (len, sha));
+        (super::Catalog::with_test_digests(digests), len)
+    }
+
+    #[test]
+    fn standalone_download_reports_full_receipt_before_promotion_and_returns_verified_target() {
+        let dir = TempDir::new().unwrap();
+        let body = b"verified-standalone-parakeet-bytes";
+        let (catalog, len) = synthetic_parakeet_catalog(body);
+        let filename = SpeechModel::ParakeetTdt06bV3.spec().filename;
+        let folder = dir.path().join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join(&filename);
+        let old_target = b"previous-target-contents-preserved";
+        std::fs::write(&target, old_target).unwrap();
+
+        let saw_full_with_old = Arc::new(std::sync::Mutex::new(false));
+        let saw_clone = Arc::clone(&saw_full_with_old);
+        let target_for_cb = target.clone();
+        let good_dl = ScriptedDownloader {
+            reply: Ok(body.to_vec()),
+        };
+        let promoted = catalog
+            .download_model_with(
+                SpeechModel::ParakeetTdt06bV3,
+                &folder,
+                None,
+                &good_dl,
+                |dl| {
+                    assert_eq!(
+                        dl,
+                        super::Download {
+                            model: SpeechModel::ParakeetTdt06bV3,
+                            received_bytes: len,
+                            total_bytes: len,
+                        },
+                        "full-receipt callback reports selected model and source.bytes"
+                    );
+                    assert_eq!(
+                        std::fs::read(&target_for_cb).unwrap(),
+                        old_target,
+                        "old target is still present when 100% receipt fires before promotion"
+                    );
+                    *super::lock(&saw_clone) = true;
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            promoted, target,
+            "standalone transfer returns named target path"
+        );
+        assert!(
+            *super::lock(&saw_full_with_old),
+            "full-receipt callback ran before promotion"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            body,
+            "promoted target holds verified bytes"
+        );
+    }
+
+    fn count_parakeet_scan(
+        catalog: &super::Catalog,
+        folder: &std::path::Path,
+        target: &std::path::Path,
+        sig: &super::FileSignature,
+    ) -> (super::ModelInstallState, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let map = catalog.install_state_with(
+            folder,
+            |p| (p == target).then(|| sig.clone()),
+            |p, b, s| {
+                if p == target {
+                    let _c = calls.fetch_add(1, Ordering::SeqCst);
+                }
+                super::speech_runtime::verify_file(p, b, s)
+            },
+        );
+        (
+            map[&SpeechModel::ParakeetTdt06bV3],
+            calls.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn standalone_download_failures_preserve_filesystem_and_seeded_cache() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new().unwrap();
+        let body = b"verified-standalone-parakeet-bytes";
+        let (catalog, len) = synthetic_parakeet_catalog(body);
+        let filename = SpeechModel::ParakeetTdt06bV3.spec().filename;
+        let folder = dir.path().join("models");
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join(&filename);
+        std::fs::write(&target, body).unwrap();
+
+        let sig = super::FileSignature {
+            len,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(777),
+        };
+        assert_eq!(
+            count_parakeet_scan(&catalog, &folder, &target, &sig),
+            (super::ModelInstallState::Verified, 1),
+            "seeded with one scan"
+        );
+
+        let foreign_name = format!("{filename}.part.foreign");
+        let foreign_path = folder.join(&foreign_name);
+        let foreign_bytes = b"another-writer-partial";
+        std::fs::write(&foreign_path, foreign_bytes).unwrap();
+        let mut expected_names = vec![filename, foreign_name];
+        expected_names.sort();
+
+        let cases = [
+            ("truncated body", Ok(body[..5].to_vec()), false),
+            (
+                "full-receipt checksum failure",
+                Ok(vec![b'X'; body.len()]),
+                true,
+            ),
+            (
+                "downloader error",
+                Err("synthetic transport error".to_string()),
+                false,
+            ),
+        ];
+        for (label, reply, expect_full) in cases {
+            let dl = ScriptedDownloader { reply };
+            let saw_full = AtomicBool::new(false);
+            let err = catalog
+                .download_model_with(SpeechModel::ParakeetTdt06bV3, &folder, None, &dl, |p| {
+                    if p.received_bytes == p.total_bytes {
+                        saw_full.store(true, Ordering::SeqCst);
+                    }
+                })
+                .unwrap_err();
+            assert!(!err.0.is_empty(), "{label}: returns non-empty PortError");
+            assert_eq!(
+                saw_full.load(Ordering::SeqCst),
+                expect_full,
+                "{label}: full receipt"
+            );
+            assert_eq!(
+                sorted_dir_names(&folder),
+                expected_names,
+                "{label}: only own partial removed"
+            );
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                body,
+                "{label}: target untouched"
+            );
+            assert_eq!(
+                std::fs::read(&foreign_path).unwrap(),
+                foreign_bytes,
+                "{label}: foreign partial untouched"
+            );
+        }
+
+        assert_eq!(
+            count_parakeet_scan(&catalog, &folder, &target, &sig),
+            (super::ModelInstallState::Verified, 0),
+            "checksum failure leaves seeded cache entry reusable without re-verifying"
+        );
+    }
+
+    #[test]
+    fn standalone_promotion_leaves_injected_engine_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let body = b"verified-standalone-parakeet-bytes";
+        let (catalog, _len) = synthetic_parakeet_catalog(body);
+        let filename = SpeechModel::ParakeetTdt06bV3.spec().filename;
+        let engine_dir = TempDir::new().unwrap();
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let event_count_cb = Arc::clone(&event_count);
+        let engine = Engine::with_adapters(
+            EngineConfig {
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(engine_dir.path())
+            },
+            stub_adapters,
+            Arc::new(move |_| {
+                let _n = event_count_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let _ready = engine.act(super::Action::New, "").unwrap();
+        let _saved = engine.set_settings(engine.settings()).unwrap();
+        let settings_path = engine_dir.path().join("settings.json");
+        let settings_before = std::fs::read(&settings_path).unwrap();
+        let status_before = engine.model_status();
+        let events_before = event_count.load(Ordering::SeqCst);
+        assert_eq!(events_before, 1, "engine event callback is wired");
+
+        let engine_models = engine_dir.path().join("models");
+        let good_dl = ScriptedDownloader {
+            reply: Ok(body.to_vec()),
+        };
+        let promoted = catalog
+            .download_model_with(
+                SpeechModel::ParakeetTdt06bV3,
+                &engine_models,
+                None,
+                &good_dl,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            promoted,
+            engine_models.join(&filename),
+            "standalone download promotes into engine's models folder"
+        );
+        assert_eq!(
+            engine.model_status(),
+            status_before,
+            "standalone promotion leaves injected engine model_status unchanged"
+        );
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            settings_before,
+            "standalone promotion leaves settings.json bytes unchanged"
+        );
+        assert_eq!(
+            event_count.load(Ordering::SeqCst),
+            events_before,
+            "standalone promotion emits no engine events"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    fn count_whisper_scan(
+        catalog: &super::Catalog,
+        folder: &std::path::Path,
+        target: &std::path::Path,
+        sig: &super::FileSignature,
+    ) -> (super::ModelInstallState, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let res = catalog.install_state_with(
+            folder,
+            |p| (p == target).then(|| sig.clone()),
+            |p, b, s| {
+                if p == target {
+                    let _c = calls.fetch_add(1, Ordering::SeqCst);
+                }
+                super::speech_runtime::verify_file(p, b, s)
+            },
+        );
+        (
+            res[&SpeechModel::WhisperLargeV3Turbo],
+            calls.load(Ordering::SeqCst),
+        )
+    }
+
+    struct PromotionRaceFixture {
+        _dir: TempDir,
+        folder_a: std::path::PathBuf,
+        folder_b: std::path::PathBuf,
+        path_a: std::path::PathBuf,
+        path_b: std::path::PathBuf,
+        sig_a: super::FileSignature,
+        sig_b: super::FileSignature,
+        catalog: Arc<super::Catalog>,
+        dl: ScriptedDownloader,
+    }
+
+    fn promotion_race_fixture() -> PromotionRaceFixture {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, SystemTime};
+
+        use sha2::{Digest as _, Sha256};
+
+        let dir = TempDir::new().unwrap();
+        let (folder_a, folder_b) = (dir.path().join("folder-a"), dir.path().join("folder-b"));
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let body = b"deterministic-promotion-payload";
+        let len = u64::try_from(body.len()).unwrap();
+        let model = SpeechModel::WhisperLargeV3Turbo;
+        let name = model.spec().filename;
+        let (path_a, path_b) = (folder_a.join(&name), folder_b.join(&name));
+        std::fs::write(&path_a, body).unwrap();
+        std::fs::write(&path_b, body).unwrap();
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(model, (len, format!("{:x}", Sha256::digest(body))));
+        PromotionRaceFixture {
+            _dir: dir,
+            folder_a,
+            folder_b,
+            path_a,
+            path_b,
+            sig_a: super::FileSignature {
+                len,
+                modified: SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(101))
+                    .unwrap(),
+            },
+            sig_b: super::FileSignature {
+                len,
+                modified: SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(202))
+                    .unwrap(),
+            },
+            catalog: Arc::new(super::Catalog::with_test_digests(digests)),
+            dl: ScriptedDownloader {
+                reply: Ok(body.to_vec()),
+            },
+        }
+    }
+
+    #[test]
+    fn standalone_promotion_evicts_target_and_blocks_stale_pre_promotion_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let fx = promotion_race_fixture();
+        let model = SpeechModel::WhisperLargeV3Turbo;
+        let verified = super::ModelInstallState::Verified;
+
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_a, &fx.path_a, &fx.sig_a),
+            (verified, 1),
+            "seed A"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_b, &fx.path_b, &fx.sig_b),
+            (verified, 1),
+            "seed B"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_a, &fx.path_a, &fx.sig_a),
+            (verified, 0),
+            "A cached"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_b, &fx.path_b, &fx.sig_b),
+            (verified, 0),
+            "B cached"
+        );
+
+        assert_eq!(
+            fx.catalog
+                .download_model_with(model, &fx.folder_a, None, &fx.dl, |_| {})
+                .unwrap(),
+            fx.path_a,
+            "first promotion evicts A"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_b, &fx.path_b, &fx.sig_b),
+            (verified, 0),
+            "B stays cached"
+        );
+
+        // Pause a cold scan of A after `after` observation and before admission; promote A; release scan.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (cat_bg, fa_bg, pa_bg, sa_bg) = (
+            Arc::clone(&fx.catalog),
+            fx.folder_a.clone(),
+            fx.path_a.clone(),
+            fx.sig_a.clone(),
+        );
+        let bg_scan = std::thread::spawn(move || {
+            let obs_calls = AtomicUsize::new(0);
+            cat_bg.install_state_with(
+                &fa_bg,
+                |p| {
+                    if p != pa_bg {
+                        return None;
+                    }
+                    if obs_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    Some(sa_bg.clone())
+                },
+                super::speech_runtime::verify_file,
+            )
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            fx.catalog
+                .download_model_with(model, &fx.folder_a, None, &fx.dl, |_| {})
+                .unwrap(),
+            fx.path_a,
+            "promotion while scan paused returns path A"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            bg_scan.join().unwrap()[&model],
+            verified,
+            "released scan returned Verified"
+        );
+
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_a, &fx.path_a, &fx.sig_a),
+            (verified, 1),
+            "target A must re-verify after promotion"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_b, &fx.path_b, &fx.sig_b),
+            (verified, 0),
+            "unrelated B stays cached"
+        );
+        assert_eq!(
+            count_whisper_scan(&fx.catalog, &fx.folder_a, &fx.path_a, &fx.sig_a),
+            (verified, 0),
+            "post-promotion scan re-admits A"
+        );
     }
 }

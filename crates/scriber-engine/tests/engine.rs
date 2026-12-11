@@ -17,12 +17,13 @@ mod tests {
     use scriber_core::dictation::{DOWNLOADING, download_failed, model_missing};
     use scriber_core::ports::Lexicon as _;
     use scriber_engine::{
-        Action, CatalogTestEnv, Clipboard, ComputeDevice, ComputeDeviceType, DEFAULT_OLLAMA_URL,
-        DEFAULT_SUMMARY_MODEL, DeviceSelection, DictationError, Download, Engine, EngineConfig,
-        EngineError, Event, InputDevices, LexiconSource, LibraryEntry, ModelInstallState,
-        ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
-        OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
-        SpeechModel, SpeechModelsInfo, StreamRecorder, VocabularyOrder, WordList, level_sink,
+        Action, Catalog, CatalogTestEnv, Clipboard, ComputeDevice, ComputeDeviceType,
+        DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL, DeviceSelection, DictationError, Download,
+        Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
+        ModelInstallState, ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX,
+        OLLAMA_CLOUD_URL, OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport,
+        Source, SpeechModel, SpeechModelsInfo, StreamRecorder, VocabularyOrder, WordList,
+        catalog_install_state, download_catalog_model, download_catalog_model_with, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -8150,8 +8151,405 @@ mod tests {
             [
                 "parakeet-tdt-0.6b-v3-Q8_0.gguf",
                 "whisper-large-v3-turbo-Q8_0.gguf"
-            ]
+            ],
+            "loaded model filenames match switch sequence"
         );
         let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn catalog_install_state_reports_all_models_mixed_states_and_leaves_missing_folder_absent() {
+        let dir = TempDir::new().unwrap();
+
+        // Missing folder: reports Missing for every model in SpeechModel::ALL and stays absent.
+        let missing_folder = dir.path().join("never-created");
+        let missing_states = catalog_install_state(&missing_folder);
+        let keys: Vec<SpeechModel> = missing_states.keys().copied().collect();
+        assert_eq!(
+            keys,
+            SpeechModel::ALL,
+            "catalog_install_state reports exactly SpeechModel::ALL"
+        );
+        for model in SpeechModel::ALL {
+            assert_eq!(
+                missing_states.get(&model),
+                Some(&ModelInstallState::Missing),
+                "{model}: missing folder reports Missing"
+            );
+        }
+        assert!(
+            !missing_folder.exists(),
+            "catalog_install_state must leave a missing folder absent"
+        );
+
+        // Mixed folder: corrupt file -> Invalid, non-regular directory -> Invalid, absent -> Missing.
+        let mixed = dir.path().join("mixed");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(
+            mixed.join(SpeechModel::ParakeetTdt06bV3.spec().filename),
+            b"not-a-valid-gguf",
+        )
+        .unwrap();
+        std::fs::create_dir(mixed.join(SpeechModel::Qwen3Asr17b.spec().filename)).unwrap();
+        let states = catalog_install_state(&mixed);
+        assert_eq!(
+            states.keys().copied().collect::<Vec<_>>(),
+            SpeechModel::ALL,
+            "mixed folder reports exactly SpeechModel::ALL"
+        );
+        assert_eq!(
+            states.get(&SpeechModel::ParakeetTdt06bV3),
+            Some(&ModelInstallState::Invalid),
+            "corrupt file reports Invalid"
+        );
+        assert_eq!(
+            states.get(&SpeechModel::Qwen3Asr17b),
+            Some(&ModelInstallState::Invalid),
+            "non-regular directory at model path reports Invalid"
+        );
+        assert_eq!(
+            states.get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Missing),
+            "absent file reports Missing"
+        );
+    }
+
+    #[test]
+    fn download_catalog_model_reservation_error_and_with_urls_and_pinned_byte_rejection() {
+        let dir = TempDir::new().unwrap();
+
+        // Regular-file destination folder fails reservation before HTTP can open.
+        let blocker = dir.path().join("not-a-folder");
+        std::fs::write(&blocker, b"sentinel").unwrap();
+        let err =
+            download_catalog_model(SpeechModel::WhisperLargeV3Turbo, &blocker, |_| {}).unwrap_err();
+        assert!(
+            !err.0.is_empty(),
+            "download_catalog_model returns a reservation PortError for a regular-file folder"
+        );
+        assert_eq!(
+            std::fs::read(&blocker).unwrap(),
+            b"sentinel",
+            "regular-file destination remains intact"
+        );
+
+        let dl_probe = FakeDownloader {
+            body: b"small".to_vec(),
+            ..FakeDownloader::default()
+        };
+        let err_with = download_catalog_model_with(
+            SpeechModel::WhisperLargeV3Turbo,
+            &blocker,
+            None,
+            &dl_probe,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            !err_with.0.is_empty(),
+            "download_catalog_model_with also fails reservation on a regular-file folder"
+        );
+        assert_eq!(
+            dl_probe.opens.load(Ordering::SeqCst),
+            0,
+            "reservation fails before downloader.open is called"
+        );
+
+        // Fake downloader on a real directory observes default pinned URL and mirror URL,
+        // and rejects a small body against the pinned catalog byte count.
+        let dest = dir.path().join("models");
+        let model = SpeechModel::ParakeetTdt06bV3;
+        let small = b"too-short";
+        let dl_default = FakeDownloader {
+            body: small.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let default_err =
+            download_catalog_model_with(model, &dest, None, &dl_default, |_| {}).unwrap_err();
+        assert_eq!(
+            dl_default.urls.lock().unwrap().as_slice(),
+            [model.spec().url.as_str()],
+            "default download_catalog_model_with opens the pinned catalog URL"
+        );
+        assert!(
+            default_err.0.contains(&format!(
+                "stopped after {} of {} bytes",
+                small.len(),
+                model.spec().bytes
+            )),
+            "small fake body is rejected against pinned catalog bytes: {default_err}"
+        );
+
+        let mirror = "https://mirror.example.test/parakeet-Q8_0.gguf";
+        let dl_mirror = FakeDownloader {
+            body: small.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let mirror_err =
+            download_catalog_model_with(model, &dest, Some(mirror), &dl_mirror, |_| {})
+                .unwrap_err();
+        assert_eq!(
+            dl_mirror.urls.lock().unwrap().as_slice(),
+            [mirror],
+            "mirror download_catalog_model_with opens the mirror URL"
+        );
+        assert!(
+            mirror_err.0.contains(&format!(
+                "stopped after {} of {} bytes",
+                small.len(),
+                model.spec().bytes
+            )),
+            "mirror download still enforces pinned catalog bytes: {mirror_err}"
+        );
+    }
+
+    fn overwrite_preserving_mtime(path: &Path, bytes: &[u8]) {
+        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[test]
+    fn catalog_struct_install_state_multi_folder_cache_and_pinned_fallback() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Catalog>();
+
+        let dir = TempDir::new().unwrap();
+        let missing_dir = dir.path().join("absent-catalog-dir");
+        for (label, cat) in [("new", Catalog::new()), ("default", Catalog::default())] {
+            let states = cat.install_state(&missing_dir);
+            assert_eq!(
+                states.keys().copied().collect::<Vec<_>>(),
+                SpeechModel::ALL,
+                "Catalog::{label} reports SpeechModel::ALL"
+            );
+            for model in SpeechModel::ALL {
+                assert_eq!(
+                    states.get(&model),
+                    Some(&ModelInstallState::Missing),
+                    "Catalog::{label} reports Missing for {model}"
+                );
+            }
+            assert!(
+                !missing_dir.exists(),
+                "Catalog::{label} leaves missing folder absent"
+            );
+        }
+
+        let body = b"standin-whisper-gguf-bytes!!";
+        let bad_same_len = b"CORRUPT-whisper-gguf-bytes!!";
+        assert_eq!(
+            body.len(),
+            bad_same_len.len(),
+            "same-length stand-in fixture"
+        );
+        let len = u64::try_from(body.len()).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(SpeechModel::WhisperLargeV3Turbo, (len, sha));
+        let catalog = Catalog::with_test_digests(digests.clone());
+
+        let (folder_a, folder_b) = (dir.path().join("folder-a"), dir.path().join("folder-b"));
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let whisper_name = SpeechModel::WhisperLargeV3Turbo.spec().filename;
+        let parakeet_name = SpeechModel::ParakeetTdt06bV3.spec().filename;
+        let (whisper_a, whisper_b) = (folder_a.join(&whisper_name), folder_b.join(&whisper_name));
+        std::fs::write(&whisper_a, body).unwrap();
+        std::fs::write(&whisper_b, body).unwrap();
+        std::fs::write(folder_a.join(&parakeet_name), body).unwrap();
+
+        let state_a = catalog.install_state(&folder_a);
+        assert_eq!(
+            state_a.get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Verified),
+            "overridden Whisper verifies in folder A"
+        );
+        assert_eq!(
+            state_a.get(&SpeechModel::ParakeetTdt06bV3),
+            Some(&ModelInstallState::Invalid),
+            "omitted Parakeet falls back to pinned spec and rejects small file"
+        );
+        assert_eq!(
+            state_a.get(&SpeechModel::Qwen3Asr17b),
+            Some(&ModelInstallState::Missing),
+            "omitted absent Qwen reports Missing"
+        );
+        assert_eq!(
+            catalog
+                .install_state(&folder_b)
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Verified),
+            "overridden Whisper verifies in folder B"
+        );
+
+        overwrite_preserving_mtime(&whisper_a, bad_same_len);
+        assert_eq!(
+            catalog
+                .install_state(&folder_a)
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Verified),
+            "folder A stayed cached across scanning folder B without cross-folder eviction"
+        );
+        assert_eq!(
+            Catalog::with_test_digests(digests)
+                .install_state(&folder_a)
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Invalid),
+            "fresh Catalog verifies disk bytes and detects corruption"
+        );
+    }
+
+    #[test]
+    fn catalog_struct_download_model_reservation_and_with_promotion_and_eviction() {
+        let dir = TempDir::new().unwrap();
+        let blocker = dir.path().join("file-blocker");
+        std::fs::write(&blocker, b"file").unwrap();
+        let res_err = Catalog::new()
+            .download_model(SpeechModel::WhisperLargeV3Turbo, &blocker, |_| {})
+            .unwrap_err();
+        assert!(
+            !res_err.0.is_empty(),
+            "Catalog::download_model fails reservation on regular-file destination"
+        );
+
+        let body = b"standin-whisper-gguf-bytes!!";
+        let bad_same_len = b"CORRUPT-whisper-gguf-bytes!!";
+        let len = u64::try_from(body.len()).unwrap();
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(
+            SpeechModel::WhisperLargeV3Turbo,
+            (len, format!("{:x}", Sha256::digest(body))),
+        );
+        let catalog = Catalog::with_test_digests(digests);
+
+        let (folder_a, folder_b) = (dir.path().join("folder-a"), dir.path().join("folder-b"));
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        let whisper_name = SpeechModel::WhisperLargeV3Turbo.spec().filename;
+        let (whisper_a, whisper_b) = (folder_a.join(&whisper_name), folder_b.join(&whisper_name));
+        std::fs::write(&whisper_a, body).unwrap();
+        std::fs::write(&whisper_b, body).unwrap();
+        let _seed_a = catalog.install_state(&folder_a);
+        let _seed_b = catalog.install_state(&folder_b);
+
+        let dl_ok = FakeDownloader {
+            body: body.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let progress_cb = Arc::clone(&progress);
+        let promoted = catalog
+            .download_model_with(
+                SpeechModel::WhisperLargeV3Turbo,
+                &folder_a,
+                Some("https://mirror.example.test/whisper.gguf"),
+                &dl_ok,
+                move |dl| progress_cb.lock().unwrap().push(dl),
+            )
+            .unwrap();
+        assert_eq!(promoted, whisper_a, "promotion returns target path");
+        assert_eq!(
+            std::fs::read(&whisper_a).unwrap(),
+            body,
+            "promoted bytes match"
+        );
+        assert_eq!(
+            dl_ok.urls.lock().unwrap().as_slice(),
+            ["https://mirror.example.test/whisper.gguf"],
+            "download_model_with used mirror URL"
+        );
+        assert!(
+            progress.lock().unwrap().contains(&Download {
+                model: SpeechModel::WhisperLargeV3Turbo,
+                received_bytes: len,
+                total_bytes: len,
+            }),
+            "download_model_with reported 100% Download progress"
+        );
+
+        overwrite_preserving_mtime(&whisper_a, bad_same_len);
+        assert_eq!(
+            catalog
+                .install_state(&folder_a)
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Invalid),
+            "promotion evicted folder A so next install_state cold-verified disk bytes"
+        );
+        overwrite_preserving_mtime(&whisper_b, bad_same_len);
+        assert_eq!(
+            catalog
+                .install_state(&folder_b)
+                .get(&SpeechModel::WhisperLargeV3Turbo),
+            Some(&ModelInstallState::Verified),
+            "promoting folder A did not evict unrelated folder B"
+        );
+    }
+
+    #[test]
+    fn catalog_struct_download_model_with_failure_cleans_only_own_partial() {
+        let dir = TempDir::new().unwrap();
+        let body = b"standin-whisper-gguf-bytes!!";
+        let bad_same_len = b"CORRUPT-whisper-gguf-bytes!!";
+        let len = u64::try_from(body.len()).unwrap();
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(
+            SpeechModel::WhisperLargeV3Turbo,
+            (len, format!("{:x}", Sha256::digest(body))),
+        );
+        let catalog = Catalog::with_test_digests(digests);
+
+        let folder = dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let whisper_name = SpeechModel::WhisperLargeV3Turbo.spec().filename;
+        let whisper = folder.join(&whisper_name);
+        std::fs::write(&whisper, body).unwrap();
+        let foreign_name = format!("{whisper_name}.part.other");
+        let foreign_partial = folder.join(&foreign_name);
+        std::fs::write(&foreign_partial, b"foreign").unwrap();
+
+        let dl_bad = FakeDownloader {
+            body: bad_same_len.to_vec(),
+            ..FakeDownloader::default()
+        };
+        let fail_err = catalog
+            .download_model_with(
+                SpeechModel::WhisperLargeV3Turbo,
+                &folder,
+                None,
+                &dl_bad,
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            fail_err.0.contains("checksum"),
+            "checksum mismatch surfaces: {fail_err}"
+        );
+        assert_eq!(
+            std::fs::read(&whisper).unwrap(),
+            body,
+            "target untouched on failure"
+        );
+        assert_eq!(
+            std::fs::read(&foreign_partial).unwrap(),
+            b"foreign",
+            "foreign partial untouched"
+        );
+        let mut entries: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        let mut expected = vec![whisper_name, foreign_name];
+        expected.sort();
+        assert_eq!(
+            entries, expected,
+            "failed download removes only its own partial"
+        );
     }
 }
