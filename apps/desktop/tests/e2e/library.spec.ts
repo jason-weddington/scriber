@@ -161,8 +161,8 @@ test('the drawer starts closed when the settings say so', async ({ page }) => {
   await expect(drawer(page)).toBeHidden();
 });
 
-test('a long library scrolls inside the drawer at the minimum window size', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 380 });
+test('a long library scrolls inside the drawer at the minimum wide window size', async ({ page }) => {
+  await page.setViewportSize({ width: 620, height: 380 });
   await open(page, { library: '30' });
   await expect(rows(page)).toHaveCount(30);
   await expectEveryItemReachable(rows(page));
@@ -171,7 +171,7 @@ test('a long library scrolls inside the drawer at the minimum window size', asyn
 });
 
 test('a long library scrolls inside the narrowest drawer too', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 380 });
+  await page.setViewportSize({ width: 620, height: 380 });
   await open(page, { library: '30', libraryWidth: '110' });
   await expect(rows(page)).toHaveCount(30);
   await expectEveryItemReachable(rows(page));

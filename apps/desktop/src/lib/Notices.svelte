@@ -136,4 +136,34 @@
     font-size: 13px;
     font-weight: 600;
   }
+
+  /* Phone: each notice stacks, the licence link a full-height target. */
+  @media (max-width: 600px) {
+    .notices li {
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding: 12px 14px;
+    }
+
+    .who {
+      grid-column: 1;
+      grid-row: 2;
+    }
+
+    a {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      align-self: center;
+      padding: 10px 0 10px 12px;
+      font-size: 13px;
+    }
+
+    h3 {
+      font-size: 18px;
+    }
+
+    .head button {
+      min-width: 44px;
+      min-height: 44px;
+    }
+  }
 </style>

@@ -20,6 +20,7 @@
     selected: string | null;
     error: string | null;
     width: number;
+    phone?: boolean;
     onselect: (entry: LibraryEntry) => void;
     /** The width changed (live, not saved). */
     onresize: (width: number) => void;
@@ -27,7 +28,7 @@
     onresizeend: () => void;
   }
 
-  const { entries, open, selected, error, width, onselect, onresize, onresizeend }: Props = $props();
+  const { entries, open, selected, error, width, phone = false, onselect, onresize, onresizeend }: Props = $props();
 
   // The day groups relabel when the clock passes midnight: `tick` moves every
   // minute, and any change to `entries` re-reads the clock too.
@@ -102,7 +103,7 @@
   }
 </script>
 
-<nav id="library" class="library" aria-label="Recordings" hidden={!open} style:width="{width}px" bind:this={nav}>
+<nav id="library" class="library" aria-label="Recordings" hidden={!open} style:width={phone ? undefined : `${String(width)}px`} bind:this={nav}>
   {#if error === null && entries.length === 0}
     <p class="empty">No recordings yet.</p>
   {/if}
@@ -130,25 +131,27 @@
   {#if error !== null}
     <p class="error" role="alert">Could not read the library: {error}</p>
   {/if}
-  <!-- A focusable separator is a widget in WAI-ARIA (a window splitter), which
-       Svelte's role table does not know, so it flags the tabindex and the
-       handlers. -->
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div
-    class="library-handle"
-    class:dragging
-    role="separator"
-    tabindex="0"
-    aria-orientation="vertical"
-    aria-label="Resize library"
-    aria-valuenow={width}
-    aria-valuemin={LIBRARY_WIDTH_MIN}
-    aria-valuemax={LIBRARY_WIDTH_MAX}
-    {onpointerdown}
-    {onpointermove}
-    {onlostpointercapture}
-    {onkeydown}
-    {onkeyup}
-    onblur={finishKeys}
-  ></div>
+  {#if !phone}
+    <!-- A focusable separator is a widget in WAI-ARIA (a window splitter), which
+         Svelte's role table does not know, so it flags the tabindex and the
+         handlers. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div
+      class="library-handle"
+      class:dragging
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="Resize library"
+      aria-valuenow={width}
+      aria-valuemin={LIBRARY_WIDTH_MIN}
+      aria-valuemax={LIBRARY_WIDTH_MAX}
+      {onpointerdown}
+      {onpointermove}
+      {onlostpointercapture}
+      {onkeydown}
+      {onkeyup}
+      onblur={finishKeys}
+    ></div>
+  {/if}
 </nav>

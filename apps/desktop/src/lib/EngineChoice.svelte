@@ -323,4 +323,52 @@
       grid-template-columns: repeat(auto-fit, minmax(7.2rem, 1fr));
     }
   }
+
+  /* Phone: the whole card is the target; a bigger radio and name, the facts in two columns. */
+  @media (max-width: 600px) {
+    .engine {
+      padding: 14px;
+      row-gap: 6px;
+    }
+
+    .pick {
+      min-height: 32px;
+      align-items: center;
+      flex-wrap: wrap;
+      column-gap: 10px;
+    }
+
+    .pick input {
+      width: 22px;
+      height: 22px;
+    }
+
+    .name {
+      font-size: 16px;
+    }
+
+    .act {
+      min-width: 0;
+    }
+
+    button.small {
+      min-height: 36px;
+      padding: 6px 12px;
+    }
+
+    .line,
+    .facts {
+      padding-left: 32px;
+    }
+
+    .facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 12px;
+    }
+
+    .facts dt,
+    .facts dd {
+      font-size: 12px;
+    }
+  }
 </style>

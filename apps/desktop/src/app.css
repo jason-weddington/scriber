@@ -224,6 +224,15 @@ main {
   gap: 8px;
 }
 
+.main-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
 .error {
   flex-shrink: 0;
   margin: 0;
@@ -884,4 +893,238 @@ button:active:not(:disabled, [aria-current='true']) {
 .partial:focus-visible {
   outline: 2px solid var(--accent-ink);
   outline-offset: 1px;
+}
+
+.entry-heading:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.entry-heading:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+
+/* One-handed phone layout: at 600 px wide or less every control sits in a dock at the bottom of the
+   screen, in thumb reach. The band keeps only the recorded time; the desktop controls (New, the recorder row, the copy
+   icon) give way to the dock. The dock is the same height in every phase, so nothing above it moves. Desktop and iPad
+   widths are unchanged. */
+.dock {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  :root {
+    --band-height: 44px;
+    --dock-top: 48px;
+    --dock-main: 60px;
+    --dock-height: calc(var(--dock-top) + var(--dock-main) + 12px + env(safe-area-inset-bottom, 0px));
+    font-size: 16px;
+  }
+
+  .window {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'band'
+      'main';
+  }
+
+  .band {
+    justify-content: center;
+    padding: 0 var(--band-inset);
+  }
+
+  .band > button,
+  .band > .error,
+  .band-spacer,
+  .controls,
+  .transcript-box button.copy,
+  kbd {
+    display: none;
+  }
+
+  .transcript-box textarea {
+    padding-right: 12px;
+  }
+
+  main {
+    padding: 16px 16px calc(var(--dock-height) + 12px);
+    gap: 10px;
+  }
+
+  /* Two lines reserved for the status or an error, so a long one reads in full and still moves nothing. */
+  .status-row,
+  .status-row.wrap {
+    height: 48px;
+    min-height: 48px;
+    align-items: flex-start;
+  }
+
+  .status-row > p,
+  .status-row.wrap > p {
+    line-height: 24px;
+    white-space: normal;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  button.row-action {
+    min-height: 44px;
+    height: auto;
+    padding: 0 4px;
+    line-height: 24px;
+    align-self: center;
+  }
+
+  .dock-top button[aria-expanded='true'] {
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .dock {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 1;
+    display: grid;
+    grid-template-rows: var(--dock-top) var(--dock-main);
+    padding: 0 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .dock-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .dock-top button {
+    min-width: 48px;
+    min-height: 44px;
+    color: var(--muted);
+  }
+
+  .dock-discard.unused {
+    visibility: hidden;
+  }
+
+  .dock-main {
+    display: flex;
+    gap: 10px;
+  }
+
+  .dock-main button {
+    flex: 1 1 0;
+    min-width: 0;
+    height: var(--dock-main);
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 500;
+    border-radius: var(--radius-card);
+  }
+
+  /* The library: a full-height list over the recorder, above the dock; Library in the dock closes it. */
+  .library {
+    position: fixed;
+    inset: var(--band-height) 0 var(--dock-height);
+    z-index: 1;
+    width: auto !important;
+    max-width: none;
+    border-right: 0;
+  }
+
+  .library-handle {
+    display: none;
+  }
+
+  .library-scroll {
+    padding: 4px 8px;
+  }
+
+  .day {
+    margin: 14px 8px 4px;
+    font-size: 14px;
+  }
+
+  .library li button {
+    min-height: 60px;
+    padding: 10px 8px;
+    justify-content: center;
+  }
+
+  .entry-summary {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .entry-time {
+    font-size: 12px;
+  }
+
+  /* Settings and Connect: a sheet from the bottom edge, its close button and fields sized for a thumb. */
+  .settings {
+    width: 100vw;
+    max-height: 100dvh;
+    margin: auto 0 0;
+    border-radius: 10px 10px 0 0;
+    border-width: 1px 0 0;
+  }
+
+  #settings {
+    height: calc(100dvh - 48px);
+  }
+
+  .settings-head {
+    padding: 10px 8px 0 16px;
+  }
+
+  .settings-head h2 {
+    font-size: 18px;
+  }
+
+  .settings-head button.icon {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .settings-body {
+    padding: 12px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+    gap: 10px;
+  }
+
+  .settings h3.section {
+    font-size: 15px;
+  }
+
+  .settings select,
+  .vocabulary input,
+  .settings input[type='text'],
+  .settings input[type='url'],
+  .settings input[type='password'] {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .settings button {
+    min-height: 44px;
+  }
+
+  .vocabulary .row {
+    flex-wrap: wrap;
+  }
+
+  .vocabulary input {
+    flex-basis: 100%;
+  }
+
+  .switch {
+    min-height: 44px;
+  }
+
+  .switch input {
+    width: 22px;
+    height: 22px;
+  }
 }

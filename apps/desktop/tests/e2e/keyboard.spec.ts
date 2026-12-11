@@ -452,8 +452,8 @@ test('Discard sits left of Copy in finished, not stacked at one x', async ({ pag
   expect(discard.x + discard.width).toBeLessThanOrEqual(copy.x);
 });
 
-test.describe('at the minimum window size', () => {
-  test.use({ viewport: { width: 520, height: 380 } });
+test.describe('at the minimum wide window size', () => {
+  test.use({ viewport: { width: 620, height: 380 } });
 
   test('the controls and their keycaps fit, with the drawer open', async ({ page }) => {
     await open(page, { library: '30' });

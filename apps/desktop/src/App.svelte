@@ -64,6 +64,7 @@
   import ConnectPanel from './lib/ConnectPanel.svelte';
   import CopyButton from './lib/CopyButton.svelte';
   import Icon from './lib/Icon.svelte';
+  import type { IconName } from './lib/icons';
   import LibraryDrawer from './lib/LibraryDrawer.svelte';
   import MicrophoneMenu from './lib/MicrophoneMenu.svelte';
   import SettingsPanel from './lib/SettingsPanel.svelte';
@@ -156,6 +157,11 @@
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
   let settingsButton = $state<HTMLButtonElement>();
+  let dockSettingsButton = $state<HTMLButtonElement>();
+  let dockConnectButton = $state<HTMLButtonElement>();
+  let entryHeading = $state<HTMLHeadingElement>();
+  let phone = $state(false);
+  let phoneLibraryOpen = $state(false);
   let settingsFromPointer = false;
   let settingsError = $state<string | null>(null);
   let settingsLoaded = $state(!isWebBackend());
@@ -250,8 +256,18 @@
   const displaySnapshot = $derived(
     snapshot === null ? null : webBackend ? projectWebSnapshot(snapshot, webUi) : snapshot,
   );
-  const line = $derived(displaySnapshot === null ? '' : statusLine(displaySnapshot));
-  const alert = $derived(snapshot === null ? null : statusAlert(snapshot, actionError));
+  const line = $derived(
+    displaySnapshot === null
+      ? ''
+      : phone
+        ? statusLine(displaySnapshot).replace(/^Click /, 'Tap ')
+        : statusLine(displaySnapshot),
+  );
+  const alert = $derived(
+    snapshot === null ? null : phone && webNeedsRecovery ? webRecoveryMessage : statusAlert(snapshot, actionError),
+  );
+  const entryAlert = $derived(phone && webNeedsRecovery ? webRecoveryMessage : entryError);
+  const libraryOpen = $derived(phone ? phoneLibraryOpen : settings.libraryOpen);
   const latest = $derived(levels.at(-1) ?? 0);
   const speechBusy = $derived(
     modelActionPending ||
@@ -568,6 +584,10 @@
     enqueueSettingsWrite({ libraryOpen: !settings.libraryOpen }, { errorTarget: 'toggle' });
   }
 
+  function togglePhoneLibrary(): void {
+    phoneLibraryOpen = !phoneLibraryOpen;
+  }
+
   /** The drawer's width while it is dragged or keyed: shown at once, saved by saveLibraryWidth. */
   function resizeLibrary(width: number): void {
     settings = { ...settings, libraryWidth: width };
@@ -789,6 +809,14 @@
   }
 
   function pick(chosen: LibraryEntry): void {
+    if (phone) {
+      phoneLibraryOpen = false;
+      void select(chosen);
+      void tick().then(() => {
+        entryHeading?.focus();
+      });
+      return;
+    }
     void select(chosen);
   }
 
@@ -812,6 +840,7 @@
 
   /** New: back to the recorder from an entry, and a new session when the phase allows one. */
   function newPressed(): void {
+    if (phone) phoneLibraryOpen = false;
     entry = null;
     if (can('new')) void run('new');
   }
@@ -992,9 +1021,14 @@
 
   function focusRecorderAfterConnect(): void {
     void tick().then(() => {
-      const primary = document.querySelector<HTMLButtonElement>('main .controls button:not(:disabled)');
-      const newBtn = document.querySelector<HTMLButtonElement>('.band button.primary:not(:disabled)');
-      (primary ?? newBtn ?? settingsButton)?.focus();
+      const target = phone
+        ? (document.querySelector<HTMLButtonElement>('.dock-main button.primary:not(:disabled)') ??
+          document.querySelector<HTMLButtonElement>('.dock-main button:not(:disabled)') ??
+          dockSettingsButton)
+        : (document.querySelector<HTMLButtonElement>('main .controls button:not(:disabled)') ??
+          document.querySelector<HTMLButtonElement>('.band button.primary:not(:disabled)') ??
+          settingsButton);
+      target?.focus();
       focusFromPointer = true;
       pointerDown = false;
     });
@@ -1002,7 +1036,8 @@
 
   function focusRecoveryTrigger(): void {
     void tick().then(() => {
-      (recoveryConnectButton ?? settingsButton)?.focus();
+      const target = phone ? (dockConnectButton ?? dockSettingsButton) : (recoveryConnectButton ?? settingsButton);
+      target?.focus();
       focusFromPointer = false;
       pointerDown = false;
     });
@@ -1143,6 +1178,13 @@
   // The root component lives as long as the window, so the subscriptions are
   // never undone.
   onMount(() => {
+    const phoneQuery = window.matchMedia('(max-width: 600px)');
+    phone = phoneQuery.matches;
+    const onPhoneChange = (e: MediaQueryListEvent): void => {
+      phone = e.matches;
+      if (!e.matches) phoneLibraryOpen = false;
+    };
+    phoneQuery.addEventListener('change', onPhoneChange);
     void onDictationChanged(accept);
     void onLevel(hear);
     void onFullscreenChanged((on) => {
@@ -1162,6 +1204,9 @@
       () => undefined,
     );
     refreshAll();
+    return () => {
+      phoneQuery.removeEventListener('change', onPhoneChange);
+    };
   });
 
   $effect(() => {
@@ -1208,7 +1253,12 @@
     settingsFromPointer = fromPointer;
   }
 
-  function settingsClosed(): void { settingsOpen = false; settingsButton?.focus(); focusFromPointer = settingsFromPointer; pointerDown = false; }
+  function settingsClosed(): void {
+    settingsOpen = false;
+    (phone ? dockSettingsButton : settingsButton)?.focus();
+    focusFromPointer = settingsFromPointer;
+    pointerDown = false;
+  }
 
   // In-window shortcuts: ⌘, opens Settings (in every phase, unless Settings is open or the focus is in a menu); ⌘N is New, Space is Record, Pause and Resume, Return
   // is Done. A key whose action the phase does not allow does nothing here.
@@ -1245,6 +1295,136 @@
     swallowSpaceUp = false;
     e.preventDefault();
   }
+
+  type DockItem =
+    | {
+        kind: 'copy';
+        key: string;
+        disabled: boolean;
+        copy: () => Promise<boolean>;
+      }
+    | {
+        kind: 'button';
+        key: string;
+        label: string;
+        icon?: IconName;
+        rank: 'primary' | 'secondary';
+        disabled: boolean;
+        isConnect?: boolean;
+        act: (e: MouseEvent) => void;
+      };
+
+  const DOCK_ICONS: Partial<Record<Action, IconName>> = {
+    record: 'microphone',
+    pause: 'pause',
+    resume: 'play',
+    done: 'check',
+  };
+
+  /** The phone dock's main row: recovery, library entry actions, or the phase's primary/secondary actions. */
+  const dockMain = $derived.by((): DockItem[] => {
+    if (webBackend && (webNeedsRecovery || (snapshot === null && loadError !== null))) {
+      return [
+        {
+          kind: 'button',
+          key: 'connect',
+          label: 'Connect',
+          rank: 'primary',
+          disabled: false,
+          isConnect: true,
+          act: () => {
+            openConnectFromRecovery();
+          },
+        },
+        {
+          kind: 'button',
+          key: 'retryLoad',
+          label: 'Try again',
+          rank: 'secondary',
+          disabled: false,
+          act: () => {
+            retryLoad();
+          },
+        },
+      ];
+    }
+    const newAction: DockItem = {
+      kind: 'button',
+      key: 'new',
+      label: 'New',
+      icon: 'plus',
+      rank: 'secondary',
+      disabled: entry === null && !can('new'),
+      act: () => {
+        newPressed();
+      },
+    };
+    if (entry !== null) {
+      const id = entry.id;
+      return [
+        {
+          kind: 'copy',
+          key: `entry-copy:${id}`,
+          disabled: entry.transcript === null,
+          copy: () => copyEntry(id),
+        },
+        { ...newAction, disabled: false },
+      ];
+    }
+    if (snapshot === null) {
+      if (loadError !== null) {
+        return [
+          {
+            kind: 'button',
+            key: 'retryLoad',
+            label: 'Try again',
+            rank: 'primary',
+            disabled: false,
+            act: () => {
+              retryLoad();
+            },
+          },
+        ];
+      }
+      return [];
+    }
+    switch (snapshot.phase) {
+      case 'idle':
+        return [{ ...newAction, rank: 'primary' }];
+      case 'transcribing':
+      case 'finished':
+        return [
+          {
+            kind: 'copy',
+            key: 'recorder-copy',
+            disabled: !can('copy') || draft === '',
+            copy: () => run('copy'),
+          },
+          newAction,
+        ];
+      default:
+        return controlsFor(snapshot.phase)
+          .filter((c) => c.rank !== 'quiet')
+          .map((c): DockItem => ({
+            kind: 'button',
+            key: c.action,
+            label: c.label,
+            ...(DOCK_ICONS[c.action] !== undefined ? { icon: DOCK_ICONS[c.action] } : {}),
+            rank: c.rank === 'primary' ? 'primary' : 'secondary',
+            disabled: !can(c.action),
+            act: (e) => {
+              if (e.detail <= 1) void run(c.action);
+            },
+          }));
+    }
+  });
+
+  const dockDiscard = $derived(
+    !(webBackend && webNeedsRecovery) &&
+      entry === null &&
+      snapshot !== null &&
+      controlsFor(snapshot.phase).some((c) => c.action === 'discard'),
+  );
 </script>
 
 <svelte:window
@@ -1263,8 +1443,9 @@
   <!-- The recorder (or an entry) comes first in the document, so Tab reaches
        its controls before the band's; the grid shows the band on top. -->
   <main>
+    <div class="main-body" inert={phone && phoneLibraryOpen}>
     {#if entry !== null}
-      <h2 class="entry-heading">{entry.title}</h2>
+      <h2 class="entry-heading" tabindex="-1" bind:this={entryHeading}>{entry.title}</h2>
       {#if entry.transcript !== null}
         <div class="transcript">
           <label for="entry-transcript">Transcript</label>
@@ -1275,13 +1456,15 @@
         </div>
       {/if}
       <div class="status-row">
-        <p class="entry-status" class:visually-hidden={entryError !== null} aria-live="polite">{entryCopied ? 'Copied to the clipboard.' : ''}</p>
-        {#if entryError !== null}
-          <p class="error" role="alert" title={entryError}>{entryError}</p>
+        <p class="entry-status" class:visually-hidden={entryAlert !== null} aria-live="polite">{entryCopied ? 'Copied to the clipboard.' : ''}</p>
+        {#if entryAlert !== null}
+          <p class="error" role="alert" title={entryAlert}>{entryAlert}</p>
         {/if}
       </div>
     {:else if webBackend && snapshot === null && (loadError !== null || webNeedsRecovery)}
-      <p class="error" role="alert">{webRecoveryMessage}</p>
+      <div class="status-row">
+        <p class="error" role="alert" title={webRecoveryMessage}>{webRecoveryMessage}</p>
+      </div>
       <div class="controls">
         <button
           type="button"
@@ -1294,8 +1477,12 @@
         <button type="button" onclick={retryLoad}>Try again</button>
       </div>
     {:else if loadError !== null}
-      <p class="error" role="alert">Could not read the session: {loadError}</p>
-      <button type="button" onclick={retryLoad}>Try again</button>
+      <div class="status-row">
+        <p class="error" role="alert" title={`Could not read the session: ${loadError}`}>Could not read the session: {loadError}</p>
+      </div>
+      <div class="controls">
+        <button type="button" onclick={retryLoad}>Try again</button>
+      </div>
     {:else if snapshot !== null}
       <div class="status-row" class:wrap={snapshot.phase === 'finished' && snapshot.text === '' && alert === null}>
         <p class="status" aria-live="polite" title={line} class:visually-hidden={alert !== null}>{line}</p>
@@ -1390,15 +1577,19 @@
           <progress max="100" value={percent(snapshot.download)} aria-labelledby="download-text"></progress>
         </div>
       {/if}
+    {:else}
+      <div class="status-row"></div>
     {/if}
+    </div>
   </main>
 
   <LibraryDrawer
     {entries}
-    open={settings.libraryOpen}
+    open={libraryOpen}
     selected={entry?.id ?? null}
     error={libraryError}
     width={settings.libraryWidth}
+    {phone}
     onselect={pick}
     onresize={resizeLibrary}
     onresizeend={saveLibraryWidth}
@@ -1455,6 +1646,67 @@
       <Icon name="gear" />
     </button>
   </header>
+
+  {#if phone}
+    <div class="dock">
+      <div class="dock-top">
+        <button
+          type="button"
+          class="icon quiet"
+          aria-label="Library"
+          aria-expanded={phoneLibraryOpen}
+          aria-controls="library"
+          onclick={togglePhoneLibrary}
+        >
+          <Icon name="table-columns" size={20} />
+        </button>
+        <button
+          type="button"
+          class="quiet dock-discard"
+          class:unused={!dockDiscard}
+          disabled={!dockDiscard || !can('discard')}
+          onclick={(e) => {
+            if (e.detail <= 1) void run('discard');
+          }}
+        >
+          Discard
+        </button>
+        <button
+          type="button"
+          class="icon quiet"
+          aria-label="Settings"
+          aria-haspopup="dialog"
+          bind:this={dockSettingsButton}
+          onclick={(e) => {
+            openSettings(e.detail > 0);
+          }}
+        >
+          <Icon name="gear" size={20} />
+        </button>
+      </div>
+      <div class="dock-main">
+        {#each dockMain as item (item.key)}
+          {#if item.kind === 'copy'}
+            <CopyButton variant="dock" disabled={item.disabled} copy={item.copy} />
+          {:else if item.isConnect}
+            <button
+              type="button"
+              class={item.rank}
+              disabled={item.disabled}
+              bind:this={dockConnectButton}
+              onclick={item.act}
+            >
+              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
+            </button>
+          {:else}
+            <button type="button" class={item.rank} disabled={item.disabled} onclick={item.act}>
+              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
+            </button>
+          {/if}
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   <SettingsPanel
     bind:this={settingsPanel}

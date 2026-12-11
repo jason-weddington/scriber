@@ -11,7 +11,7 @@ import { button, expectNoShift, expectSameBox, hold, nextFrame, open, press, rel
 
 const SIZES = [
   { width: 760, height: 560 },
-  { width: 520, height: 380 },
+  { width: 620, height: 380 },
 ];
 const PART_1 = 'This is part 1 of the dictation.';
 const PART_2 = 'This is part 2 of the dictation.';
@@ -133,7 +133,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
           for (const sel of ['.status-row', '.controls', '.meter']) {
             await expectSameBox(page.locator(sel).first(), b.locator(sel).first());
           }
-          if (size.width === 520) {
+          if (size.width === 620) {
             expect(await status(page).evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
           }
           await rowHeight(page);

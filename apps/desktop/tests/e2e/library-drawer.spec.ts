@@ -390,22 +390,22 @@ test.describe('resize', () => {
   });
 });
 
-test.describe('a small window', () => {
+test.describe('a small wide window', () => {
   const PARAMS = { libraryWidth: '440', library: '30', long: '1' };
 
   test.beforeEach(async ({ page }) => {
-    await page.setViewportSize({ width: 520, height: 380 });
+    await page.setViewportSize({ width: 620, height: 380 });
   });
 
   test('keeps 240 px for the recorder', async ({ page }) => {
     await open(page, PARAMS);
-    expect(await width(page)).toBe(280);
+    expect(await width(page)).toBe(380);
     expect((await page.locator('main').boundingBox())?.width).toBe(240);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await expectEveryItemReachable(rows(page));
   });
 
-  test('a click on the capped handle saves nothing; a drag of -40 saves 240', async ({ page }) => {
+  test('a click on the capped handle saves nothing; a drag of -40 saves 340', async ({ page }) => {
     await open(page, PARAMS);
     const { x, y } = await centre(page);
     await page.mouse.click(x, y);
@@ -414,14 +414,14 @@ test.describe('a small window', () => {
     await page.mouse.down();
     await page.mouse.move(x - 40, y);
     await page.mouse.up();
-    await expect.poll(() => saved(page).then((s) => s.map((e) => e.libraryWidth))).toEqual([240]);
+    await expect.poll(() => saved(page).then((s) => s.map((e) => e.libraryWidth))).toEqual([340]);
   });
 
   test('an arrow key rebases on the rendered width', async ({ page }) => {
     await open(page, PARAMS);
     await handle(page).focus();
     await page.keyboard.press('ArrowRight');
-    expect((await saved(page)).map((s) => s.libraryWidth)).toEqual([290]);
+    expect((await saved(page)).map((s) => s.libraryWidth)).toEqual([390]);
   });
 
   test('the recorder stays in view in every state', async ({ page }) => {

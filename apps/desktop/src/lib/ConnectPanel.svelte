@@ -185,4 +185,26 @@
   .connect-actions .quiet {
     margin-left: auto;
   }
+
+  /* Phone: big fields and a full-width Connect at the bottom of the sheet. */
+  @media (max-width: 600px) {
+    .connect-field input {
+      min-height: 48px;
+      font-size: 16px;
+    }
+
+    .connect-actions {
+      flex-direction: column-reverse;
+      align-items: stretch;
+    }
+
+    .connect-actions button {
+      min-height: 56px;
+      font-size: 18px;
+    }
+
+    .connect-actions .quiet {
+      margin-left: 0;
+    }
+  }
 </style>

@@ -432,7 +432,7 @@ test.describe('at the minimum window size', () => {
   test('with more room above the control the popover opens above it', async ({ page }) => {
     const LONG_GONE =
       'Gone Mic from the old desk setup in the spare room upstairs by the window that faces the garden and the shed';
-    await page.setViewportSize({ width: 520, height: 200 });
+    await page.setViewportSize({ width: 620, height: 200 });
     await open(page, { library: '30', libraryWidth: '440', inputDevice: LONG_GONE });
     await press(page, 'New', 'Record');
     await expect(status(page)).toContainText('is not available');
@@ -451,6 +451,7 @@ test.describe('at the minimum window size', () => {
   });
 
   test('the record controls stay in the window under the fallback notice', async ({ page }) => {
+    await page.setViewportSize({ width: 620, height: 380 });
     await open(page, { library: '30', inputDevice: 'Gone Mic' });
     await press(page, 'New', 'Record');
     await expect(status(page)).toContainText('Gone Mic is not available');

@@ -24,8 +24,8 @@ test('a long transcript scrolls inside its box and the controls stay put', async
 // With the library drawer open (the default) at the minimum window size, the
 // recorder takes the rest of the width: its controls wrap and the transcript
 // shrinks, and neither way does the window scroll.
-test('at the minimum size with the drawer open the controls stay in view and nothing scrolls the window', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 380 });
+test('at the minimum wide size with the drawer open the controls stay in view and nothing scrolls the window', async ({ page }) => {
+  await page.setViewportSize({ width: 620, height: 380 });
   await open(page, { library: '30', long: '1' });
   await expect(page.getByRole('navigation', { name: 'Recordings' })).toBeVisible();
   await press(page, 'New', 'Record', 'Pause', 'Resume', 'Done');
@@ -41,7 +41,7 @@ test('at the minimum size with the drawer open the controls stay in view and not
 });
 
 test('Copy sits inside the box, clear of the text, and stays put while the text scrolls', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 380 });
+  await page.setViewportSize({ width: 620, height: 380 });
   await open(page, { long: '1' });
   await press(page, 'New', 'Record', 'Pause', 'Resume', 'Pause', 'Resume', 'Done');
   const transcript = page.getByRole('textbox', { name: 'Transcript' });
@@ -67,7 +67,7 @@ test('Copy sits inside the box, clear of the text, and stays put while the text 
 });
 
 test('every control in Settings is reachable inside the modal scroll body at a constrained height', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 260 });
+  await page.setViewportSize({ width: 620, height: 260 });
   await open(page);
   await button(page, 'Settings').click();
   const body = page.locator('#settings .settings-body');
@@ -84,7 +84,7 @@ test('every control in Settings is reachable inside the modal scroll body at a c
 });
 
 test('every speech model card is reachable inside the constrained Settings scroll body', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 260 });
+  await page.setViewportSize({ width: 620, height: 260 });
   await open(page);
   await button(page, 'Settings').click();
   const body = page.locator('#settings .settings-body');

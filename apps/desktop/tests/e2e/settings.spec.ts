@@ -532,13 +532,13 @@ test('the modal is centred in the window', async ({ page }) => {
   expect(Math.abs((box?.y ?? 0) + (box?.height ?? 0) / 2 - 320)).toBeLessThanOrEqual(1);
 });
 
-test('the whole modal shows in the narrowest window', async ({ page }) => {
-  await page.setViewportSize({ width: 520, height: 380 });
+test('the whole modal shows in the narrowest wide window', async ({ page }) => {
+  await page.setViewportSize({ width: 620, height: 380 });
   await openSettings(page);
   const box = await modal(page).boundingBox();
-  expect(box?.width).toBe(488);
+  expect(box?.width).toBe(520);
   expect(box?.x).toBeGreaterThanOrEqual(0);
-  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(520);
+  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(620);
   expect(box?.y).toBeGreaterThanOrEqual(0);
   expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual(380);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);

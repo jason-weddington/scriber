@@ -4968,3 +4968,462 @@ test('App retires pending speech selection on rejected or stale dictation_state 
     await server.close();
   }
 });
+
+// ---- One-handed iPhone mobile layout (393 × 852) in built-web ----------------
+
+const PHONE_VIEWPORT = { width: 393, height: 852 };
+
+async function phoneDockButtons(page: Page): Promise<Array<{ label: string; disabled: boolean; primary: boolean }>> {
+  return page.locator('.dock-main button').evaluateAll((els) =>
+    els.map((el) => {
+      const btn = el as HTMLButtonElement;
+      return {
+        label: btn.textContent.trim(),
+        disabled: btn.disabled,
+        primary: btn.classList.contains('primary'),
+      };
+    }),
+  );
+}
+
+test('phone web recovery flow (pre-hello and post-auth 4401 with retained snapshot and selected entry), Connect sheet geometry, Settings handoff, and dock Try again', async ({
+  page,
+}) => {
+  await page.setViewportSize(PHONE_VIEWPORT);
+  const SECRET_1 = 'SENTINEL-PHONE-SECRET-999';
+  const SECRET_2 = 'SENTINEL-ROTATED-777';
+  const WRONG_SECRET = 'WRONG-SYNTHETIC-TOKEN';
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    token: SECRET_1,
+    helloMode: 'close_before_hello',
+    initialLibrary: [{ entry: SHAPES.libraryEntry, transcript: 'Phone web library transcript.' }],
+  });
+
+  try {
+    await attachWebTestHook(page, { helloMs: 1500, reconnectMs: 5_000, rpcMs: 500 });
+    await openWeb(page, server.url);
+
+    // 1. Pre-hello failure opens Connect bottom sheet automatically.
+    const connectDialog = page.getByRole('dialog', { name: 'Connect' });
+    await expect(connectDialog).toBeVisible();
+    await expect(connectDialog.getByRole('alert')).toHaveText('Could not connect to the Scriber server.');
+    await expect
+      .poll(async () =>
+        (await readObservations(page)).some(
+          (o) =>
+            o.category === 'connect' &&
+            o.trigger === 'initial_failure' &&
+            o.priorAuth === false &&
+            o.failureCode === 'closed_before_hello' &&
+            o.outcome === 'ok',
+        ),
+      )
+      .toBe(true);
+
+    // Verify Connect phone sheet geometry.
+    const sheetBox = await connectDialog.boundingBox();
+    expect(sheetBox).not.toBeNull();
+    if (sheetBox === null) throw new Error('missing connect sheet box');
+    expect(sheetBox.x).toBe(0);
+    expect(sheetBox.width).toBe(PHONE_VIEWPORT.width);
+    expect(Math.round(sheetBox.y + sheetBox.height)).toBe(PHONE_VIEWPORT.height);
+    await expect(connectDialog).toHaveCSS('border-top-left-radius', '10px');
+    await expect(connectDialog).toHaveCSS('border-top-right-radius', '10px');
+
+    const closeBtn = connectDialog.getByRole('button', { name: 'Close', exact: true });
+    const closeBox = await closeBtn.boundingBox();
+    expect(closeBox?.width ?? 0).toBeGreaterThanOrEqual(44);
+    expect(closeBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+    const urlInput = connectDialog.getByLabel('Server URL');
+    const tokenInput = connectDialog.getByLabel('Shared token');
+    for (const field of [urlInput, tokenInput]) {
+      await expect(field).toHaveCSS('font-size', '16px');
+      expect((await field.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(48);
+    }
+
+    const cancelBtn = connectDialog.getByRole('button', { name: 'Cancel', exact: true });
+    const retryBtn = connectDialog.getByRole('button', { name: 'Try again', exact: true });
+    const submitBtn = connectDialog.getByRole('button', { name: 'Connect', exact: true });
+    const [cancelBox, retryBox, submitBox] = await Promise.all([
+      cancelBtn.boundingBox(),
+      retryBtn.boundingBox(),
+      submitBtn.boundingBox(),
+    ]);
+    expect(cancelBox).not.toBeNull();
+    expect(retryBox).not.toBeNull();
+    expect(submitBox).not.toBeNull();
+    if (cancelBox === null || retryBox === null || submitBox === null) throw new Error('missing connect button boxes');
+    expect(cancelBox.height).toBeGreaterThanOrEqual(44);
+    expect(retryBox.height).toBeGreaterThanOrEqual(44);
+    expect(submitBox.height).toBeGreaterThanOrEqual(56);
+    expect(submitBox.width).toBeGreaterThanOrEqual(PHONE_VIEWPORT.width - 40);
+    // Stacked with Connect submit last at the bottom.
+    expect(cancelBox.y).toBeLessThan(retryBox.y);
+    expect(retryBox.y).toBeLessThan(submitBox.y);
+
+    // Short-height reachability at 393 × 240.
+    await page.setViewportSize({ width: 393, height: 240 });
+    const shortBox = await connectDialog.boundingBox();
+    expect(shortBox?.y ?? -1).toBeGreaterThanOrEqual(0);
+    expect((shortBox?.y ?? 0) + (shortBox?.height ?? 0)).toBeLessThanOrEqual(240);
+    for (const loc of [urlInput, tokenInput, cancelBtn, retryBtn, submitBtn]) {
+      await loc.scrollIntoViewIfNeeded();
+      await expect(loc).toBeInViewport();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    await page.setViewportSize(PHONE_VIEWPORT);
+
+    // 2. Cancelling recovery Connect restores focus to dock Connect, shows alert and exact dock pair.
+    await page.keyboard.press('Escape');
+    await expect(connectDialog).toBeHidden();
+    await expect(page.getByRole('main').getByRole('alert')).toHaveText('Could not connect to the Scriber server.');
+    expect(await phoneDockButtons(page)).toEqual([
+      { label: 'Connect', disabled: false, primary: true },
+      { label: 'Try again', disabled: false, primary: false },
+    ]);
+    await expect(page.locator('.dock-discard')).toBeHidden();
+    await expect(page.locator('.dock-main').getByRole('button', { name: 'Connect', exact: true })).toBeFocused();
+
+    // 3. Wrong synthetic credentials show editable alert; valid credentials dismiss Connect and focus dock primary New.
+    server.setHelloMode('ok');
+    await page.locator('.dock-main').getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectDialog).toBeVisible();
+    await tokenInput.fill(WRONG_SECRET);
+    await submitBtn.click();
+    await expect(connectDialog.getByRole('alert')).toHaveText('Authentication refused.');
+    await expect(tokenInput).toBeEditable();
+    expect(server.log.some((e) => e.kind === 'hello' && !e.authMatch)).toBe(true);
+
+    await tokenInput.fill(SECRET_1);
+    await submitBtn.click();
+    await expect(connectDialog).toBeHidden();
+    await expect(status(page)).toHaveText('Tap New to start a dictation.');
+    expect(server.log.some((e) => e.kind === 'hello' && e.authMatch)).toBe(true);
+    const dockNew = page.locator('.dock-main').getByRole('button', { name: 'New', exact: true });
+    await expect(dockNew).toBeEnabled();
+    await expect(dockNew).toBeFocused();
+
+    // 4. Settings-origin Connect: both cancel and valid submit reopen Settings with its Connect row focused.
+    const dockGear = page.locator('.dock').getByRole('button', { name: 'Settings', exact: true });
+    const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
+    await dockGear.click();
+    await expect(settingsDialog).toBeVisible();
+    const settingsConnect = settingsDialog.getByRole('button', { name: 'Connect', exact: true });
+    await settingsConnect.scrollIntoViewIfNeeded();
+    await settingsConnect.click();
+    await expect(settingsDialog).toBeHidden();
+    await expect(connectDialog).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(connectDialog).toBeHidden();
+    await expect(settingsDialog).toBeVisible();
+    await expect(settingsConnect).toBeFocused();
+
+    await settingsConnect.click();
+    await expect(connectDialog).toBeVisible();
+    await tokenInput.fill(SECRET_1);
+    await submitBtn.click();
+    await expect(connectDialog).toBeHidden();
+    await expect(settingsDialog).toBeVisible();
+    await expect(settingsConnect).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(settingsDialog).toBeHidden();
+    await expect(dockGear).toBeFocused();
+
+    // 5. Post-auth 4401 with retained idle snapshot -> recovery alert, exact dock pair, and explicit dock Try again.
+    server.setToken(SECRET_2);
+    server.disconnectAll(4401, 'rotated');
+    await expect(connectDialog).toBeVisible();
+    await expect(connectDialog.getByRole('alert')).toHaveText('Authentication refused.');
+    await expect
+      .poll(async () =>
+        (await readObservations(page)).some(
+          (o) =>
+            o.category === 'connect' &&
+            o.trigger === 'post_auth_4401' &&
+            o.priorAuth === true &&
+            o.failureCode === 'auth_4401' &&
+            o.outcome === 'ok',
+        ),
+      )
+      .toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(connectDialog).toBeHidden();
+    await expect(page.getByRole('main').getByRole('alert')).toHaveText('Authentication refused.');
+    expect(await phoneDockButtons(page)).toEqual([
+      { label: 'Connect', disabled: false, primary: true },
+      { label: 'Try again', disabled: false, primary: false },
+    ]);
+    await expect(page.locator('.dock-discard')).toBeHidden();
+    await expect(page.locator('.dock-main').getByRole('button', { name: 'Connect', exact: true })).toBeFocused();
+
+    // Explicit dock Try again yields fresh authenticated attempt and enabled New with Tap status.
+    const authedHellosBefore = server.log.filter((e) => e.kind === 'hello' && e.authMatch).length;
+    server.setToken(SECRET_1);
+    await page.locator('.dock-main').getByRole('button', { name: 'Try again', exact: true }).click();
+    await expect
+      .poll(() => server.log.filter((e) => e.kind === 'hello' && e.authMatch).length)
+      .toBeGreaterThan(authedHellosBefore);
+    await expect(status(page)).toHaveText('Tap New to start a dictation.');
+    await expect(dockNew).toBeEnabled();
+
+    // 6. Post-auth 4401 while viewing a selected library entry still shows recovery alert & exact dock pair.
+    await button(page, 'Library').click();
+    await page.locator('#library li button').first().click();
+    await expect(page.locator('#entry-transcript')).toHaveValue('Phone web library transcript.');
+    server.setToken(SECRET_2);
+    server.disconnectAll(4401, 'rotated on entry');
+    await expect(connectDialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(connectDialog).toBeHidden();
+    await expect(page.getByRole('main').getByRole('alert')).toHaveText('Authentication refused.');
+    expect(await phoneDockButtons(page)).toEqual([
+      { label: 'Connect', disabled: false, primary: true },
+      { label: 'Try again', disabled: false, primary: false },
+    ]);
+    await expect(page.locator('.dock-discard')).toBeHidden();
+
+    // Sentinel leak check across all client observations.
+    const serializedObs = JSON.stringify(await readObservations(page));
+    expect(serializedObs).not.toContain(SECRET_1);
+    expect(serializedObs).not.toContain(SECRET_2);
+    expect(serializedObs).not.toContain(WRONG_SECRET);
+  } finally {
+    await server.close();
+  }
+});
+
+test('phone dock preserves browser gesture contract for microphone capture and clipboard rejection then success', async ({
+  page,
+}) => {
+  await page.setViewportSize(PHONE_VIEWPORT);
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    csp: DEFAULT_WEB_CSP,
+  });
+
+  try {
+    await page.addInitScript(() => {
+      interface GumProbe {
+        inGesture: boolean;
+        constraints: MediaStreamConstraints;
+      }
+      const w = window as unknown as { __phoneGum: GumProbe[]; __phoneInGesture: boolean };
+      w.__phoneGum = [];
+      w.__phoneInGesture = false;
+      window.addEventListener(
+        'click',
+        () => {
+          w.__phoneInGesture = true;
+          setTimeout(() => {
+            w.__phoneInGesture = false;
+          }, 0);
+        },
+        true,
+      );
+      window.addEventListener('load', () => {
+        window.addEventListener(
+          'click',
+          () => {
+            w.__phoneInGesture = false;
+          },
+          false,
+        );
+      });
+      const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = (constraints?: MediaStreamConstraints) => {
+        w.__phoneGum.push({ inGesture: w.__phoneInGesture, constraints: constraints ?? {} });
+        return orig(constraints);
+      };
+    });
+    await attachWebTestHook(page, { reconnectMs: 100 });
+    await installClipboardHarness(page, 'late_reject', 'phone denied');
+    await openWeb(page, server.url);
+
+    await expect(status(page)).toHaveText('Tap New to start a dictation.');
+    await press(page, 'New');
+    await expect(status(page)).toHaveText('Tap Record and start talking.');
+    await expect(page.locator('.mic-indicator')).toContainText('Browser microphone');
+
+    // Record from phone dock starts getUserMedia synchronously inside the click gesture and streams real PCM16 frames.
+    await press(page, 'Record');
+    await expect(status(page)).toHaveText('Recording. Pause to think, Done when you have said it all.');
+    await expect.poll(() => server.getAudioStats().acceptedFrames, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
+    expect(server.getAudioStats().frameByteLengths[0]).toBe(8_000);
+
+    // Pause then Resume from phone dock also starts getUserMedia synchronously inside the click gesture.
+    await press(page, 'Pause');
+    await expect(status(page)).toContainText('Paused');
+    const framesBeforeResume = server.getAudioStats().acceptedFrames;
+    await press(page, 'Resume');
+    await expect.poll(() => server.getAudioStats().acceptedFrames, { timeout: 5_000 }).toBeGreaterThan(framesBeforeResume);
+
+    const gumCalls = await page.evaluate(
+      () => (window as unknown as { __phoneGum: Array<{ inGesture: boolean; constraints: MediaStreamConstraints }> }).__phoneGum,
+    );
+    expect(gumCalls).toHaveLength(2);
+    for (const call of gumCalls) {
+      expect(call.inGesture).toBe(true);
+      expect(call.constraints).toEqual({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+    }
+
+    // Done auto-copy starts inside gesture, rejects with late_reject -> status prompts Copy fallback.
+    await press(page, 'Done');
+    await expect(status(page)).toHaveText('Could not copy to the clipboard: phone denied. Use Copy to try again.');
+
+    // Edit draft and tap dock Copy while clipboard still rejects -> no copy RPC sent.
+    const edited = 'Phone edited transcript.';
+    await page.locator('#transcript').fill(edited);
+    const copyRpcsBefore = server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length;
+    await press(page, 'Copy');
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __clipHarness?: { records: Array<{ outcome: string }> };
+              }
+            ).__clipHarness?.records.at(1)?.outcome ?? null,
+        ),
+      )
+      .toBe('rejected');
+    await expect(status(page)).toHaveText('Could not copy to the clipboard: phone denied. Use Copy to try again.');
+    expect(
+      server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length,
+    ).toBe(copyRpcsBefore);
+
+    // Switch clipboard harness to resolve -> tap dock Copy succeeds inside gesture with edited text and check icon.
+    await page.evaluate(() => {
+      const w = window as unknown as { __clipHarness?: { mode: string } };
+      if (w.__clipHarness !== undefined) w.__clipHarness.mode = 'resolve';
+    });
+    await press(page, 'Copy');
+    await expect(status(page)).toHaveText('Copied to the clipboard. Learned: EditedTerm.');
+    await expect(page.locator('.dock-main button.copied svg[data-icon="check"]')).toBeVisible();
+    await expect
+      .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length)
+      .toBe(copyRpcsBefore + 1);
+
+    const clipRecords = await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __clipHarness?: {
+              records: Array<{ inGesture: boolean; text: string | null; outcome: string }>;
+            };
+          }
+        ).__clipHarness?.records ?? [],
+    );
+    expect(clipRecords.length).toBeGreaterThanOrEqual(3);
+    for (const rec of clipRecords) expect(rec.inGesture).toBe(true);
+    expect(clipRecords.at(-1)).toMatchObject({ inGesture: true, text: edited, outcome: 'resolved' });
+    const obs = await readObservations(page);
+    expect(obs.some((o) => o.category === 'clipboard' && o.outcome === 'ok')).toBe(true);
+  } finally {
+    await server.close();
+  }
+});
+
+test('phone standalone launch keeps 16 px band inset and independent dock Library without settings writes', async ({
+  page,
+}) => {
+  await page.setViewportSize(PHONE_VIEWPORT);
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    initialLibrary: [{ entry: SHAPES.libraryEntry, transcript: 'Phone standalone transcript.' }],
+  });
+
+  try {
+    await emulateLaunchEnvironment(page, {
+      displayModeStandalone: true,
+      navigatorStandalone: true,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    await openWeb(page, server.url);
+    await expect(status(page)).toHaveText('Tap New to start a dictation.');
+
+    const band = page.locator('.band');
+    await expect(band).toHaveCSS('padding-left', '16px');
+    await expect(band).toHaveCSS('padding-right', '16px');
+    await expect(band.getByRole('button')).toHaveCount(0);
+
+    const dockLib = page.locator('.dock').getByRole('button', { name: 'Library', exact: true });
+    await expect(dockLib).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#library')).toBeHidden();
+    await expectNoAxeViolations(page);
+
+    const settingsWritesBefore = server.log.filter((e) => e.kind === 'rpc' && e.call === 'settings_set').length;
+    await dockLib.click();
+    await expect(dockLib).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('#library')).toBeVisible();
+    await expectNoAxeViolations(page);
+
+    await dockLib.click();
+    await expect(dockLib).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#library')).toBeHidden();
+    expect(server.log.filter((e) => e.kind === 'rpc' && e.call === 'settings_set').length).toBe(settingsWritesBefore);
+  } finally {
+    await server.close();
+  }
+});
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  test.describe(`phone built-web axe (${colorScheme})`, () => {
+    test.use({ colorScheme, viewport: PHONE_VIEWPORT });
+
+    test('passes axe in web microphone ready, startup recovery, Connect sheet, and retained-snapshot recovery', async ({
+      page,
+    }) => {
+      const server = await startStandInServer({
+        distDir: testDistDir,
+        token: 'AXE-PHONE-TOKEN',
+        helloMode: 'close_before_hello',
+      });
+      try {
+        await attachWebTestHook(page, { helloMs: 1500, reconnectMs: 5_000, rpcMs: 500 });
+        await openWeb(page, server.url);
+
+        // Connect phone sheet open after startup failure.
+        const connectDialog = page.getByRole('dialog', { name: 'Connect' });
+        await expect(connectDialog).toBeVisible();
+        await expectNoAxeViolations(page);
+
+        // Startup recovery (Connect dismissed).
+        await page.keyboard.press('Escape');
+        await expect(connectDialog).toBeHidden();
+        await expect(page.getByRole('main').getByRole('alert')).toHaveText('Could not connect to the Scriber server.');
+        await expectNoAxeViolations(page);
+
+        // Authenticate and enter ready state (web microphone indicator).
+        server.setHelloMode('ok');
+        await page.locator('.dock-main').getByRole('button', { name: 'Connect', exact: true }).click();
+        await connectDialog.getByLabel('Shared token').fill('AXE-PHONE-TOKEN');
+        await connectDialog.getByRole('button', { name: 'Connect', exact: true }).click();
+        await expect(connectDialog).toBeHidden();
+        await press(page, 'New');
+        await expect(page.locator('.mic-indicator')).toContainText('Browser microphone');
+        await expectNoAxeViolations(page);
+
+        // Retained-snapshot post-auth 4401 recovery (Connect dismissed).
+        server.setToken('AXE-ROTATED-TOKEN');
+        server.disconnectAll(4401, 'rotated');
+        await expect(connectDialog).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(connectDialog).toBeHidden();
+        await expect(page.getByRole('main').getByRole('alert')).toHaveText('Authentication refused.');
+        await expectNoAxeViolations(page);
+      } finally {
+        await server.close();
+      }
+    });
+  });
+}
