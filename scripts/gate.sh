@@ -105,9 +105,18 @@ step doctests cargo test --doc --workspace --locked
 # server production source, with zero survivors required. The copies cargo-mutants
 # builds live under target/.
 # Six jobs build and test six copies at once; one job left most of an 18-core Mac idle for over an hour.
+# Reset target/mutants-tmp before each run and disable incremental builds and
+# dev/test debuginfo for cargo-mutants so per-worker target directories do not
+# accumulate unpacked .rcgu.o objects on macOS.
 if [ "$mode" = release ]; then
+  rm -rf target/mutants-tmp
   mkdir -p target/mutants-tmp
-  step mutants env TMPDIR="$PWD/target/mutants-tmp" cargo mutants --no-shuffle --jobs 6
+  step mutants env \
+    TMPDIR="$PWD/target/mutants-tmp" \
+    CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo mutants --no-shuffle --jobs 6
   step mutants-nonempty grep -Eq '"total_mutants": *[1-9]' mutants.out/outcomes.json
 fi
 
