@@ -1627,7 +1627,8 @@ mod tests {
     fn an_accepted_cleanup_is_copied_and_kept_beside_the_raw_text() {
         let w = World::default();
         w.files.set_vocabulary(Some("Claude\n"));
-        let (mut d, job) = to_cleanup(&w, CLAWED);
+        let raw = "Ask Claud to check the board.";
+        let (mut d, job) = to_cleanup(&w, raw);
         let s = cleaned(&w, &mut d, &job, Ok(CLAUDE));
         assert_eq!(s.phase, Phase::Finished, "finished");
         assert_eq!(s.text, CLAUDE, "the cleaned text");
@@ -1645,7 +1646,7 @@ mod tests {
         );
         assert_eq!(
             entry_file(&w, "transcript.raw.txt").as_deref(),
-            Some(CLAWED),
+            Some(raw),
             "the raw text"
         );
         assert_eq!(entry_file(&w, "cleanup.reply.txt"), None, "no reply kept");
@@ -1726,12 +1727,12 @@ mod tests {
     fn shortcuts_are_written_after_a_cleaned_reply_and_the_request_is_raw() {
         let w = World::default();
         w.files.set_vocabulary(Some("Claude\n"));
-        let (mut d, job) = to_cleanup(&w, "Ask Clawed to press command comma.");
+        let (mut d, job) = to_cleanup(&w, "Ask Claud to press command comma.");
         let s = cleaned(&w, &mut d, &job, Ok("Ask Claude to press command comma."));
         assert_eq!(s.text, "Ask Claude to press ⌘,.", "text");
         assert_eq!(
             entry_file(&w, "transcript.raw.txt").as_deref(),
-            Some("Ask Clawed to press command comma."),
+            Some("Ask Claud to press command comma."),
             "Whisper's text"
         );
         assert_eq!(
@@ -2059,6 +2060,45 @@ mod tests {
         assert!(learning_log(&w).is_empty(), "no line");
         assert_eq!(learned_file(&w), None, "no file");
         assert_eq!(s.text, raw, "the raw text");
+    }
+
+    #[test]
+    fn an_ungrounded_glossary_rejection_falls_back_to_raw_without_learning() {
+        let w = World::default();
+        w.files.set_vocabulary(Some("pironman01\n"));
+        let raw = "Press command-backslash to check source pin won't and A-I-J-U.";
+        let reply_transcript = "Press command-backslash to check pironman01 and Aiju.";
+        let reply = format!(
+            r#"{{"replacements":[],"learned":["Aiju"],"transcript":"{reply_transcript}"}}"#
+        );
+        let expected_final = "Press ⌘\\ to check source pin won't and A-I-J-U.";
+        let (mut d, job) = to_cleanup(&w, raw);
+        let s = cleaned(&w, &mut d, &job, Ok(&reply));
+        assert_eq!(s.phase, Phase::Finished, "finished");
+        assert!(!s.post_processing, "post-processing cleared");
+        assert_eq!(
+            s.text, expected_final,
+            "raw ASR fallback runs through finish transformations"
+        );
+        assert_eq!(s.raw_text.as_deref(), Some(raw), "raw text preserved");
+        assert_eq!(
+            *w.clipboard.writes.borrow(),
+            [expected_final],
+            "final text copied to clipboard"
+        );
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("rejected-new-words")),
+            "archived rejection label"
+        );
+        assert_eq!(
+            entry_file(&w, "cleanup.reply.txt").as_deref(),
+            Some(reply_transcript),
+            "rejected reply archived"
+        );
+        assert!(s.learned.is_empty(), "snapshot learned stays empty");
+        assert!(learning_log(&w).is_empty(), "no learning log events");
+        assert_eq!(learned_file(&w), None, "learned storage untouched");
     }
 
     #[test]
@@ -2508,7 +2548,7 @@ mod tests {
     fn a_raw_text_that_cannot_be_kept_fails_the_archive() {
         let w = World::default();
         w.files.set_vocabulary(Some("Claude"));
-        let (mut d, job) = to_cleanup(&w, CLAWED);
+        let (mut d, job) = to_cleanup(&w, "Ask Claud to check the board.");
         *w.files.fail_write_suffix.borrow_mut() = Some("transcript.raw.txt".to_string());
         let s = cleaned(&w, &mut d, &job, Ok(CLAUDE));
         assert_eq!(s.phase, Phase::Finished, "finished");

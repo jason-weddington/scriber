@@ -892,8 +892,8 @@ mod tests {
     fn an_accepted_cleanup_is_the_transcript() {
         let dir = TempDir::new().unwrap();
         write(&dir, "settings.json", br#"{"cleanup":true}"#);
-        write(&dir, "vocabulary.txt", b"Zed\n");
-        let fakes = cleaning(Ok("Zed world"));
+        write(&dir, "vocabulary.txt", b"Hello\n");
+        let fakes = cleaning(Ok("Hello world"));
         let clipboard = RecordingClipboard::default();
         let (engine, _rx) = fakes.open(EngineConfig {
             clipboard: Some(Arc::new(clipboard.clone())),
@@ -902,10 +902,10 @@ mod tests {
         let _recording = engine.record().unwrap();
         assert_eq!(
             engine.stop_and_wait(PATIENCE).unwrap(),
-            "Zed world",
+            "Hello world",
             "cleaned"
         );
-        assert_eq!(*clipboard.writes.lock().unwrap(), ["Zed world"], "copied");
+        assert_eq!(*clipboard.writes.lock().unwrap(), ["Hello world"], "copied");
         assert_eq!(fakes.cleaner.calls.load(Ordering::SeqCst), 1, "asked once");
         assert_eq!(
             std::fs::read_to_string(
@@ -1228,8 +1228,8 @@ mod tests {
             let stub = CloudStub::start(vec![], None);
             let dir = TempDir::new().unwrap();
             write(&dir, "settings.json", br#"{"cleanup":true}"#);
-            write(&dir, "vocabulary.txt", b"Zed\n");
-            let fakes = cleaning(Ok("Zed world"));
+            write(&dir, "vocabulary.txt", b"Hello\n");
+            let fakes = cleaning(Ok("Hello world"));
             let (engine, _rx) = fakes.open(EngineConfig {
                 ollama_cloud: Some(OllamaCloudConfig {
                     url: stub.url.clone(),
@@ -1240,7 +1240,7 @@ mod tests {
             let _recording = engine.record().unwrap();
             assert_eq!(
                 engine.stop_and_wait(PATIENCE).unwrap(),
-                "Zed world",
+                "Hello world",
                 "local cleaned"
             );
             assert_eq!(
@@ -1254,10 +1254,10 @@ mod tests {
 
         // 2. Empty stored cleanup_model with cloud summary_model default routes to cloud.
         {
-            let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed world"}"#)], None);
+            let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Hello world"}"#)], None);
             let dir = TempDir::new().unwrap();
             write(&dir, "settings.json", br#"{"cleanup":true}"#);
-            write(&dir, "vocabulary.txt", b"Zed\n");
+            write(&dir, "vocabulary.txt", b"Hello\n");
             let fakes = cleaning(Ok("should not run"));
             let (engine, _rx) = fakes.open(EngineConfig {
                 summary_model: format!("{OLLAMA_CLOUD_PREFIX}gemma4:31b"),
@@ -1270,7 +1270,7 @@ mod tests {
             let _recording = engine.record().unwrap();
             assert_eq!(
                 engine.stop_and_wait(PATIENCE).unwrap(),
-                "Zed world",
+                "Hello world",
                 "cloud default cleaned"
             );
             assert_eq!(
@@ -1291,14 +1291,14 @@ mod tests {
     #[test]
     fn cleanup_routing_uses_provider_saved_before_cleanup_job_runs() {
         const KEY: &str = "synthetic-switch-cloud-key";
-        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed world"}"#)], None);
+        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Hello world"}"#)], None);
         let dir = TempDir::new().unwrap();
         write(
             &dir,
             "settings.json",
             br#"{"cleanup":true,"cleanup_model":"local:1"}"#,
         );
-        write(&dir, "vocabulary.txt", b"Zed\n");
+        write(&dir, "vocabulary.txt", b"Hello\n");
         let (transcriber, decode_gate) = FakeTranscriber::default().gated();
         let (transcriber, decode_entered) = transcriber.entering();
         let fakes = Fakes {
@@ -1325,7 +1325,7 @@ mod tests {
         decode_gate.send(()).unwrap();
         assert_eq!(
             engine.wait(PATIENCE).unwrap(),
-            "Zed world",
+            "Hello world",
             "routed to newly saved cloud provider"
         );
         assert_eq!(
@@ -1507,8 +1507,8 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let stub = CloudStub::start(
             vec![
-                chat_reply(r#"{"transcript":"Zed first"}"#),
-                chat_reply(r#"{"transcript":"Zed second"}"#),
+                chat_reply(r#"{"transcript":"Hello first"}"#),
+                chat_reply(r#"{"transcript":"Hello second"}"#),
             ],
             Some((entered_tx, release_rx)),
         );
@@ -1518,7 +1518,7 @@ mod tests {
             "settings.json",
             br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
         );
-        write(&dir, "vocabulary.txt", b"Zed\n");
+        write(&dir, "vocabulary.txt", b"Hello\n");
         let fakes = Fakes::with(FakeTranscriber::answering(&[
             Ok("hello first"),
             Ok("hello second"),
@@ -1547,14 +1547,14 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(
             engine.wait(PATIENCE).unwrap(),
-            "Zed first",
+            "Hello first",
             "first request finishes"
         );
 
         let _rec2 = engine.record().unwrap();
         assert_eq!(
             engine.stop_and_wait(PATIENCE).unwrap(),
-            "Zed second",
+            "Hello second",
             "second request finishes"
         );
 
@@ -1578,13 +1578,13 @@ mod tests {
     fn set_ollama_cloud_key_completes_inside_state_callback() {
         const KEY_CB: &str = "synthetic-callback-key";
         let dir = TempDir::new().unwrap();
-        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Zed callback"}"#)], None);
+        let stub = CloudStub::start(vec![chat_reply(r#"{"transcript":"Hello callback"}"#)], None);
         write(
             &dir,
             "settings.json",
             br#"{"cleanup":true,"cleanup_model":"ollama-cloud:gemma4:31b"}"#,
         );
-        write(&dir, "vocabulary.txt", b"Zed\n");
+        write(&dir, "vocabulary.txt", b"Hello\n");
         let slot: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
         let callback_ran = Arc::new(AtomicBool::new(false));
         let slot_cb = Arc::clone(&slot);
@@ -1642,7 +1642,7 @@ mod tests {
         );
         assert_eq!(
             engine.stop_and_wait(PATIENCE).unwrap(),
-            "Zed callback",
+            "Hello callback",
             "key set inside Event::State used for cleanup"
         );
         let auth_cb = format!("Bearer {KEY_CB}");
@@ -3412,11 +3412,11 @@ mod tests {
     fn dictation_never_waits_for_a_warm() {
         let dir = TempDir::new().unwrap();
         cleanup_on(&dir, "a:1");
-        write(&dir, "vocabulary.txt", b"Zed\n");
+        write(&dir, "vocabulary.txt", b"Hello\n");
         let (warmer, _gate) = FakeWarmer::default().gated_warm();
         let fakes = Fakes {
             warmer,
-            ..cleaning(Ok("Zed world"))
+            ..cleaning(Ok("Hello world"))
         };
         let (engine, _rx) = fakes.open(EngineConfig {
             keep_warm_every: TICK,
@@ -3426,7 +3426,7 @@ mod tests {
         let _recording = engine.record().unwrap();
         assert_eq!(
             engine.stop_and_wait(PATIENCE),
-            Ok("Zed world".to_string()),
+            Ok("Hello world".to_string()),
             "cleaned while the warm is blocked"
         );
         let _report = engine.shutdown();
@@ -5801,8 +5801,8 @@ mod tests {
     fn a_panicking_cleaner_falls_back_to_raw_transcript_and_allows_another_recording() {
         let dir = TempDir::new().unwrap();
         write(&dir, "settings.json", br#"{"cleanup":true}"#);
-        write(&dir, "vocabulary.txt", b"Zed\n");
-        let fakes = cleaning(Ok("Zed world"));
+        write(&dir, "vocabulary.txt", b"Hello\n");
+        let fakes = cleaning(Ok("Hello world"));
         fakes.cleaner.panic_on_clean.store(true, Ordering::SeqCst);
         let (engine, _rx) = fakes.open(library_config(&dir));
 
@@ -5831,7 +5831,7 @@ mod tests {
         let _rec2 = engine.record().unwrap();
         let second = engine.stop_and_wait(PATIENCE).unwrap();
         assert_eq!(
-            second, "Zed world",
+            second, "Hello world",
             "second recording completes normally on the same engine"
         );
         assert_eq!(

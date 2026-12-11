@@ -158,10 +158,568 @@ mod tests {
             ("the deploy moves to Wednesday", "Deploy is Wednesday"),
             ("two", "2"),
             ("", "x"),
+            ("", "alice@example.com"),
         ] {
             let reply = reply_with(vec![replacement(from_to.0, from_to.1)], raw);
             assert_eq!(filter(raw, &reply, &[]), reply, "{from_to:?}");
         }
+    }
+
+    #[test]
+    fn filter_normalizes_spoken_digits_and_checks_distance_thresholds() {
+        for (from, to) in [
+            ("zero", "0"),
+            ("oh", "0"),
+            ("one", "1"),
+            ("two", "2"),
+            ("three", "3"),
+            ("four", "4"),
+            ("five", "5"),
+            ("six", "6"),
+            ("seven", "7"),
+            ("eight", "8"),
+            ("nine", "9"),
+            ("9.43 a.m.", "9:43 a.m."),
+            ("pironman zero one", "pironman01"),
+            ("pironman oh one", "pironman01"),
+            ("n five pro", "n5-pro"),
+            ("r seven server", "r7-server"),
+            // Exact 2/5 boundary (inclusive): equal length and asymmetric lengths.
+            ("ab123", "ab199"),
+            ("123", "12345"),
+            ("12345", "123"),
+        ] {
+            let raw = format!("Check {from} now.");
+            let reply = reply_with(vec![replacement(from, to)], &format!("Check {to} now."));
+            assert_eq!(
+                filter(&raw, &reply, &[]),
+                reply,
+                "valid numeric/threshold replacement {from:?} -> {to:?} is kept"
+            );
+        }
+
+        for (from, to) in [
+            ("two", "3"),
+            ("ab123", "ab999"),
+            ("source pin won't", "pironman01"),
+            ("new projects", "n5-pro"),
+            ("land from", "n5-pro"),
+        ] {
+            let raw = format!("Check {from} now.");
+            let reply = reply_with(vec![replacement(from, to)], &format!("Check {to} now."));
+            assert_eq!(
+                filter(&raw, &reply, &[]),
+                Reply::new(raw),
+                "distant replacement {from:?} -> {to:?} is reverted"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_reverts_all_boundary_safe_occurrences_from_a_single_record() {
+        let cases = [
+            (
+                "OpenCode -> Codex x6 with edges and punctuation",
+                "OpenCode, OpenCode! (OpenCode) OpenCode's OpenCode? OpenCode",
+                replacement("OpenCode", "Codex"),
+                "Codex, Codex! (Codex) Codex's Codex? Codex",
+            ),
+            (
+                "lasso -> Tauri x2",
+                "Use lasso then lasso.",
+                replacement("lasso", "Tauri"),
+                "Use Tauri then Tauri.",
+            ),
+            (
+                "film strip -> PhotoQueue x3",
+                "film strip shows film strip and film strip.",
+                replacement("film strip", "PhotoQueue"),
+                "PhotoQueue shows PhotoQueue and PhotoQueue.",
+            ),
+            (
+                "J -> Cleanr x2 with embedded substrings and Unicode neighbors",
+                "J and Cleanrly and myCleanr and Cleanr\u{03b1} and \u{00e9}Cleanr and \u{201c}J\u{201d}\u{2014}ok.",
+                replacement("J", "Cleanr"),
+                "Cleanr and Cleanrly and myCleanr and Cleanr\u{03b1} and \u{00e9}Cleanr and \u{201c}Cleanr\u{201d}\u{2014}ok.",
+            ),
+        ];
+        for (label, expected, bogus, transcript) in cases {
+            let reply = Reply {
+                replacements: vec![bogus, replacement("Talus", "Talos")],
+                learned: strings(&["Aiju"]),
+                transcript: format!("{transcript} Talos."),
+            };
+            let raw = format!("{expected} Talus.");
+            assert_eq!(
+                filter(&raw, &reply, &[]),
+                Reply {
+                    replacements: vec![replacement("Talus", "Talos")],
+                    learned: strings(&["Aiju"]),
+                    transcript: format!("{expected} Talos."),
+                },
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_reply_rejects_mixed_raw_target_ambiguity_and_keeps_unambiguous_repairs() {
+        let mixed_raw = "Codex works but OpenCode failed";
+        let mixed_reply = reply_with(
+            vec![replacement("OpenCode", "Codex")],
+            "Codex works but Codex failed",
+        );
+        let filtered = filter(mixed_raw, &mixed_reply, &[]);
+        assert_eq!(
+            filtered.transcript, "OpenCode works but OpenCode failed",
+            "filter reverts every boundary-safe occurrence"
+        );
+        assert_eq!(
+            accept(mixed_raw, &filtered.transcript, &[]),
+            Ok("OpenCode works but OpenCode failed".to_string()),
+            "mixed filtered candidate passes standalone accept"
+        );
+        assert_eq!(
+            accept_reply(mixed_raw, &mixed_reply, &[], &[]),
+            Err(Reject::NewWords),
+            "mixed repair with exact-case whole target in raw is rejected"
+        );
+
+        let shifted_raw = "codex works but OpenCode failed";
+        let shifted_reply = reply_with(
+            vec![replacement("OpenCode", "Codex")],
+            "codex works but Codex failed",
+        );
+        assert_eq!(
+            accept_reply(shifted_raw, &shifted_reply, &[], &[]),
+            Err(Reject::NewWords),
+            "mixed repair with case-shifted whole target in raw is rejected"
+        );
+
+        let repeat_raw = "OpenCode works and OpenCode failed";
+        let repeat_reply = reply_with(
+            vec![replacement("OpenCode", "Codex")],
+            "Codex works and Codex failed",
+        );
+        assert_eq!(
+            accept_reply(repeat_raw, &repeat_reply, &[], &[]),
+            Ok((repeat_raw.to_string(), Vec::new())),
+            "repaired non-mixed repeats without whole raw target are accepted"
+        );
+
+        let embedded_raw = "Codexing works and OpenCode failed";
+        let embedded_reply = reply_with(
+            vec![replacement("OpenCode", "Codex")],
+            "Codexing works and Codex failed",
+        );
+        assert_eq!(
+            accept_reply(embedded_raw, &embedded_reply, &[], &[]),
+            Ok((embedded_raw.to_string(), Vec::new())),
+            "raw containing target only as embedded substring is preserved and accepted"
+        );
+
+        let spelled_raw = "I want Claude spelled C-L-A-U-D-E.";
+        let spelled_reply = reply_with(
+            vec![replacement("Claude", "CLAUDE")],
+            "I want CLAUDE spelled C-L-A-U-D-E.",
+        );
+        assert_eq!(
+            accept_reply(spelled_raw, &spelled_reply, &[], &[]),
+            Ok((spelled_raw.to_string(), Vec::new())),
+            "same-key spelled-case reversion is not treated as mixed ambiguity"
+        );
+
+        let unreplaced_raw = "Codex works.";
+        let unreplaced_reply = reply_with(vec![replacement("OpenCode", "Codex")], "codex works.");
+        assert_eq!(
+            accept_reply(unreplaced_raw, &unreplaced_reply, &[], &[]),
+            Ok(("codex works.".to_string(), Vec::new())),
+            "bogus record that replaced nothing in transcript is not ambiguous"
+        );
+    }
+
+    #[test]
+    fn accept_reply_propagates_preexisting_accept_rejections_first() {
+        let glossary = terms(&["pironman01"]);
+        // Triggers both Reject::CutOff in accept and ungrounded glossary introduction.
+        let cut_off = Reply::new("Check pironman01");
+        assert_eq!(
+            accept_reply(
+                "Check source pin won't and finish the release notes today.",
+                &cut_off,
+                &glossary,
+                &[]
+            ),
+            Err(Reject::CutOff),
+            "CutOff takes precedence over glossary grounding"
+        );
+
+        // Triggers both Reject::Fenced in accept and mixed raw-target ambiguity.
+        let fenced = reply_with(
+            vec![replacement("OpenCode", "Codex")],
+            "```\nCodex works but Codex failed\n```",
+        );
+        assert_eq!(
+            accept_reply("Codex works but OpenCode failed", &fenced, &[], &[]),
+            Err(Reject::Fenced),
+            "Fenced takes precedence over mixed-repair ambiguity"
+        );
+    }
+
+    #[test]
+    fn accept_reply_rejects_ungrounded_glossary_introductions_including_partial_anchors() {
+        for (label, raw, reply, glossary) in [
+            (
+                "silent replacement",
+                "Check source pin won't today.",
+                Reply::new("Check pironman01 today."),
+                terms(&["pironman01"]),
+            ),
+            (
+                "silent second-occurrence hijack",
+                "Codex works and OpenCode failed.",
+                Reply::new("Codex works and Codex failed."),
+                terms(&["Codex"]),
+            ),
+            (
+                "long >3-word source reported replacement",
+                "Check the big red fluffy dog today.",
+                reply_with(
+                    vec![replacement("the big red fluffy dog", "pironman01")],
+                    "Check pironman01 today.",
+                ),
+                terms(&["pironman01"]),
+            ),
+            (
+                "pure insertion",
+                "Check the board today.",
+                Reply::new("Check the pironman01 board today."),
+                terms(&["pironman01"]),
+            ),
+            (
+                "partially anchored leading token with unrelated completion",
+                "Ask the agent about stuff today.",
+                Reply::new("Ask the Agent Platform today."),
+                terms(&["Agent Platform"]),
+            ),
+            (
+                "partially anchored leading token with inserted completion",
+                "Ask the agent today.",
+                Reply::new("Ask the Agent Platform today."),
+                terms(&["Agent Platform"]),
+            ),
+            (
+                "partially anchored trailing token with unrelated prefix",
+                "Ask the foo agent today.",
+                Reply::new("Ask the Platform Agent today."),
+                terms(&["Platform Agent"]),
+            ),
+            (
+                "partially anchored middle token in 3-token term",
+                "Ask x beta y today.",
+                Reply::new("Ask Alpha Beta Gamma today."),
+                terms(&["Alpha Beta Gamma"]),
+            ),
+            (
+                "ungrounded email hijack when address is in glossary",
+                "Email jane dot doe at example dot com and bob.",
+                Reply::new("Email jane.doe@example.com and jane.doe@example.com."),
+                terms(&["jane.doe@example.com"]),
+            ),
+            (
+                "ungrounded canonical symbol introduction",
+                "Run git commit unrelated today.",
+                Reply::new("Run git commit --no-verify today."),
+                terms(&["--no-verify"]),
+            ),
+        ] {
+            assert_eq!(
+                accept(raw, &reply.transcript, &glossary),
+                Ok(reply.transcript.clone()),
+                "standalone accept allows {label}"
+            );
+            assert_eq!(
+                accept_reply(raw, &reply, &glossary, &[]),
+                Err(Reject::NewWords),
+                "accept_reply rejects {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_reply_accepts_grounded_glossary_conversions_across_all_channels() {
+        use scriber_core::app_terms::AppTerm;
+
+        // 1. Inline spelling
+        let spelled_raw = "Ask A-I-J-U about the board.";
+        let spelled_reply = Reply::new("Ask Aiju about the board.");
+        assert_eq!(
+            accept_reply(spelled_raw, &spelled_reply, &terms(&["Aiju"]), &[]),
+            Ok(("Ask Aiju about the board.".to_string(), Vec::new())),
+            "inline spelling grounds glossary term"
+        );
+
+        // 2. Grounded email source (including standalone @ preserved by raw byte span)
+        let email_raw = "Email jane.doe @ example dot com today.";
+        let email_reply = Reply::new("Email jane.doe@example.com today.");
+        assert_eq!(
+            accept_reply(
+                email_raw,
+                &email_reply,
+                &terms(&["jane.doe@example.com"]),
+                &[]
+            ),
+            Ok(("Email jane.doe@example.com today.".to_string(), Vec::new())),
+            "grounded email source grounds glossary email"
+        );
+
+        // 3. Explicit app_terms spoken form (standalone and sharing an alignment anchor)
+        let sql_app = [AppTerm {
+            term: "SQL".into(),
+            spoken: Some("sequel".into()),
+        }];
+        assert_eq!(
+            accept_reply(
+                "Run the sequel query.",
+                &Reply::new("Run the SQL query."),
+                &terms(&["SQL"]),
+                &sql_app
+            ),
+            Ok(("Run the SQL query.".to_string(), Vec::new())),
+            "explicit app spoken form grounds glossary term"
+        );
+
+        // 4. Canonical symbol spoken alias
+        assert_eq!(
+            accept_reply(
+                "Run git commit dash dash no verify today.",
+                &Reply::new("Run git commit --no-verify today."),
+                &terms(&["--no-verify"]),
+                &[]
+            ),
+            Ok(("Run git commit --no-verify today.".to_string(), Vec::new())),
+            "canonical symbol spoken alias grounds glossary term"
+        );
+
+        // 5. Contiguous near sub-span of a longer raw run (plain and spoken-digit)
+        assert_eq!(
+            accept_reply(
+                "Ask the, I mean, what I actually meant was Talus to check the board.",
+                &Reply::new("Ask Talos to check the board."),
+                &terms(&["Talos"]),
+                &[]
+            ),
+            Ok(("Ask Talos to check the board.".to_string(), Vec::new())),
+            "contiguous near sub-span of longer raw run grounds glossary term"
+        );
+        assert_eq!(
+            accept_reply(
+                "Check um wait pironman zero one please.",
+                &Reply::new("Check pironman01 please."),
+                &terms(&["pironman01"]),
+                &[]
+            ),
+            Ok(("Check pironman01 please.".to_string(), Vec::new())),
+            "spoken-digit near sub-span of longer raw run grounds glossary term"
+        );
+    }
+
+    #[test]
+    fn accept_reply_grounds_anchored_app_spoken_conversions_and_rejects_blank_spoken() {
+        use scriber_core::app_terms::AppTerm;
+
+        let anchor_app = [
+            AppTerm {
+                term: "Agent Platform".into(),
+                spoken: Some("agent desk".into()),
+            },
+            AppTerm {
+                term: "New Lead".into(),
+                spoken: Some("team lead".into()),
+            },
+            AppTerm {
+                term: "BlankSpoken".into(),
+                spoken: Some(String::new()),
+            },
+        ];
+        assert_eq!(
+            accept_reply(
+                "Ask the agent desk today.",
+                &Reply::new("Ask the Agent Platform today."),
+                &terms(&["Agent Platform"]),
+                &anchor_app
+            ),
+            Ok(("Ask the Agent Platform today.".to_string(), Vec::new())),
+            "app spoken conversion sharing leading anchor is accepted"
+        );
+        assert_eq!(
+            accept_reply(
+                "Ask the team lead today.",
+                &Reply::new("Ask the New Lead today."),
+                &terms(&["New Lead"]),
+                &anchor_app
+            ),
+            Ok(("Ask the New Lead today.".to_string(), Vec::new())),
+            "app spoken conversion sharing trailing anchor is accepted"
+        );
+        assert_eq!(
+            accept_reply(
+                "Ask foo today.",
+                &Reply::new("Ask BlankSpoken today."),
+                &terms(&["BlankSpoken"]),
+                &anchor_app
+            ),
+            Err(Reject::NewWords),
+            "blank spoken form never grounds an unrelated glossary conversion"
+        );
+    }
+
+    #[test]
+    fn accept_reply_applies_whole_normalized_token_matching_boundaries() {
+        let codex = terms(&["", "Codex"]);
+        // Wrappers and ASCII/curly possessives on ungrounded hijacks are still caught.
+        for (label, raw, out) in [
+            (
+                "wrapped hijack",
+                "Ask \"OpenCode\" today.",
+                "Ask \"Codex\" today.",
+            ),
+            (
+                "ASCII possessive hijack",
+                "OpenCode's build failed.",
+                "Codex's build failed.",
+            ),
+            (
+                "curly possessive hijack",
+                "OpenCode\u{2019}s build failed.",
+                "Codex\u{2019}s build failed.",
+            ),
+        ] {
+            assert_eq!(
+                accept_reply(raw, &Reply::new(out), &codex, &[]),
+                Err(Reject::NewWords),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            accept_reply(
+                "Run foo today.",
+                &Reply::new("Run (--no-verify), today."),
+                &terms(&["--no-verify"]),
+                &[]
+            ),
+            Err(Reject::NewWords),
+            "wrapped canonical symbol hijack is rejected"
+        );
+
+        // Unchanged normalized terms (case, wrappers, ASCII/curly possessives) and embedded substrings pass.
+        for (label, raw, out, glossary) in [
+            (
+                "unchanged case-shifted term",
+                "codex works.",
+                "Codex works.",
+                terms(&["Codex"]),
+            ),
+            (
+                "unchanged wrapped term",
+                "Ask (Codex) — today.",
+                "Ask Codex — today.",
+                terms(&["Codex"]),
+            ),
+            (
+                "unchanged wrapped symbol term",
+                "Run (--no-verify), today.",
+                "Run --no-verify today.",
+                terms(&["--no-verify"]),
+            ),
+            (
+                "unchanged ASCII possessive",
+                "Codex's build failed.",
+                "Codex's build failed.",
+                terms(&["Codex"]),
+            ),
+            (
+                "unchanged curly possessive",
+                "Codex\u{2019}s build failed.",
+                "Codex's build failed.",
+                terms(&["Codex"]),
+            ),
+            (
+                "embedded glossary substring Cleanrly",
+                "Ask foo today.",
+                "Ask Cleanrly today.",
+                terms(&["Cleanr"]),
+            ),
+            (
+                "embedded glossary substring Codexing",
+                "Ask foo today.",
+                "Ask Codexing today.",
+                terms(&["Codex"]),
+            ),
+        ] {
+            assert_eq!(
+                accept_reply(raw, &Reply::new(out), &glossary, &[]),
+                Ok((out.to_string(), Vec::new())),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_reply_uses_earliest_raw_anchor_on_repeated_lcs_ties() {
+        let codex = terms(&["Codex"]);
+        // Repeated "the" in raw: earliest raw anchor pairs Codex with ["codeks", "and", "the"] -> accepted;
+        // a later raw anchor would pair Codex with [] -> rejected.
+        assert_eq!(
+            accept_reply(
+                "Check the codeks and the plan.",
+                &Reply::new("Check the Codex plan."),
+                &codex,
+                &[]
+            ),
+            Ok(("Check the Codex plan.".to_string(), Vec::new())),
+            "earliest raw anchor keeps codeks in Codex's local raw span"
+        );
+
+        // Repeated "the" in raw: earliest raw anchor pairs Codex with ["foo"] -> rejected;
+        // a later raw anchor would pair Codex with ["foo", "the", "codeks"] -> accepted.
+        assert_eq!(
+            accept_reply(
+                "Check foo the codeks the today.",
+                &Reply::new("Check Codex the today."),
+                &codex,
+                &[]
+            ),
+            Err(Reject::NewWords),
+            "earliest raw anchor isolates Codex to unrelated raw span"
+        );
+    }
+
+    #[test]
+    fn accept_reply_preserves_self_correction_and_clock_cleanup() {
+        let self_corrected =
+            "Tell the team the deploy moves to Wednesday and the release notes go out Thursday.";
+        let self_reply = reply_with(
+            vec![replacement(
+                "I mean, I mean, what they really meant was, but what I actually meant was",
+                "",
+            )],
+            self_corrected,
+        );
+        assert_eq!(
+            accept_reply(RAW30, &self_reply, &terms(&["deploy", "pironman01"]), &[]),
+            Ok((self_corrected.to_string(), Vec::new())),
+            "self-correction passes through reply pipeline"
+        );
+
+        let clock_raw = "The call is at 9.43 a.m. tomorrow.";
+        let clock_out = "The call is at 9:43 a.m. tomorrow.";
+        let clock_reply = reply_with(vec![replacement("9.43 a.m.", "9:43 a.m.")], clock_out);
+        assert_eq!(
+            accept_reply(clock_raw, &clock_reply, &terms(&["pironman01"]), &[]),
+            Ok((clock_out.to_string(), Vec::new())),
+            "dotted-to-colon clock cleanup passes through reply pipeline"
+        );
     }
 
     #[test]
@@ -2028,7 +2586,7 @@ mod app_tests {
         );
         let budget_raw = "ask the tightbeam lead about the deploy today";
         let budget_reply = Reply::new("ask the alpha beta gamma delta about the deploy today");
-        let budget_app = AppTerm {
+        let ungrounded_app = AppTerm {
             term: "alpha beta gamma delta".into(),
             spoken: None,
         };
@@ -2037,18 +2595,47 @@ mod app_tests {
                 budget_raw,
                 &budget_reply,
                 &[],
-                std::slice::from_ref(&budget_app)
+                std::slice::from_ref(&ungrounded_app)
             ),
-            Err(Reject::NewWords)
+            Err(Reject::NewWords),
+            "app term without written glossary entry does not exempt new-word budget"
         );
-        assert!(
+        assert_eq!(
             accept_reply(
                 budget_raw,
                 &budget_reply,
-                std::slice::from_ref(&budget_app.term),
-                std::slice::from_ref(&budget_app)
-            )
-            .is_ok()
+                std::slice::from_ref(&ungrounded_app.term),
+                std::slice::from_ref(&ungrounded_app)
+            ),
+            Err(Reject::NewWords),
+            "ungrounded written glossary introduction is rejected without a spoken match"
+        );
+        let grounded_app = AppTerm {
+            term: "alpha beta gamma delta".into(),
+            spoken: Some("tightbeam lead".into()),
+        };
+        assert_eq!(
+            accept_reply(
+                budget_raw,
+                &budget_reply,
+                &[],
+                std::slice::from_ref(&grounded_app)
+            ),
+            Err(Reject::NewWords),
+            "spoken app term alone still does not exempt the new-word budget without the written term"
+        );
+        assert_eq!(
+            accept_reply(
+                budget_raw,
+                &budget_reply,
+                std::slice::from_ref(&grounded_app.term),
+                std::slice::from_ref(&grounded_app)
+            ),
+            Ok((
+                "ask the alpha beta gamma delta about the deploy today".to_string(),
+                Vec::new()
+            )),
+            "grounded written glossary term with matching app spoken form is accepted"
         );
     }
 }

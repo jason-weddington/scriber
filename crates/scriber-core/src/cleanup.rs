@@ -628,35 +628,428 @@ fn titled(word: &str) -> String {
     out
 }
 
-/// The reply with every bogus replacement reverted in its transcript and left
-/// out, and its learned words passed through. Exact token matches from an
-/// app term's spoken form to its written form and normalized spoken-alias
-/// matches to canonical symbol-prefixed terms are exempt. Any replacement
-/// whose wrapper-trimmed target parses as an email address is kept only when
-/// `from` matches the full address and `raw` contains a matching boundary-safe
-/// contiguous source, and is otherwise reverted and dropped regardless of
-/// length or digits. Otherwise only a
-/// short substitution (1 to 3 tokens a side, no ASCII digit) is judged: a
-/// replacement whose keys match is bogus when it capitalises a word the
-/// speaker spelled out, and one whose keys differ is bogus when its source is
-/// a spelled word or its target is neither grounded in a spelled word nor
-/// within 40% of its source.
-#[must_use]
-pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
+/// Maps a lowercased single-digit spoken word (`zero`/`oh` through `nine`) to
+/// its ASCII digit; every other token is returned unchanged.
+fn spoken_digit(token: &str) -> &str {
+    match token {
+        "zero" | "oh" => "0",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        other => other,
+    }
+}
+
+/// Compact alphanumeric key for normalized distance comparisons: splits on
+/// non-alphanumerics via [`spoken_tokens`], maps single-digit spoken words
+/// (`zero`/`oh` through `nine`) to `0`–`9`, and concatenates the pieces.
+fn normalized_key(s: &str) -> String {
+    spoken_tokens(s).iter().map(|t| spoken_digit(t)).collect()
+}
+
+/// Whether two already-normalized keys are within the inclusive 40%
+/// Levenshtein threshold (`distance * 5 <= max_len * 2`).
+fn keys_within_distance(from_key: &str, to_key: &str) -> bool {
+    let from_chars: Vec<char> = from_key.chars().collect();
+    let to_chars: Vec<char> = to_key.chars().collect();
+    let longest = from_chars.len().max(to_chars.len());
+    crate::learn::levenshtein(&from_chars, &to_chars).saturating_mul(5) <= longest.saturating_mul(2)
+}
+
+/// Whether the byte span `start..end` inside `text` touches an alphanumeric
+/// character on neither side.
+fn has_alnum_boundaries(text: &str, start: usize, end: usize) -> bool {
+    let left_ok = text
+        .get(..start)
+        .and_then(|before| before.chars().next_back())
+        .is_none_or(|c| !c.is_alphanumeric());
+    let right_ok = text
+        .get(end..)
+        .and_then(|after| after.chars().next())
+        .is_none_or(|c| !c.is_alphanumeric());
+    left_ok && right_ok
+}
+
+/// Replaces every non-overlapping, alphanumeric-boundary-safe exact occurrence
+/// of `target` in `text` with `replacement`, returning the repaired text and
+/// whether any occurrence was replaced.
+fn replace_all_boundary_safe(text: &str, target: &str, replacement: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut skip_to: usize = 0;
+    let mut replaced = false;
+    for (i, c) in text.char_indices() {
+        if i < skip_to {
+            continue;
+        }
+        let end = i.saturating_add(target.len());
+        if text.get(i..end) == Some(target) && has_alnum_boundaries(text, i, end) {
+            out.push_str(replacement);
+            skip_to = end;
+            replaced = true;
+        } else {
+            out.push(c);
+        }
+    }
+    (out, replaced)
+}
+
+/// Whether `text` contains at least one alphanumeric-boundary-safe occurrence
+/// of `target`, ignoring case.
+fn contains_whole_target_ignore_case(text: &str, target: &str) -> bool {
+    let text_lower = text.to_lowercase();
+    let target_lower = target.to_lowercase();
+    text_lower.char_indices().any(|(i, _)| {
+        let end = i.saturating_add(target_lower.len());
+        text_lower.get(i..end) == Some(target_lower.as_str())
+            && has_alnum_boundaries(&text_lower, i, end)
+    })
+}
+
+/// One normalized alignment token paired with its spoken-digit-normalized key
+/// and original byte span in its source text.
+struct AlignToken {
+    /// Lowercased wrapper-trimmed token (canonical symbol prefixes preserved,
+    /// trailing `'s`/`’s` stripped).
+    text: String,
+    /// Spoken-digit-normalized alphanumeric key for distance comparisons.
+    norm_key: String,
+    /// Byte start of the original whitespace-separated piece.
+    start: usize,
+    /// Byte end of the original whitespace-separated piece.
+    end: usize,
+}
+
+/// Normalizes one whitespace-separated piece for alignment and whole-token
+/// glossary matching: trims prose wrappers (preserving canonical symbol
+/// prefixes), lowercases, strips a trailing ASCII or curly possessive
+/// (`'s`/`’s`), trims remaining non-alphanumeric edges for non-symbol tokens,
+/// and drops empty results.
+fn normalize_align_token(piece: &str) -> Option<String> {
+    let lowered = crate::context::trim_symbol_wrappers(piece).to_lowercase();
+    let base = lowered
+        .strip_suffix("'s")
+        .or_else(|| lowered.strip_suffix("\u{2019}s"))
+        .unwrap_or(&lowered);
+    let token = if crate::context::is_symbol_term(base) {
+        base
+    } else {
+        base.trim_matches(|c: char| !c.is_alphanumeric())
+    };
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Tokenizes `s` into normalized alignment tokens with original byte spans.
+fn align_tokens(s: &str) -> Vec<AlignToken> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace() {
+            if let Some(piece_start) = start.take()
+                && let Some(piece) = s.get(piece_start..i)
+                && let Some(text) = normalize_align_token(piece)
+            {
+                let norm_key = normalized_key(&text);
+                out.push(AlignToken {
+                    text,
+                    norm_key,
+                    start: piece_start,
+                    end: i,
+                });
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(piece_start) = start
+        && let Some(piece) = s.get(piece_start..)
+        && let Some(text) = normalize_align_token(piece)
+    {
+        let norm_key = normalized_key(&text);
+        out.push(AlignToken {
+            text,
+            norm_key,
+            start: piece_start,
+            end: s.len(),
+        });
+    }
+    out
+}
+
+/// Final row of the LCS length DP table between `raw` and `out` in `O(|raw|)`
+/// space. When `reverse` is `false`, `row[i]` is the LCS length of `raw[..i]`
+/// and `out`; when `reverse` is `true`, `row[i]` is the LCS length of the
+/// suffix `raw[raw.len() - i..]` and `out`.
+fn lcs_lengths(raw: &[&str], out: &[&str], reverse: bool) -> Vec<usize> {
+    let mut prev = vec![0_usize; raw.len().saturating_add(1)];
+    let mut cur = vec![0_usize; raw.len().saturating_add(1)];
+    let mut step = |out_tok: &str| {
+        if let Some(first) = cur.first_mut() {
+            *first = 0;
+        }
+        for i in 0..raw.len() {
+            let raw_idx = if reverse {
+                raw.len().saturating_sub(1).saturating_sub(i)
+            } else {
+                i
+            };
+            let diag = prev.get(i).copied().unwrap_or(0);
+            let up = prev.get(i.saturating_add(1)).copied().unwrap_or(0);
+            let left = cur.get(i).copied().unwrap_or(0);
+            let val = if raw.get(raw_idx).copied() == Some(out_tok) {
+                diag.saturating_add(1)
+            } else {
+                up.max(left)
+            };
+            if let Some(slot) = cur.get_mut(i.saturating_add(1)) {
+                *slot = val;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    };
+    if reverse {
+        for &tok in out.iter().rev() {
+            step(tok);
+        }
+    } else {
+        for &tok in out {
+            step(tok);
+        }
+    }
+    prev
+}
+
+/// Computes a longest common subsequence alignment between `raw` and `out` in
+/// `O(|raw| + |out|)` space via Hirschberg's divide-and-conquer algorithm,
+/// appending matched `(raw_index, out_index)` anchor pairs offset by
+/// `(raw_offset, out_offset)`.
+///
+/// Deterministic tie rule: on equal LCS length, prefers the earliest `raw`
+/// anchor index (choosing the smallest `raw` split index `r` maximizing
+/// `fwd[r] + bwd[raw.len() - r]`, and the earliest matching `raw` index in the
+/// single-token `out` base case).
+fn hirschberg_anchors(
+    raw: &[&str],
+    out: &[&str],
+    raw_offset: usize,
+    out_offset: usize,
+    anchors: &mut Vec<(usize, usize)>,
+) {
+    let mid = out.len().checked_div(2).unwrap_or(0);
+    if mid == 0 {
+        if let Some(out_tok) = out.first()
+            && let Some(pos) = raw.iter().position(|r| r == out_tok)
+        {
+            anchors.push((raw_offset.saturating_add(pos), out_offset));
+        }
+        return;
+    }
+    let out_left = out.get(..mid).unwrap_or_default();
+    let out_right = out.get(mid..).unwrap_or_default();
+    let fwd = lcs_lengths(raw, out_left, false);
+    let bwd = lcs_lengths(raw, out_right, true);
+    let mut best_r = 0;
+    let mut best_sum = fwd
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(bwd.get(raw.len()).copied().unwrap_or(0));
+    for r in 1..=raw.len() {
+        let sum = fwd
+            .get(r)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(bwd.get(raw.len().saturating_sub(r)).copied().unwrap_or(0));
+        if sum > best_sum {
+            best_sum = sum;
+            best_r = r;
+        }
+    }
+    let raw_left = raw.get(..best_r).unwrap_or_default();
+    let raw_right = raw.get(best_r..).unwrap_or_default();
+    hirschberg_anchors(raw_left, out_left, raw_offset, out_offset, anchors);
+    hirschberg_anchors(
+        raw_right,
+        out_right,
+        raw_offset.saturating_add(best_r),
+        out_offset.saturating_add(mid),
+        anchors,
+    );
+}
+
+/// The `[r_start, r_end)` index range in `raw` corresponding to the output
+/// span `o_start..o_end` under sorted `anchors`.
+///
+/// If `o_start` itself is anchored at `(r, o_start)`, `r_start = r`;
+/// otherwise `r_start` is one past the last anchor with `o < o_start` (or
+/// `0`). Symmetrically, if `o_end - 1` is anchored at `(r, o_end - 1)`,
+/// `r_end = r + 1`; otherwise `r_end` is the first anchor with `o >= o_end`
+/// (or `raw_len`).
+fn corresponding_raw_span(
+    anchors: &[(usize, usize)],
+    raw_len: usize,
+    o_start: usize,
+    o_end: usize,
+) -> (usize, usize) {
+    let r_start = anchors
+        .iter()
+        .rfind(|&&(_, o)| o <= o_start)
+        .map_or(
+            0,
+            |&(r, o)| {
+                if o == o_start { r } else { r.saturating_add(1) }
+            },
+        );
+    let last_o = o_end.saturating_sub(1);
+    let r_end = anchors
+        .iter()
+        .find(|&&(_, o)| o >= last_o)
+        .map_or(
+            raw_len,
+            |&(r, o)| {
+                if o == last_o { r.saturating_add(1) } else { r }
+            },
+        );
+    (r_start, r_end)
+}
+
+/// Whether `haystack` contains `needle` as a non-empty contiguous sub-slice.
+fn contains_contiguous_tokens(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Whether a newly introduced occurrence of glossary `term` aligned to
+/// `raw_span` (slicing `raw`) is grounded by inline spelling, a contiguous
+/// email source, an explicit `app_terms` spoken form, a canonical symbol
+/// spoken alias, or a contiguous sub-span of `raw_span` within the inclusive
+/// 40% digit-word-normalized Levenshtein threshold.
+fn occurrence_grounded(
+    raw: &str,
+    raw_span: &[AlignToken],
+    term: &str,
+    term_norm_key: &str,
+    spelled: &[String],
+    app_terms: &[AppTerm],
+) -> bool {
+    let term_learn_key = crate::learn::key(term);
+    if spelled.iter().any(|s| term_learn_key.contains(s)) {
+        return true;
+    }
+    let raw_slice = raw_span
+        .first()
+        .zip(raw_span.last())
+        .and_then(|(first, last)| raw.get(first.start..last.end))
+        .unwrap_or("");
+    if let Some(email) = parse_email(crate::context::trim_symbol_wrappers(term.trim()))
+        && raw_contains_email(&source_atoms(raw_slice), &email)
+    {
+        return true;
+    }
+    let raw_spoken = spoken_tokens(raw_slice);
+    let term_lower = term.to_lowercase();
+    if app_terms.iter().any(|a| {
+        a.term.to_lowercase() == term_lower
+            && a.spoken
+                .as_deref()
+                .is_some_and(|s| contains_contiguous_tokens(&raw_spoken, &spoken_tokens(s)))
+    }) {
+        return true;
+    }
+    if crate::context::spoken_forms(crate::context::trim_symbol_wrappers(term.trim()))
+        .iter()
+        .any(|alias| contains_contiguous_tokens(&raw_spoken, &spoken_tokens(alias)))
+    {
+        return true;
+    }
+    for start in 0..raw_span.len() {
+        let mut candidate = String::new();
+        for token in raw_span.get(start..).unwrap_or_default() {
+            candidate.push_str(&token.norm_key);
+            if keys_within_distance(&candidate, term_norm_key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether every newly introduced whole glossary term in `clean` (touching at
+/// least one unanchored output token under linear-space earliest-`raw` LCS
+/// alignment) is locally grounded in `raw`, `spelled`, or `app_terms`.
+fn glossary_introductions_grounded(
+    raw: &str,
+    clean: &str,
+    terms: &[String],
+    app_terms: &[AppTerm],
+    spelled: &[String],
+) -> bool {
+    let raw_tokens = align_tokens(raw);
+    let out_tokens = align_tokens(clean);
+    let raw_refs: Vec<&str> = raw_tokens.iter().map(|t| t.text.as_str()).collect();
+    let out_refs: Vec<&str> = out_tokens.iter().map(|t| t.text.as_str()).collect();
+    let mut anchors = Vec::new();
+    hirschberg_anchors(&raw_refs, &out_refs, 0, 0, &mut anchors);
+    let mut anchored_out = vec![false; out_tokens.len()];
+    for &(_, o) in &anchors {
+        if let Some(slot) = anchored_out.get_mut(o) {
+            *slot = true;
+        }
+    }
+    for term in terms {
+        let term_tokens = align_tokens(term);
+        if term_tokens.is_empty() {
+            continue;
+        }
+        let term_refs: Vec<&str> = term_tokens.iter().map(|t| t.text.as_str()).collect();
+        let term_norm_key: String = term_tokens.iter().map(|t| t.norm_key.as_str()).collect();
+        for (o_start, window) in out_refs.windows(term_refs.len()).enumerate() {
+            if window != term_refs.as_slice() {
+                continue;
+            }
+            let o_end = o_start.saturating_add(term_refs.len());
+            let all_anchored = anchored_out
+                .get(o_start..o_end)
+                .is_some_and(|flags| flags.iter().all(|&flag| flag));
+            if all_anchored {
+                continue;
+            }
+            let (r_start, r_end) =
+                corresponding_raw_span(&anchors, raw_tokens.len(), o_start, o_end);
+            let raw_span = raw_tokens.get(r_start..r_end).unwrap_or_default();
+            if !occurrence_grounded(raw, raw_span, term, &term_norm_key, spelled, app_terms) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Filters `reply` like [`filter`] and also reports whether reverting a bogus
+/// replacement whose target differs from its source collided with a whole
+/// alphanumeric-boundary-safe, case-insensitive occurrence of `r.to` in `raw`.
+fn filter_with_ambiguity(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> (Reply, bool) {
     let spelled = spelled(raw);
     let mut transcript = reply.transcript.clone();
     let mut kept: Vec<Replacement> = Vec::new();
+    let mut ambiguous = false;
     for r in &reply.replacements {
         let fw = tokens(&r.from);
         let tw = tokens(&r.to);
-        let short = (1..=3).contains(&fw.len())
-            && (1..=3).contains(&tw.len())
-            && !r.from.chars().any(|c: char| c.is_ascii_digit())
-            && !r.to.chars().any(|c: char| c.is_ascii_digit());
+        let fk = fw.join("");
+        let tk = tw.join("");
+        let short = (1..=3).contains(&fw.len()) && (1..=3).contains(&tw.len());
         let app_spoken = app_terms.iter().any(|a| {
             a.spoken
                 .as_ref()
-                .is_some_and(|s| tokens(&r.from) == tokens(s) && tokens(&r.to) == tokens(&a.term))
+                .is_some_and(|s| fw == tokens(s) && tw == tokens(&a.term))
         });
         let bogus = if app_spoken {
             false
@@ -664,8 +1057,6 @@ pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
             !email_replacement_grounded(raw, &r.from, &email)
         } else {
             !symbol_spoken_match(&r.from, &r.to) && short && {
-                let fk = fw.join("");
-                let tk = tw.join("");
                 if fk == tk {
                     spelled.contains(&fk)
                         && r.to
@@ -676,27 +1067,54 @@ pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
                         && r.to.chars().all(|c: char| c.is_ascii_uppercase())
                         && r.from.chars().any(|c: char| c.is_ascii_lowercase())
                 } else {
-                    let fk_chars: Vec<char> = fk.chars().collect();
-                    let tk_chars: Vec<char> = tk.chars().collect();
-                    let distance = crate::learn::levenshtein(&fk_chars, &tk_chars);
-                    let longest = fk_chars.len().max(tk_chars.len());
                     let grounded = spelled.iter().any(|s| tk.contains(s));
                     spelled.contains(&fk)
-                        || (!grounded && distance.saturating_mul(5) > longest.saturating_mul(2))
+                        || (!grounded
+                            && !keys_within_distance(
+                                &normalized_key(&r.from),
+                                &normalized_key(&r.to),
+                            ))
                 }
             }
         };
-        if bogus && !r.from.is_empty() && !r.to.is_empty() {
-            transcript = transcript.replacen(&r.to, &r.from, 1);
+        if bogus && !r.from.is_empty() {
+            let (repaired, replaced) = replace_all_boundary_safe(&transcript, &r.to, &r.from);
+            transcript = repaired;
+            if replaced && fk != tk && contains_whole_target_ignore_case(raw, &r.to) {
+                ambiguous = true;
+            }
         } else {
             kept.push(r.clone());
         }
     }
-    Reply {
-        replacements: kept,
-        learned: reply.learned.clone(),
-        transcript,
-    }
+    (
+        Reply {
+            replacements: kept,
+            learned: reply.learned.clone(),
+            transcript,
+        },
+        ambiguous,
+    )
+}
+
+/// The reply with every bogus replacement reverted across all
+/// alphanumeric-boundary-safe exact occurrences in its transcript and left
+/// out, and its learned words passed through. Exact token matches from an
+/// app term's spoken form to its written form and normalized spoken-alias
+/// matches to canonical symbol-prefixed terms are exempt. Any replacement
+/// whose wrapper-trimmed target parses as an email address is kept only when
+/// `from` matches the full address and `raw` contains a matching boundary-safe
+/// contiguous source, and is otherwise reverted and dropped regardless of
+/// length or digits. Otherwise only a short substitution (1 to 3 tokens a
+/// side, including digit-bearing forms) is judged: a replacement whose keys
+/// match is bogus when it capitalises a word the speaker spelled out, and one
+/// whose keys differ is bogus when its source is a spelled word or its target
+/// is neither grounded in a spelled word nor within the inclusive 40%
+/// Levenshtein threshold over spoken-digit-normalized keys (mapping `zero`/`oh`
+/// through `nine` to `0`–`9`).
+#[must_use]
+pub fn filter(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> Reply {
+    filter_with_ambiguity(raw, reply, app_terms).0
 }
 
 /// Whether `term` occurs case-sensitively as a whole token in `transcript_words`
@@ -864,13 +1282,23 @@ pub fn learned_terms_with_lexicon(
 }
 
 /// The cleaned text and the new terms to learn from `reply` without a lexicon,
-/// after [`filter`] reverts its bogus replacements and [`accept`] judges the
-/// result with the words the speaker spelled out added to the glossary.
+/// after [`filter`] reverts its bogus replacements, [`accept`] judges the
+/// filtered transcript with the words the speaker spelled out added to the
+/// glossary, and the reply pipeline verifies both filter-reversion ambiguity
+/// and local glossary grounding.
+///
+/// Alignment uses linear-space Hirschberg LCS over lowercase wrapper-trimmed
+/// tokens (preserving canonical symbol prefixes and stripping trailing
+/// `'s`/`’s`), with a deterministic tie rule that prefers the earliest `raw`
+/// anchor index on equal LCS length.
 ///
 /// # Errors
 ///
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
-/// breaking.
+/// breaking (taking precedence over the pipeline guards), or
+/// [`Reject::NewWords`] when reverting a differing bogus replacement collided
+/// with a whole case-insensitive occurrence of its target in `raw` or when a
+/// newly introduced whole glossary term from `terms` is not locally grounded.
 pub fn accept_reply(
     raw: &str,
     reply: &Reply,
@@ -885,7 +1313,8 @@ pub fn accept_reply(
 /// # Errors
 ///
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
-/// breaking.
+/// breaking, or [`Reject::NewWords`] for an ambiguous filter reversion or an
+/// ungrounded glossary introduction.
 pub fn accept_reply_with_lexicon(
     raw: &str,
     reply: &Reply,
@@ -901,10 +1330,18 @@ pub fn accept_reply_with_lexicon(
 /// overridden in the cleanup glossary) without widening [`filter`] or
 /// [`accept`].
 ///
+/// Runs [`filter`] (tracking whether reverting a differing bogus replacement
+/// collided with a whole case-insensitive occurrence of `r.to` in `raw`), then
+/// [`accept`] (whose rejection takes precedence), then rejects with
+/// [`Reject::NewWords`] on ambiguity or on any ungrounded whole glossary term
+/// introduction aligned under linear-space LCS preferring the earliest `raw`
+/// anchor index on equal LCS length.
+///
 /// # Errors
 ///
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
-/// breaking.
+/// breaking, or [`Reject::NewWords`] for an ambiguous filter reversion or an
+/// ungrounded glossary introduction.
 pub(crate) fn accept_reply_with_exclusions(
     raw: &str,
     reply: &Reply,
@@ -913,7 +1350,7 @@ pub(crate) fn accept_reply_with_exclusions(
     extra_exclusions: &[String],
     lexicon: Option<&dyn Lexicon>,
 ) -> Result<(String, Vec<String>), Reject> {
-    let filtered = filter(raw, reply, app_terms);
+    let (filtered, ambiguous) = filter_with_ambiguity(raw, reply, app_terms);
     let spelled = spelled(raw);
     let mut augmented = terms.to_vec();
     augmented.extend(spelled.iter().cloned());
@@ -926,6 +1363,9 @@ pub(crate) fn accept_reply_with_exclusions(
         }
     }
     let clean = accept(raw, &filtered.transcript, &augmented)?;
+    if ambiguous || !glossary_introductions_grounded(raw, &clean, terms, app_terms, &spelled) {
+        return Err(Reject::NewWords);
+    }
     let mut excluded = terms.to_vec();
     excluded.extend(app_terms.iter().filter_map(|a| a.spoken.clone()));
     excluded.extend(extra_exclusions.iter().cloned());
