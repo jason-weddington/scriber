@@ -2,6 +2,45 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.20.0 - 2026-12-10
+#### Features
+- Make the entire speech model card clickable to select an installed model - (b8ac931) - vortac-dispatch
+- Format dictated email addresses in AI cleanup - (0ea8f0e) - vortac-dispatch
+- Wire multi-engine speech model cards into desktop and web Settings - (1aa7131) - vortac-dispatch
+- Update Scriber third-party Notices and native macOS About credits - (0660724) - vortac-dispatch
+- Expose speech_models over scriber-server WebSocket - (d0d5153) - vortac-dispatch
+- Add model-agnostic eval driver example in scriber-engine - (bf36c81) - vortac-dispatch
+- Add embedder-ranked vocabulary API and per-model speech hint capability budgets - (bee1709) - vortac-dispatch
+- Persist and report requested and effective speech models across existing Scriber bridges - (a14145c) - vortac-dispatch
+- Route typed speech hints and timed or untimed results through dictation - (d1525fa) - vortac-dispatch
+- Add the core speech model catalog and target-specific verified downloads - (6903f89) - vortac-dispatch
+- Reskin Scriber UI in the Vortac design language with Settings sections and Notices - (f0cfd5b) - vortac-dispatch
+#### Bug Fixes
+- Use Close button instead of silence-split select for Settings fallback focus - (21f22e7) - vortac-dispatch
+- Cache catalog GGUF verification and optimistically select installed speech models in Settings - (9ec312e) - vortac-dispatch
+- Open Settings dialog scrolled to top without scroll-on-focus jump - (87198ad) - vortac-dispatch
+- Update Scriber maintainer and embedder guidance for the GGUF runtime - (9462cac) - vortac-dispatch
+- Cut scriber-engine over to transcribe-cpp 0.6.0 and retire whisper-rs - (2e4c7d3) - vortac-dispatch
+- Give each model download exclusive ownership of its temporary file - (82b9fcc) - vortac-dispatch
+- Pin the Gate 1 Whisper Q8_0 GGUF catalog artifact - (0e5b2d1) - vortac-dispatch
+- Keep Settings dialog height fixed across Settings and Notices views - (6076d32) - vortac-dispatch
+- Update serde_json to >=1.0.157 in both workspaces to clear RustSec advisories - (f52d36e) - vortac-dispatch
+#### Documentation
+- (**design**) approved one-handed iPhone mock for Scriber Web - (b1c9e5b) - Jason Weddington, *Claude Opus 5.5*
+- (**design**) Parakeet speed from the full 42-case run - (169487d) - Jason Weddington, *Claude Opus 5.5*
+- (**design**) model speeds against the Gate 1 Whisper - (ee8ce4a) - Jason Weddington, *Claude Opus 5.5*
+- (**design**) Whisper card follows Gate 1 (Q8_0) - (72233ac) - Jason Weddington, *Claude Opus 5.5*
+- (**design**) add embedder-ranked vocabulary and per-model hint budgets to multi-engine spec - (8fa1d4b) - Jason Weddington
+- (**design**) align Whisper language count to 99 in multi-engine spec - (f9cc47d) - Jason Weddington
+- (**design**) reskin mock follows the approved engine lineup (Qwen3-ASR 1.7B) - (0a2b178) - Jason Weddington, *Claude Opus 5.5*
+- (**design**) add approved multi-engine speech recognition design (r4) - (c39fc89) - Jason Weddington
+- (**design**) approved Vortac reskin mock for Scriber - (62813e3) - Jason Weddington, *Claude Opus 5.5*
+- log spoken-shortcut false positive for "command I" - (cd2711d) - Jason Weddington
+#### Tests
+- Make native Engine::open catalog download tests backend-agnostic across Metal and CPU hosts - (72ea327) - vortac-dispatch
+
+- - -
+
 ## v0.19.0 - 2026-12-05
 #### Features
 - Extract and clean up core symbol-prefixed tokens from conversation context - (683b27b) - vortac-dispatch
