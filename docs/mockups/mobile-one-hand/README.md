@@ -27,3 +27,16 @@ Approved r1 on 2026-12-10 (art_01a261d9-e250-7383-aacc-d9fa89138fab), for roadma
   - Notices stack each credit, with the licence link beside it.
 
 Reference code is on the branch `design/mobile-one-hand` at ec229a4 (not for landing): `App.svelte` (the dock), `app.css` (the `@media (max-width: 600px)` block), `EngineChoice.svelte`, `Notices.svelte`, `ConnectPanel.svelte`, and `icons.ts` (pause, play and plus). The `?web=1` and `?connect=1` mock knobs exist only on that branch.
+
+## Revision 2 (approved 2026-12-12)
+
+Jason approved revision 2 of this mock on 2026-12-12. `r2.html` is its review page. The `r2-<state>-iphone-<scheme>.png` images show the changed states (ready, recording, finished, entry), and the review page also has today's captures beside them. Everything else above still holds, except these changes:
+
+- **Copy above the transcript.** On a phone, the transcript box's own Copy button shows again, at the right end of the "Transcript" label row above the box (`top: -42px; right: -6px`, 44 × 44). It never covers text and stays in view above the keyboard while the transcript is edited. It copies the edited draft through the existing copy action. The textarea's right padding goes back to 12 px. The automatic copy after transcribing stays.
+- **One Copy, not two.** The dock's main row drops Copy. Transcribing, transcript and a library recording all show New alone, full width, as the primary action. CopyButton's `dock` variant then has no caller, so delete it.
+- **Rows swapped.** The main row (60 px) comes first, in the DOM and in the dock grid (`grid-template-rows: var(--dock-main) var(--dock-top)`). The Library / Discard / Settings row (48 px) is under it. The dock gains `padding-top: 12px`, so the big buttons don't touch its top border.
+- **Raised.** The space under the dock is `--dock-gap: calc(36px + env(safe-area-inset-bottom, 0px))`, three times today's 12 px. The page doesn't set `viewport-fit=cover`, so the inset is 0 today. `--dock-height` is `main + top + 12px + gap`, which keeps `.library` and `main` clear of the dock. The dock's height is the same in every phase.
+- Mac and iPad are unchanged.
+
+Reference code is on the branch `design/dock-reach` at c54c1b6 (not for landing): `apps/desktop/src/App.svelte` and `apps/desktop/src/app.css`. `tests/e2e/mobile.spec.ts` asserts the old row order and the dock Copy, so update it.
+
