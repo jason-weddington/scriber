@@ -27,14 +27,16 @@
 //! of the conversation turns an embedder supplies (six symbol-prefixed
 //! developer shapes, camel case, digits, inner separators, acronyms and words
 //! no word list knows) and derives spoken aliases for symbol terms, and
-//! [`shortcuts`] writes spoken keyboard shortcuts as Mac glyphs in the finished
-//! transcript, and [`speech`] owns the Rust-only speech model catalog, pure
-//! automatic selection, and third-party credits.
+//! [`decimals`] normalizes spoken decimals and dotted versions in the
+//! finished transcript, [`shortcuts`] writes spoken keyboard shortcuts as Mac
+//! glyphs in the finished transcript, and [`speech`] owns the Rust-only speech
+//! model catalog, pure automatic selection, and third-party credits.
 
 pub mod app_terms;
 pub mod audio;
 pub mod cleanup;
 pub mod context;
+pub mod decimals;
 pub mod dictation;
 pub mod download;
 pub mod learn;

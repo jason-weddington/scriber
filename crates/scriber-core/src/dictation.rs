@@ -21,7 +21,8 @@
 //! model as one more job ([`crate::cleanup`]) and the session stays
 //! transcribing until it answers; the transcript copied is the model's reply
 //! when [`cleanup::accept_reply`] keeps it, and Whisper's text otherwise, which
-//! then goes through [`crate::shortcuts::to_glyphs`] and the learned spellings
+//! then goes through [`crate::decimals::normalize`],
+//! [`crate::shortcuts::to_glyphs`] and the learned spellings
 //! ([`learn::enforce`]). Copy, Accept and an accepted cleanup learn the user's
 //! corrections and the words the speaker spelled out into the learned list
 //! ([`store::learned_path`]); Undo learning forgets them. An illegal
@@ -732,7 +733,7 @@ pub struct Dictation {
     /// markers.
     ranked_terms: Option<Vec<RankedTerm>>,
     text: String,
-    /// Whisper's joined transcript of the finished session, before cleanup, the shortcut glyphs and the learned spellings.
+    /// Whisper's joined transcript of the finished session, before cleanup, spoken decimals, the shortcut glyphs and the learned spellings.
     raw: Option<String>,
     error: Option<String>,
     notice: Option<String>,
@@ -1795,23 +1796,24 @@ impl Dictation {
         self.finish(text, &record, ports);
     }
 
-    /// Finishes the session with transcript `text`: writes spoken shortcuts
-    /// as glyphs and learned terms in their learned spelling, keeps it,
-    /// copies it, and archives it with the cleanup pass's `record`.
+    /// Finishes the session with transcript `text`: normalizes spoken decimals,
+    /// writes spoken shortcuts as glyphs and enforces learned spellings, keeps
+    /// it, copies it, and archives it with the cleanup pass's `record`.
     fn finish(&mut self, text: String, record: &CleanupRecord, ports: &Ports<'_>) {
         let whisper = record.raw.clone().unwrap_or_else(|| text.clone());
-        let glyphs = crate::shortcuts::to_glyphs(&text);
-        let glyphs = learn::enforce(&glyphs, &store::learned(ports.files).unwrap_or_default());
+        let normalized = crate::decimals::normalize(&text);
+        let glyphs = crate::shortcuts::to_glyphs(&normalized);
+        let final_text = learn::enforce(&glyphs, &store::learned(ports.files).unwrap_or_default());
         let mut record = record;
         let archived;
-        if glyphs != text && record.raw.is_none() {
+        if final_text != text && record.raw.is_none() {
             archived = CleanupRecord {
                 raw: Some(text),
                 ..record.clone()
             };
             record = &archived;
         }
-        self.text = glyphs;
+        self.text = final_text;
         self.raw = Some(whisper);
         self.phase = Phase::Finished;
         // Losing it only means a relaunch offers Retry instead of the text.

@@ -6861,4 +6861,286 @@ mod tests {
             "discard keeps requested_model"
         );
     }
+
+    const DECIMAL_SPOKEN: &str = "Use two point one one terabytes on zero point twenty point zero.";
+    const DECIMAL_NORM: &str = "Use 2.11 terabytes on 0.20.0.";
+
+    #[test]
+    fn decimals_are_normalized_with_cleanup_off_and_archive_raw() {
+        let w = World::default();
+        let (_, s) = heard_with(&w, &w.library_ports(), DECIMAL_SPOKEN);
+        assert_eq!(s.text, DECIMAL_NORM, "snapshot text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text preserves Whisper output"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            w.files.read(TRANSCRIPT).unwrap(),
+            DECIMAL_NORM.as_bytes(),
+            "kept for a relaunch"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.txt").as_deref(),
+            Some(DECIMAL_NORM),
+            "entry transcript"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "entry raw transcript"
+        );
+        assert_eq!(entry_json(&w).get("cleanup"), Some(&json!("off")), "label");
+    }
+
+    #[test]
+    fn unchanged_finish_without_cleanup_leaves_raw_file_absent() {
+        let w = World::default();
+        let plain = "No decimals or shortcuts here.";
+        let (_, s) = heard_with(&w, &w.library_ports(), plain);
+        assert_eq!(s.text, plain, "text unchanged");
+        assert_eq!(s.raw_text.as_deref(), Some(plain), "snapshot raw_text set");
+        assert_eq!(
+            entry_file(&w, "transcript.txt").as_deref(),
+            Some(plain),
+            "entry transcript"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt"),
+            None,
+            "no raw file when nothing changed"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_after_an_unchanged_cleanup_reply() {
+        let w = World::default();
+        let (mut d, job) = to_cleanup(&w, DECIMAL_SPOKEN);
+        let s = cleaned(&w, &mut d, &job, Ok(DECIMAL_SPOKEN));
+        assert_eq!(s.text, DECIMAL_NORM, "text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("unchanged")),
+            "label"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.txt").as_deref(),
+            Some(DECIMAL_NORM),
+            "entry transcript"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "entry raw transcript"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_after_accepted_cleanup_and_raw_keeps_whisper_text() {
+        let w = World::default();
+        w.files.set_vocabulary(Some("Claude\n"));
+        let raw = "Ask Claud for two point one one terabytes.";
+        let reply = "Ask Claude for two point one one terabytes.";
+        let want = "Ask Claude for 2.11 terabytes.";
+        let (mut d, job) = to_cleanup(&w, raw);
+        let s = cleaned(&w, &mut d, &job, Ok(reply));
+        assert_eq!(s.text, want, "cleaned and normalized text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(raw),
+            "snapshot raw_text keeps Whisper original, not cleanup reply"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [want], "clipboard");
+        assert_eq!(
+            entry_file(&w, "transcript.txt").as_deref(),
+            Some(want),
+            "entry transcript"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(raw),
+            "entry raw transcript keeps Whisper original"
+        );
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("cleaned")),
+            "label"
+        );
+        assert!(
+            w.cleaner.calls.borrow()[0]
+                .1
+                .contains("two point one one terabytes"),
+            "cleanup request receives pre-normalized Whisper text"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_after_a_rejected_cleanup_reply() {
+        let w = World::default();
+        let (mut d, job) = to_cleanup(&w, DECIMAL_SPOKEN);
+        let reply = format!("Here is the text: {DECIMAL_SPOKEN}");
+        let s = cleaned(&w, &mut d, &job, Ok(&reply));
+        assert_eq!(s.text, DECIMAL_NORM, "text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            entry_file(&w, "cleanup.reply.txt").as_deref(),
+            Some(reply.as_str()),
+            "reply preserved"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "raw preserved"
+        );
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("rejected-new-words")),
+            "label"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_after_a_failed_cleanup_model() {
+        let w = World::default();
+        let (mut d, job) = to_cleanup(&w, DECIMAL_SPOKEN);
+        let s = cleaned(&w, &mut d, &job, Err("down"));
+        assert_eq!(s.text, DECIMAL_NORM, "text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("failed")),
+            "label"
+        );
+        assert_eq!(
+            entry_json(&w).get("cleanup_error"),
+            Some(&json!("down")),
+            "error preserved"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "raw preserved"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_when_the_queue_refuses_the_cleanup() {
+        let w = World::default();
+        cleanup_on(&w);
+        let p = w.library_cleaner_ports();
+        let mut d = idle(&w);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let job = d.pause(&p).unwrap().unwrap();
+        assert!(d.done(&p).unwrap().is_none(), "paused");
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Ok(DECIMAL_SPOKEN.to_string()));
+        w.queue.fail.set(true);
+        let s = d.complete(w.run(&job), &p);
+        assert_eq!(s.text, DECIMAL_NORM, "text");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("failed")),
+            "label"
+        );
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "raw preserved"
+        );
+    }
+
+    #[test]
+    fn decimals_are_normalized_on_a_retried_session() {
+        let w = World::default();
+        let p = w.library_ports();
+        let mut d = idle(&w);
+        d.new_session(&p).unwrap();
+        d.record(&p).unwrap();
+        let seg = d.pause(&p).unwrap().unwrap();
+        assert!(d.done(&p).unwrap().is_none(), "paused");
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Err("model exploded".to_string()));
+        assert_eq!(d.complete(w.run(&seg), &p).phase, Phase::Failed, "failed");
+        let retry = d.retry(&p).unwrap();
+        w.transcriber
+            .answers
+            .borrow_mut()
+            .push_back(Ok(DECIMAL_SPOKEN.to_string()));
+        let s = d.complete(w.run(retry.first().unwrap()), &p);
+        assert_eq!(s.text, DECIMAL_NORM, "retried text normalized");
+        assert_eq!(
+            s.raw_text.as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "snapshot raw_text"
+        );
+        assert_eq!(*w.clipboard.writes.borrow(), [DECIMAL_NORM], "clipboard");
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(DECIMAL_SPOKEN),
+            "raw preserved"
+        );
+    }
+
+    #[test]
+    fn decimals_normalize_before_shortcuts_and_learned_spellings_and_copy_stays_verbatim() {
+        let w = World::default();
+        // If learned-spelling enforcement ran before decimal normalization,
+        // "two point five" would become "TwoPointFive" and stay unnormalized.
+        w.files
+            .write(LEARNED, b"TwoPointFive\ntightbeam\n")
+            .unwrap();
+        let p = w.library_ports();
+        let raw = "Press command-k to open tight beam two point five.";
+        let want = "Press ⌘K to open tightbeam 2.5.";
+        let (mut d, s) = heard_with(&w, &p, raw);
+        assert_eq!(s.text, want, "decimals -> shortcuts -> learned order");
+        assert_eq!(s.raw_text.as_deref(), Some(raw), "snapshot raw_text");
+        assert_eq!(*w.clipboard.writes.borrow(), [want], "clipboard");
+        assert_eq!(
+            entry_file(&w, "transcript.raw.txt").as_deref(),
+            Some(raw),
+            "entry raw"
+        );
+        d.copy("two point five", &p).unwrap();
+        let after_copy = d.snapshot(&p);
+        assert_eq!(after_copy.text, "two point five", "copy never normalizes");
+        assert_eq!(
+            after_copy.raw_text.as_deref(),
+            Some(raw),
+            "raw_text survives copy"
+        );
+        assert_eq!(
+            w.clipboard.writes.borrow().last().map(String::as_str),
+            Some("two point five"),
+            "clipboard gets verbatim copy"
+        );
+    }
 }
