@@ -1034,7 +1034,9 @@ fn glossary_introductions_grounded(
 
 /// Filters `reply` like [`filter`] and also reports whether reverting a bogus
 /// replacement whose target differs from its source collided with a whole
-/// alphanumeric-boundary-safe, case-insensitive occurrence of `r.to` in `raw`.
+/// alphanumeric-boundary-safe, case-insensitive occurrence of `r.to` in `raw`
+/// or in another non-identical replacement's target (`other != r`) in
+/// `reply.replacements`.
 fn filter_with_ambiguity(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> (Reply, bool) {
     let spelled = spelled(raw);
     let mut transcript = reply.transcript.clone();
@@ -1080,7 +1082,13 @@ fn filter_with_ambiguity(raw: &str, reply: &Reply, app_terms: &[AppTerm]) -> (Re
         if bogus && !r.from.is_empty() {
             let (repaired, replaced) = replace_all_boundary_safe(&transcript, &r.to, &r.from);
             transcript = repaired;
-            if replaced && fk != tk && contains_whole_target_ignore_case(raw, &r.to) {
+            if replaced
+                && fk != tk
+                && (contains_whole_target_ignore_case(raw, &r.to)
+                    || reply.replacements.iter().any(|other| {
+                        other != r && contains_whole_target_ignore_case(&other.to, &r.to)
+                    }))
+            {
                 ambiguous = true;
             }
         } else {
@@ -1297,8 +1305,9 @@ pub fn learned_terms_with_lexicon(
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
 /// breaking (taking precedence over the pipeline guards), or
 /// [`Reject::NewWords`] when reverting a differing bogus replacement collided
-/// with a whole case-insensitive occurrence of its target in `raw` or when a
-/// newly introduced whole glossary term from `terms` is not locally grounded.
+/// with a whole case-insensitive occurrence of its target in `raw` or in
+/// another non-identical replacement's target, or when a newly introduced whole
+/// glossary term from `terms` is not locally grounded.
 pub fn accept_reply(
     raw: &str,
     reply: &Reply,
@@ -1313,8 +1322,10 @@ pub fn accept_reply(
 /// # Errors
 ///
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
-/// breaking, or [`Reject::NewWords`] for an ambiguous filter reversion or an
-/// ungrounded glossary introduction.
+/// breaking (taking precedence over the pipeline guards), or
+/// [`Reject::NewWords`] for an ambiguous filter reversion (against `raw` or
+/// another non-identical replacement's target, as documented on
+/// [`accept_reply`]) or an ungrounded glossary introduction.
 pub fn accept_reply_with_lexicon(
     raw: &str,
     reply: &Reply,
@@ -1331,17 +1342,20 @@ pub fn accept_reply_with_lexicon(
 /// [`accept`].
 ///
 /// Runs [`filter`] (tracking whether reverting a differing bogus replacement
-/// collided with a whole case-insensitive occurrence of `r.to` in `raw`), then
-/// [`accept`] (whose rejection takes precedence), then rejects with
-/// [`Reject::NewWords`] on ambiguity or on any ungrounded whole glossary term
-/// introduction aligned under linear-space LCS preferring the earliest `raw`
-/// anchor index on equal LCS length.
+/// collided with a whole case-insensitive occurrence of `r.to` in `raw` or in
+/// another non-identical replacement's target), then [`accept`] (whose
+/// rejection takes precedence), then rejects with [`Reject::NewWords`] on
+/// ambiguity or on any ungrounded whole glossary term introduction aligned
+/// under linear-space LCS preferring the earliest `raw` anchor index on equal
+/// LCS length.
 ///
 /// # Errors
 ///
 /// The [`Reject`] for the first rule [`accept`] finds the filtered transcript
-/// breaking, or [`Reject::NewWords`] for an ambiguous filter reversion or an
-/// ungrounded glossary introduction.
+/// breaking (taking precedence over the pipeline guards), or
+/// [`Reject::NewWords`] for an ambiguous filter reversion (against `raw` or
+/// another non-identical replacement's target) or an ungrounded glossary
+/// introduction.
 pub(crate) fn accept_reply_with_exclusions(
     raw: &str,
     reply: &Reply,

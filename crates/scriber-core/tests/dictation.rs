@@ -2102,6 +2102,40 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_target_collision_rejection_falls_back_to_raw_without_learning() {
+        let w = World::default();
+        let raw = "Check Jason Gaming and Ubuntu-vesttop and A-I-J-U today.";
+        let reply_transcript = "Check jason-gaming and jason-gaming and Aiju today.";
+        let reply = format!(
+            r#"{{"replacements":[{{"from":"Jason Gaming","to":"jason-gaming"}},{{"from":"Ubuntu-vesttop","to":"jason-gaming"}}],"learned":["Aiju"],"transcript":"{reply_transcript}"}}"#
+        );
+        let (mut d, job) = to_cleanup(&w, raw);
+        let s = cleaned(&w, &mut d, &job, Ok(&reply));
+        assert_eq!(s.phase, Phase::Finished, "finished");
+        assert!(!s.post_processing, "post-processing cleared");
+        assert_eq!(s.text, raw, "falls back to raw transcript");
+        assert_eq!(s.raw_text.as_deref(), Some(raw), "raw text preserved");
+        assert_eq!(
+            *w.clipboard.writes.borrow(),
+            [raw],
+            "raw text copied to clipboard"
+        );
+        assert_eq!(
+            entry_json(&w).get("cleanup"),
+            Some(&json!("rejected-new-words")),
+            "archived rejection label"
+        );
+        assert_eq!(
+            entry_file(&w, "cleanup.reply.txt").as_deref(),
+            Some(reply_transcript),
+            "rejected reply archived"
+        );
+        assert!(s.learned.is_empty(), "snapshot learned stays empty");
+        assert!(learning_log(&w).is_empty(), "no learning log events");
+        assert_eq!(learned_file(&w), None, "learned storage untouched");
+    }
+
+    #[test]
     fn an_unreadable_learned_list_still_finishes_with_the_clean_text() {
         let w = World::default();
         let raw = "I want A-I-J-U on the board.";

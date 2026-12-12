@@ -339,6 +339,199 @@ mod tests {
     }
 
     #[test]
+    fn accept_reply_rejects_shared_target_replacement_collisions() {
+        let raw = "Check Jason Gaming and Ubuntu-vesttop today.";
+        let valid = replacement("Jason Gaming", "jason-gaming");
+        let bogus = replacement("Ubuntu-vesttop", "jason-gaming");
+        let expected_filtered = "Check Ubuntu-vesttop and Ubuntu-vesttop today.";
+        for (label, replacements) in [
+            ("valid before bogus", vec![valid.clone(), bogus.clone()]),
+            ("bogus before valid", vec![bogus.clone(), valid.clone()]),
+        ] {
+            let reply = reply_with(replacements, "Check jason-gaming and jason-gaming today.");
+            let filtered = filter(raw, &reply, &[]);
+            assert_eq!(
+                filtered,
+                reply_with(vec![valid.clone()], expected_filtered),
+                "filter keeps exact replace-all result ({label})"
+            );
+            assert_eq!(
+                accept(raw, &filtered.transcript, &[]),
+                Ok(expected_filtered.to_string()),
+                "standalone accept succeeds on filtered output ({label})"
+            );
+            assert_eq!(
+                accept_reply(raw, &reply, &[], &[]),
+                Err(Reject::NewWords),
+                "accept_reply rejects shared-target collision ({label})"
+            );
+        }
+        let valid_first = reply_with(
+            vec![valid, bogus],
+            "Check jason-gaming and jason-gaming today.",
+        );
+        assert_eq!(
+            accept_reply_with_lexicon(raw, &valid_first, &[], &[], Some(&AlwaysLexicon)),
+            Err(Reject::NewWords),
+            "accept_reply_with_lexicon rejects shared-target collision"
+        );
+
+        let two_bogus_raw = "Check OpenCode and Windsurf today.";
+        let bogus_a = replacement("OpenCode", "Codex");
+        let bogus_b = replacement("Windsurf", "Codex");
+        for (label, replacements, expected) in [
+            (
+                "bogus A before bogus B",
+                vec![bogus_a.clone(), bogus_b.clone()],
+                "Check OpenCode and OpenCode today.",
+            ),
+            (
+                "bogus B before bogus A",
+                vec![bogus_b, bogus_a],
+                "Check Windsurf and Windsurf today.",
+            ),
+        ] {
+            let reply = reply_with(replacements, "Check Codex and Codex today.");
+            let filtered = filter(two_bogus_raw, &reply, &[]);
+            assert_eq!(
+                accept(two_bogus_raw, &filtered.transcript, &[]),
+                Ok(expected.to_string()),
+                "standalone accept succeeds for unequal bogus pair ({label})"
+            );
+            assert_eq!(
+                accept_reply(two_bogus_raw, &reply, &[], &[]),
+                Err(Reject::NewWords),
+                "accept_reply rejects unequal bogus pair sharing target ({label})"
+            );
+        }
+    }
+
+    #[test]
+    fn accept_reply_rejects_case_shifted_and_boundary_target_collisions() {
+        let raw = "Check Jason Gaming and Ubuntu-vesttop today.";
+        let shifted_reply = reply_with(
+            vec![
+                replacement("Jason Gaming", "Jason-Gaming"),
+                replacement("Ubuntu-vesttop", "jason-gaming"),
+            ],
+            "Check Jason-Gaming and jason-gaming today.",
+        );
+        let shifted_filtered = filter(raw, &shifted_reply, &[]);
+        assert_eq!(
+            shifted_filtered.transcript, "Check Jason-Gaming and Ubuntu-vesttop today.",
+            "exact reversion only replaces the exact-case occurrence"
+        );
+        assert_eq!(
+            accept(raw, &shifted_filtered.transcript, &[]),
+            Ok("Check Jason-Gaming and Ubuntu-vesttop today.".to_string()),
+            "standalone accept succeeds on case-shifted filtered output"
+        );
+        assert_eq!(
+            accept_reply(raw, &shifted_reply, &[], &[]),
+            Err(Reject::NewWords),
+            "accept_reply rejects case-shifted target collision"
+        );
+
+        let boundary_raw = "Check Jayson Gaiming and Ubuntu today.";
+        let space_reply = reply_with(
+            vec![
+                replacement("Jayson Gaiming", "Jason Gaming"),
+                replacement("Ubuntu", "Jason"),
+            ],
+            "Check Jason Gaming and Jason today.",
+        );
+        let space_filtered = filter(boundary_raw, &space_reply, &[]);
+        assert_eq!(
+            accept(boundary_raw, &space_filtered.transcript, &[]),
+            Ok("Check Ubuntu Gaming and Ubuntu today.".to_string()),
+            "standalone accept succeeds on space-boundary filtered output"
+        );
+        assert_eq!(
+            accept_reply(boundary_raw, &space_reply, &[], &[]),
+            Err(Reject::NewWords),
+            "accept_reply rejects space-boundary containment collision"
+        );
+
+        let hyphen_reply = reply_with(
+            vec![
+                replacement("Jayson Gaiming", "jason-gaming"),
+                replacement("Ubuntu", "jason"),
+            ],
+            "Check jason-gaming and jason today.",
+        );
+        let hyphen_filtered = filter(boundary_raw, &hyphen_reply, &[]);
+        assert_eq!(
+            accept(boundary_raw, &hyphen_filtered.transcript, &[]),
+            Ok("Check Ubuntu-gaming and Ubuntu today.".to_string()),
+            "standalone accept succeeds on hyphen-boundary filtered output"
+        );
+        assert_eq!(
+            accept_reply(boundary_raw, &hyphen_reply, &[], &[]),
+            Err(Reject::NewWords),
+            "accept_reply rejects hyphen-boundary containment collision"
+        );
+    }
+
+    #[test]
+    fn accept_reply_accepts_non_colliding_multi_replacement_repairs() {
+        let dup_raw = "Check OpenCode and OpenCode today.";
+        let dup_reply = reply_with(
+            vec![
+                replacement("OpenCode", "Codex"),
+                replacement("OpenCode", "Codex"),
+            ],
+            "Check Codex and Codex today.",
+        );
+        assert_eq!(
+            accept_reply(dup_raw, &dup_reply, &[], &[]),
+            Ok((dup_raw.to_string(), Vec::new())),
+            "identical duplicate bogus records repair cleanly"
+        );
+
+        let distinct_raw = "Check Talus and OpenCode today.";
+        let distinct_reply = reply_with(
+            vec![
+                replacement("Talus", "Talos"),
+                replacement("OpenCode", "Codex"),
+            ],
+            "Check Talos and Codex today.",
+        );
+        assert_eq!(
+            accept_reply(distinct_raw, &distinct_reply, &[], &[]),
+            Ok(("Check Talos and OpenCode today.".to_string(), Vec::new())),
+            "valid and bogus records with distinct targets repair cleanly"
+        );
+
+        let embedded_raw = "Check Codeksing and OpenCode today.";
+        let embedded_reply = reply_with(
+            vec![
+                replacement("Codeksing", "Codexing"),
+                replacement("OpenCode", "Codex"),
+            ],
+            "Check Codexing and Codex today.",
+        );
+        assert_eq!(
+            accept_reply(embedded_raw, &embedded_reply, &[], &[]),
+            Ok(("Check Codexing and OpenCode today.".to_string(), Vec::new())),
+            "embedded alphanumeric substring in another target is not a collision"
+        );
+
+        let unreplaced_raw = "Check Jason Gaming today.";
+        let unreplaced_reply = reply_with(
+            vec![
+                replacement("Jason Gaming", "jason-gaming"),
+                replacement("Ubuntu-vesttop", "Jason-Gaming"),
+            ],
+            "Check jason-gaming today.",
+        );
+        assert_eq!(
+            accept_reply(unreplaced_raw, &unreplaced_reply, &[], &[]),
+            Ok(("Check jason-gaming today.".to_string(), Vec::new())),
+            "colliding metadata with no exact transcript replacement is not ambiguous"
+        );
+    }
+
+    #[test]
     fn accept_reply_propagates_preexisting_accept_rejections_first() {
         let glossary = terms(&["pironman01"]);
         // Triggers both Reject::CutOff in accept and ungrounded glossary introduction.
@@ -363,6 +556,25 @@ mod tests {
             accept_reply("Codex works but OpenCode failed", &fenced, &[], &[]),
             Err(Reject::Fenced),
             "Fenced takes precedence over mixed-repair ambiguity"
+        );
+
+        // Triggers both Reject::Fenced in accept and shared-target ambiguity.
+        let shared_fenced = reply_with(
+            vec![
+                replacement("Jason Gaming", "jason-gaming"),
+                replacement("Ubuntu-vesttop", "jason-gaming"),
+            ],
+            "```\nCheck jason-gaming and jason-gaming today.\n```",
+        );
+        assert_eq!(
+            accept_reply(
+                "Check Jason Gaming and Ubuntu-vesttop today.",
+                &shared_fenced,
+                &[],
+                &[]
+            ),
+            Err(Reject::Fenced),
+            "Fenced takes precedence over shared-target ambiguity"
         );
     }
 
