@@ -1,15 +1,12 @@
 <script lang="ts">
-  // Inline quiet icon button or primary phone dock action: two sheets of paper,
-  // a check for 2 s after a successful copy.
+  // Quiet icon button: two sheets of paper, a check for 2 s after a successful copy.
   import Icon from './Icon.svelte';
 
   const {
     disabled = false,
-    variant = 'inline',
     copy,
   }: {
     disabled?: boolean;
-    variant?: 'inline' | 'dock';
     copy: () => Promise<boolean>;
   } = $props();
 
@@ -36,16 +33,10 @@
   }
 </script>
 
-{#if variant === 'dock'}
-  <button type="button" class="primary" class:copied {disabled} onclick={click}>
-    <Icon name={copied ? 'check' : 'copy'} size={18} />Copy
-  </button>
-{:else}
-  <button type="button" class="copy" class:copied aria-label="Copy" title="Copy" {disabled} onclick={click}>
-    {#if copied}
-      <Icon name="check" />
-    {:else}
-      <Icon name="copy" />
-    {/if}
-  </button>
-{/if}
+<button type="button" class="copy" class:copied aria-label="Copy" title="Copy" {disabled} onclick={click}>
+  {#if copied}
+    <Icon name="check" />
+  {:else}
+    <Icon name="copy" />
+  {/if}
+</button>

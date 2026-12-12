@@ -1296,23 +1296,15 @@
     e.preventDefault();
   }
 
-  type DockItem =
-    | {
-        kind: 'copy';
-        key: string;
-        disabled: boolean;
-        copy: () => Promise<boolean>;
-      }
-    | {
-        kind: 'button';
-        key: string;
-        label: string;
-        icon?: IconName;
-        rank: 'primary' | 'secondary';
-        disabled: boolean;
-        isConnect?: boolean;
-        act: (e: MouseEvent) => void;
-      };
+  type DockItem = {
+    key: string;
+    label: string;
+    icon?: IconName;
+    rank: 'primary' | 'secondary';
+    disabled: boolean;
+    isConnect?: boolean;
+    act: (e: MouseEvent) => void;
+  };
 
   const DOCK_ICONS: Partial<Record<Action, IconName>> = {
     record: 'microphone',
@@ -1321,12 +1313,11 @@
     done: 'check',
   };
 
-  /** The phone dock's main row: recovery, library entry actions, or the phase's primary/secondary actions. */
+  /** The phone dock's main row: recovery, library entry action, or the phase's primary/secondary actions. */
   const dockMain = $derived.by((): DockItem[] => {
     if (webBackend && (webNeedsRecovery || (snapshot === null && loadError !== null))) {
       return [
         {
-          kind: 'button',
           key: 'connect',
           label: 'Connect',
           rank: 'primary',
@@ -1337,7 +1328,6 @@
           },
         },
         {
-          kind: 'button',
           key: 'retryLoad',
           label: 'Try again',
           rank: 'secondary',
@@ -1349,33 +1339,22 @@
       ];
     }
     const newAction: DockItem = {
-      kind: 'button',
       key: 'new',
       label: 'New',
       icon: 'plus',
-      rank: 'secondary',
+      rank: 'primary',
       disabled: entry === null && !can('new'),
       act: () => {
         newPressed();
       },
     };
     if (entry !== null) {
-      const id = entry.id;
-      return [
-        {
-          kind: 'copy',
-          key: `entry-copy:${id}`,
-          disabled: entry.transcript === null,
-          copy: () => copyEntry(id),
-        },
-        { ...newAction, disabled: false },
-      ];
+      return [{ ...newAction, disabled: false }];
     }
     if (snapshot === null) {
       if (loadError !== null) {
         return [
           {
-            kind: 'button',
             key: 'retryLoad',
             label: 'Try again',
             rank: 'primary',
@@ -1390,23 +1369,13 @@
     }
     switch (snapshot.phase) {
       case 'idle':
-        return [{ ...newAction, rank: 'primary' }];
       case 'transcribing':
       case 'finished':
-        return [
-          {
-            kind: 'copy',
-            key: 'recorder-copy',
-            disabled: !can('copy') || draft === '',
-            copy: () => run('copy'),
-          },
-          newAction,
-        ];
+        return [newAction];
       default:
         return controlsFor(snapshot.phase)
           .filter((c) => c.rank !== 'quiet')
           .map((c): DockItem => ({
-            kind: 'button',
             key: c.action,
             label: c.label,
             ...(DOCK_ICONS[c.action] !== undefined ? { icon: DOCK_ICONS[c.action] } : {}),
@@ -1649,6 +1618,25 @@
 
   {#if phone}
     <div class="dock">
+      <div class="dock-main">
+        {#each dockMain as item (item.key)}
+          {#if item.isConnect}
+            <button
+              type="button"
+              class={item.rank}
+              disabled={item.disabled}
+              bind:this={dockConnectButton}
+              onclick={item.act}
+            >
+              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
+            </button>
+          {:else}
+            <button type="button" class={item.rank} disabled={item.disabled} onclick={item.act}>
+              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
+            </button>
+          {/if}
+        {/each}
+      </div>
       <div class="dock-top">
         <button
           type="button"
@@ -1683,27 +1671,6 @@
         >
           <Icon name="gear" size={20} />
         </button>
-      </div>
-      <div class="dock-main">
-        {#each dockMain as item (item.key)}
-          {#if item.kind === 'copy'}
-            <CopyButton variant="dock" disabled={item.disabled} copy={item.copy} />
-          {:else if item.isConnect}
-            <button
-              type="button"
-              class={item.rank}
-              disabled={item.disabled}
-              bind:this={dockConnectButton}
-              onclick={item.act}
-            >
-              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
-            </button>
-          {:else}
-            <button type="button" class={item.rank} disabled={item.disabled} onclick={item.act}>
-              {#if item.icon}<Icon name={item.icon} size={18} />{/if}{item.label}
-            </button>
-          {/if}
-        {/each}
       </div>
     </div>
   {/if}

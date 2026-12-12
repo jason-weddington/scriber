@@ -5277,11 +5277,14 @@ test('phone dock preserves browser gesture contract for microphone capture and c
     await press(page, 'Done');
     await expect(status(page)).toHaveText('Could not copy to the clipboard: phone denied. Use Copy to try again.');
 
-    // Edit draft and tap dock Copy while clipboard still rejects -> no copy RPC sent.
+    // Edit draft and tap transcript-box Copy while clipboard still rejects -> no copy RPC sent.
     const edited = 'Phone edited transcript.';
     await page.locator('#transcript').fill(edited);
+    const transcriptCopy = page.locator('.transcript-box button.copy');
+    await expect(transcriptCopy).toBeVisible();
+    await expect(page.locator('.dock-main button', { hasText: 'Copy' })).toHaveCount(0);
     const copyRpcsBefore = server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length;
-    await press(page, 'Copy');
+    await transcriptCopy.click();
     await expect
       .poll(() =>
         page.evaluate(
@@ -5299,14 +5302,14 @@ test('phone dock preserves browser gesture contract for microphone capture and c
       server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length,
     ).toBe(copyRpcsBefore);
 
-    // Switch clipboard harness to resolve -> tap dock Copy succeeds inside gesture with edited text and check icon.
+    // Switch clipboard harness to resolve -> tap transcript-box Copy succeeds inside gesture with edited text and check icon.
     await page.evaluate(() => {
       const w = window as unknown as { __clipHarness?: { mode: string } };
       if (w.__clipHarness !== undefined) w.__clipHarness.mode = 'resolve';
     });
-    await press(page, 'Copy');
+    await transcriptCopy.click();
     await expect(status(page)).toHaveText('Copied to the clipboard. Learned: EditedTerm.');
-    await expect(page.locator('.dock-main button.copied svg[data-icon="check"]')).toBeVisible();
+    await expect(page.locator('.transcript-box button.copy.copied svg[data-icon="check"]')).toBeVisible();
     await expect
       .poll(() => server.log.filter((e) => e.kind === 'rpc' && e.call === 'dictation_act' && e.action === 'copy').length)
       .toBe(copyRpcsBefore + 1);

@@ -83,11 +83,26 @@ async function expectDockGeometry(page: Page): Promise<void> {
   expect(mainBox).not.toBeNull();
   if (dockBox === null || topBox === null || mainBox === null) throw new Error('missing dock boxes');
 
+  // DOM order: .dock-main before .dock-top.
+  const childOrder = await dock.evaluate((el) =>
+    Array.from(el.children).map((c) => (c.classList.contains('dock-main') ? 'dock-main' : c.classList.contains('dock-top') ? 'dock-top' : c.className)),
+  );
+  expect(childOrder).toEqual(['dock-main', 'dock-top']);
+
+  // Grid order, 12 px top padding, 36 px bottom gap at zero inset, and phase-invariant height (157 px = 1 + 12 + 60 + 48 + 36).
+  await expect(dock).toHaveCSS('padding-top', '12px');
+  await expect(dock).toHaveCSS('padding-bottom', '36px');
+  await expect(dock).toHaveCSS('border-top-width', '1px');
   expect(dockBox.x).toBe(0);
   expect(dockBox.width).toBe(PHONE.width);
+  expect(Math.round(dockBox.height)).toBe(157);
   expect(Math.round(dockBox.y + dockBox.height)).toBe(PHONE.height);
-  expect(topBox.height).toBe(48);
   expect(mainBox.height).toBe(60);
+  expect(topBox.height).toBe(48);
+  expect(Math.round(mainBox.y - dockBox.y)).toBe(13);
+  expect(Math.round(topBox.y - (mainBox.y + mainBox.height))).toBe(0);
+  expect(Math.round(dockBox.y + dockBox.height - (topBox.y + topBox.height))).toBe(36);
+  expect(mainBox.y + mainBox.height).toBeLessThanOrEqual(topBox.y + 0.5);
 
   const libBox = await top.getByRole('button', { name: 'Library', exact: true }).boundingBox();
   const discardBox = await page.locator('.dock-discard').boundingBox();
@@ -117,14 +132,60 @@ async function expectDockGeometry(page: Page): Promise<void> {
       await expect(btn).toHaveCSS('font-size', '18px');
       boxes.push(b);
     }
-    if (boxes.length === 2) {
+    if (boxes.length === 1) {
+      expect(Math.abs((boxes[0]?.width ?? 0) - (dockBox.width - 32))).toBeLessThanOrEqual(1);
+    } else if (boxes.length === 2) {
       expect(Math.abs((boxes[0]?.width ?? 0) - (boxes[1]?.width ?? 0))).toBeLessThanOrEqual(1);
     }
   }
 
-  // Content padding reserves dock + inset space.
+  // 156 px reservation at zero inset keeps main and .library clear of the actionable dock.
   const mainPaddingBottom = await page.locator('main').evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom));
+  expect(mainPaddingBottom).toBe(168);
   expect(mainPaddingBottom).toBeGreaterThanOrEqual(dockBox.height);
+  const libraryBottom = await page.locator('#library').evaluate((el) => parseFloat(getComputedStyle(el).bottom));
+  expect(libraryBottom).toBe(156);
+  expect(PHONE.height - libraryBottom).toBeLessThanOrEqual(mainBox.y);
+}
+
+async function expectTranscriptCopyGeometry(page: Page): Promise<void> {
+  const copyBtn = page.locator('.transcript-box button.copy');
+  await expect(copyBtn).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Copy', exact: true })).toHaveCount(1);
+  await expect(copyBtn).toBeVisible();
+  await expect(copyBtn).toHaveCSS('top', '-42px');
+  await expect(copyBtn).toHaveCSS('right', '-6px');
+  await expect(copyBtn).toHaveCSS('width', '44px');
+  await expect(copyBtn).toHaveCSS('height', '44px');
+
+  const textarea = page.locator('.transcript-box textarea');
+  await expect(textarea).toHaveCSS('padding-right', '12px');
+
+  const label = page.locator('.transcript > label');
+  const [copyBox, labelBox, taBox] = await Promise.all([
+    copyBtn.boundingBox(),
+    label.boundingBox(),
+    textarea.boundingBox(),
+  ]);
+  expect(copyBox).not.toBeNull();
+  expect(labelBox).not.toBeNull();
+  expect(taBox).not.toBeNull();
+  if (copyBox === null || labelBox === null || taBox === null) throw new Error('missing transcript copy boxes');
+
+  const labelTextRight = await label.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getBoundingClientRect().right;
+  });
+
+  expect(Math.round(copyBox.width)).toBe(44);
+  expect(Math.round(copyBox.height)).toBe(44);
+  // Placed on the Transcript label row at its right edge, never overlapping the label text or textarea text.
+  expect(copyBox.x).toBeGreaterThan(labelTextRight);
+  expect(copyBox.y).toBeLessThanOrEqual(labelBox.y);
+  expect(copyBox.y + copyBox.height).toBeGreaterThanOrEqual(labelBox.y + labelBox.height);
+  expect(copyBox.y + copyBox.height).toBeLessThan(taBox.y + 10);
+  expect(Math.abs(copyBox.x + copyBox.width - (taBox.x + taBox.width + 6))).toBeLessThanOrEqual(1);
 }
 
 test.describe('one-handed iPhone layout (393 × 852)', () => {
@@ -172,6 +233,34 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     await expect(page.locator('.dock')).toBeVisible();
     await expect(page.locator('#library')).toBeHidden();
     await expect(status(page)).toHaveText('Tap New to start a dictation.');
+    expect(await page.evaluate(() => window.__mockBridge?.saved.length ?? -1)).toBe(0);
+
+    // Load a library entry and verify transcript Copy switches cleanly between phone (600 px) and wide (601 px) geometry.
+    await button(page, 'Library').click();
+    await page.locator('#library li button').first().click();
+    await expect(page.locator('#entry-transcript')).toBeVisible();
+    const copyBtn = page.locator('.transcript-box button.copy');
+    await expect(copyBtn).toHaveCSS('width', '44px');
+    await expect(copyBtn).toHaveCSS('height', '44px');
+    await expect(copyBtn).toHaveCSS('top', '-42px');
+    await expect(copyBtn).toHaveCSS('right', '-6px');
+    await expect(page.locator('.transcript-box textarea')).toHaveCSS('padding-right', '12px');
+
+    await page.setViewportSize({ width: 601, height: 852 });
+    await expect(page.locator('.dock')).toHaveCount(0);
+    await expect(copyBtn).toHaveCSS('width', '28px');
+    await expect(copyBtn).toHaveCSS('height', '28px');
+    await expect(copyBtn).toHaveCSS('top', '6px');
+    await expect(copyBtn).toHaveCSS('right', '18px');
+    await expect(page.locator('.transcript-box textarea')).toHaveCSS('padding-right', '52px');
+
+    await page.setViewportSize({ width: 600, height: 852 });
+    await expect(page.locator('.dock')).toBeVisible();
+    await expect(copyBtn).toHaveCSS('width', '44px');
+    await expect(copyBtn).toHaveCSS('height', '44px');
+    await expect(copyBtn).toHaveCSS('top', '-42px');
+    await expect(copyBtn).toHaveCSS('right', '-6px');
+    await expect(page.locator('.transcript-box textarea')).toHaveCSS('padding-right', '12px');
     expect(await page.evaluate(() => window.__mockBridge?.saved.length ?? -1)).toBe(0);
 
     // Verify App.svelte registers and unregisters its exact matchMedia('(max-width: 600px)') change listener on unmount.
@@ -247,6 +336,8 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
       return rules.join('\n');
     });
     expect(safeAreaCss).toContain('safe-area-inset-bottom');
+    expect(safeAreaCss).toContain('--dock-gap');
+    expect(safeAreaCss).toContain('--dock-height');
 
     const dock = page.locator('.dock');
     const dockTop = page.locator('.dock-top');
@@ -333,10 +424,7 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     });
     await expectCenteredTimeOnlyBand(page, true);
     await expectDiscardState(page, false);
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: true, primary: true, icon: 'copy' },
-      { label: 'New', disabled: true, primary: false, icon: 'plus' },
-    ]);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: true, primary: true, icon: 'plus' }]);
     await expectDockGeometry(page);
 
     // held transcribing -> finished (release transcribe)
@@ -350,24 +438,22 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     });
     await expectCenteredTimeOnlyBand(page, true);
     await expectDiscardState(page, true);
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
     await expectDockGeometry(page);
+    await expectTranscriptCopyGeometry(page);
 
-    // Done auto-copied once; editing draft and pressing explicit dock Copy appends edited text + shows check for 2 s.
+    // Done auto-copied once; editing draft and tapping transcript-box Copy appends edited text + shows check for 2 s.
     const copiedAfterDone = await copied(page);
     expect(copiedAfterDone).toHaveLength(1);
     const transcript = page.locator('#transcript');
-    await expect(page.locator('.transcript-box button.copy')).toBeHidden();
+    const transcriptCopy = page.locator('.transcript-box button.copy');
     const edited = 'This is part 1 of the Dictation.\n\nThis is part 2 of the dictation.';
     await transcript.fill(edited);
 
     await expectNoShift(page, statusRow, async () => {
       await expectNoShift(page, transcript, async () => {
         await expectNoShift(page, dock, async () => {
-          await button(page, 'Copy').click();
+          await transcriptCopy.click();
           await expect(status(page)).toContainText('Learned: Dictation.');
         });
       });
@@ -375,10 +461,9 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     const copiedAfterExplicit = await copied(page);
     expect(copiedAfterExplicit).toHaveLength(copiedAfterDone.length + 1);
     expect(copiedAfterExplicit.at(-1)).toBe(edited);
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'check' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    await expect(transcriptCopy).toHaveClass(/\bcopied\b/);
+    await expect(transcriptCopy.locator('svg[data-icon="check"]')).toBeVisible();
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
 
     // Contextual Undo action is reachable without shifting nearby content.
     const undoBtn = button(page, 'Undo');
@@ -393,10 +478,24 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
 
     // Check icon reverts to copy after 2000 ms.
     await page.clock.runFor(2100);
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    await expect(transcriptCopy).not.toHaveClass(/\bcopied\b/);
+    await expect(transcriptCopy.locator('svg[data-icon="copy"]')).toBeVisible();
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
+
+    // Shortened viewport (simulating the iOS keyboard open): focused textarea keeps transcript-box Copy visible and reachable.
+    await page.setViewportSize({ width: 393, height: 380 });
+    await transcript.focus();
+    await expect(transcript).toBeFocused();
+    await expect(transcriptCopy).toBeInViewport();
+    const [shortCopyBox, shortDockBox] = await Promise.all([transcriptCopy.boundingBox(), dock.boundingBox()]);
+    expect(shortCopyBox).not.toBeNull();
+    expect(shortDockBox).not.toBeNull();
+    if (shortCopyBox === null || shortDockBox === null) throw new Error('missing shortened viewport boxes');
+    expect(shortCopyBox.y).toBeGreaterThanOrEqual(0);
+    expect(shortCopyBox.y + shortCopyBox.height).toBeLessThanOrEqual(shortDockBox.y);
+    await transcriptCopy.click();
+    await expect(transcriptCopy).toHaveClass(/\bcopied\b/);
+    await expect(transcriptCopy.locator('svg[data-icon="check"]')).toBeVisible();
   });
 
   test('Discard resets ready, recording, paused, and finished sessions cleanly', async ({ page }) => {
@@ -431,10 +530,8 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
 
     await button(page, 'Retry').click();
     await expect(page.locator('#transcript')).toHaveValue('This is part 1 of the dictation.');
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
+    await expectTranscriptCopyGeometry(page);
   });
 
   test('handles model unavailability, empty draft, startup loading, and non-web load error on phone', async ({ page }) => {
@@ -461,19 +558,19 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
       });
     });
 
-    // 3. Empty draft disables Copy (both silent mic and manual clear).
+    // 3. Empty draft disables transcript-box Copy (both silent mic and manual clear).
     await open(page, { mic: 'silent' });
     await press(page, 'New', 'Record', 'Done');
     await expect(status(page)).toContainText('No speech was heard.');
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: true, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
     await expectDiscardState(page, true);
+    const silentCopy = page.locator('.transcript-box button.copy');
+    await expect(silentCopy).toBeVisible();
+    await expect(silentCopy).toBeDisabled();
     await page.locator('#transcript').fill('Manual text');
-    await expect(button(page, 'Copy')).toBeEnabled();
+    await expect(silentCopy).toBeEnabled();
     await page.locator('#transcript').fill('');
-    await expect(button(page, 'Copy')).toBeDisabled();
+    await expect(silentCopy).toBeDisabled();
 
     // 4. Startup loading reserves status-row and fixed dock with zero shift when snapshot arrives.
     await open(page, { hold: 'dictation_state' });
@@ -530,19 +627,24 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     expect(accent.btnBorder).not.toBe('rgba(0, 0, 0, 0)');
     expect(accent.btnColor).toBeTruthy();
 
-    // Fixed between band and dock, covering main.
-    const [bandBox, dockBox, libBox] = await Promise.all([
+    // Fixed between band and dock, covering main, with the 156 px dock reservation keeping .library clear of the actionable dock.
+    const [bandBox, dockBox, dockMainBox, libBox] = await Promise.all([
       page.locator('.band').boundingBox(),
       page.locator('.dock').boundingBox(),
+      page.locator('.dock-main').boundingBox(),
       library.boundingBox(),
     ]);
     expect(bandBox).not.toBeNull();
     expect(dockBox).not.toBeNull();
+    expect(dockMainBox).not.toBeNull();
     expect(libBox).not.toBeNull();
-    if (bandBox === null || dockBox === null || libBox === null) throw new Error('missing overlay boxes');
+    if (bandBox === null || dockBox === null || dockMainBox === null || libBox === null)
+      throw new Error('missing overlay boxes');
     expect(libBox.x).toBe(0);
     expect(libBox.width).toBe(PHONE.width);
     expect(libBox.y).toBe(bandBox.height);
+    expect(Math.round(PHONE.height - (libBox.y + libBox.height))).toBe(156);
+    expect(libBox.y + libBox.height).toBeLessThanOrEqual(dockMainBox.y);
     expect(Math.abs(libBox.y + libBox.height - dockBox.y)).toBeLessThanOrEqual(1);
 
     // Row typography and height >= 60 px.
@@ -562,7 +664,7 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
       expect(insideMain).toBe(false);
     }
 
-    // Hold library_get: pick closes overlay immediately, focuses entry heading, Copy stays disabled until transcript arrives.
+    // Hold library_get: pick closes overlay immediately, focuses entry heading, Copy is absent until transcript arrives.
     await hold(page, 'library_get');
     await library.locator('li button').nth(1).click();
     await expect(library).toBeHidden();
@@ -571,50 +673,48 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     await expect(page.locator('.entry-heading')).toBeFocused();
     await expectCenteredTimeOnlyBand(page, false);
     await expectDiscardState(page, false);
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: true, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
+    await expectDockGeometry(page);
+    await expect(page.locator('.transcript-box button.copy')).toHaveCount(0);
 
-    // Release library_get -> Copy becomes enabled; explicit Copy appends fixture text and shows check.
+    // Release library_get -> transcript-box Copy appears on the Transcript label row; tapping copies fixture text and shows check.
     await release(page, 'library_get');
     await expect(page.locator('#entry-transcript')).toHaveValue('This is preloaded recording number 2.');
-    await expect(button(page, 'Copy')).toBeEnabled();
+    await expectTranscriptCopyGeometry(page);
+    const entryCopy = page.locator('.transcript-box button.copy');
+    await expect(entryCopy).toBeEnabled();
     const beforeCopy = await copied(page);
-    await button(page, 'Copy').click();
+    await entryCopy.click();
     await expect(page.locator('.entry-status')).toHaveText('Copied to the clipboard.');
     const afterCopy = await copied(page);
     expect(afterCopy).toHaveLength(beforeCopy.length + 1);
     expect(afterCopy.at(-1)).toBe('This is preloaded recording number 2.');
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'check' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    await expect(entryCopy).toHaveClass(/\bcopied\b/);
+    await expect(entryCopy.locator('svg[data-icon="check"]')).toBeVisible();
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
 
     // Picking a different entry resets CopyButton state (keyed by entry id).
     await dockLib.click();
     await library.locator('li button').nth(0).click();
     await expect(page.locator('#entry-transcript')).toHaveValue('This is preloaded recording number 1.');
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: false, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    await expectTranscriptCopyGeometry(page);
+    await expect(entryCopy).not.toHaveClass(/\bcopied\b/);
+    await expect(entryCopy.locator('svg[data-icon="copy"]')).toBeVisible();
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
 
     // New returns to recorder.
     await button(page, 'New').click();
     await expect(status(page)).toHaveText('Tap Record and start talking.');
     expect(await page.evaluate(() => window.__mockBridge?.saved.length ?? -1)).toBe(0);
 
-    // Failed entry read closes overlay, shows alert, leaves Copy disabled.
+    // Failed entry read closes overlay, shows alert, omits transcript-box Copy, keeps sole primary New in dock.
     await open(page, { library: '2', fail: 'library_get' });
     await button(page, 'Library').click();
     await page.locator('#library li button').first().click();
     await expect(page.locator('#library')).toBeHidden();
     await expect(page.getByRole('main').getByRole('alert')).toHaveText('Mock failure: library_get');
-    expect(await dockMainButtons(page)).toEqual([
-      { label: 'Copy', disabled: true, primary: true, icon: 'copy' },
-      { label: 'New', disabled: false, primary: false, icon: 'plus' },
-    ]);
+    await expect(page.locator('.transcript-box button.copy')).toHaveCount(0);
+    expect(await dockMainButtons(page)).toEqual([{ label: 'New', disabled: false, primary: true, icon: 'plus' }]);
   });
 
   test('Settings and Notices phone sheet geometry, EngineChoice full-card selection, cold focus, and visible-gear focus return', async ({
@@ -801,9 +901,9 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
         await expect(page.locator('#transcript')).toBeVisible();
         await expectNoViolations(page);
 
-        // Finished, just copied (dock Copy check state)
-        await button(page, 'Copy').click();
-        await expect(page.locator('.dock-main button.copied')).toBeVisible();
+        // Finished, just copied (transcript-box Copy check state)
+        await page.locator('.transcript-box button.copy').click();
+        await expect(page.locator('.transcript-box button.copy.copied')).toBeVisible();
         await expectNoViolations(page);
       });
 
