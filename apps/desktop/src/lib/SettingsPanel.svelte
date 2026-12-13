@@ -25,6 +25,7 @@
   // be read) and opens Notices in the same dialog.
   import { tick, untrack } from 'svelte';
 
+  import Dropdown from './Dropdown.svelte';
   import EngineChoice from './EngineChoice.svelte';
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
   import Icon from './Icon.svelte';
@@ -120,6 +121,9 @@
   let closeButton = $state<HTMLButtonElement>();
   let connectButton = $state<HTMLButtonElement>();
   let noticesButton = $state<HTMLButtonElement>();
+  let silenceDropdown = $state<{ dismiss: () => void }>();
+  let cleanupDropdown = $state<{ dismiss: () => void }>();
+  let summaryDropdown = $state<{ dismiss: () => void }>();
   // Which shortcut button is capturing the next key press, and why the last
   // press was refused.
   let armed = $state<'toggle' | 'pause' | null>(null);
@@ -146,11 +150,18 @@
     return dialog?.querySelector<HTMLInputElement>('input[type="radio"][name="speech-model"]:checked:not(:disabled)') ?? null;
   }
 
+  function closeDropdowns(): void {
+    silenceDropdown?.dismiss();
+    cleanupDropdown?.dismiss();
+    summaryDropdown?.dismiss();
+  }
+
   /** Synchronously closes the native modal without firing the user-dismissal callback. */
   export function closeDialog(): void {
     wasOpen = false;
     showNotices = false;
     pendingFallbackFocus = false;
+    closeDropdowns();
     if (dialog?.open) {
       closingProgrammatically = true;
       dialog.close();
@@ -195,6 +206,7 @@
     wasOpen = false;
     showNotices = false;
     pendingFallbackFocus = false;
+    closeDropdowns();
     if (closingProgrammatically) {
       closingProgrammatically = false;
       return;
@@ -210,10 +222,6 @@
 
   // The installed models, once listed; null while loading or when Ollama is down.
   const listed = $derived(models !== null && !ollamaDown ? models : null);
-
-  // Each option carries its own `selected` (and its value through a spread):
-  // Svelte compiles `<select value>` and `<option {value}>` to an inline
-  // `?? ''` fallback that a string value never takes.
 
   /** A dropdown's options for the saved model `value`, as [value, text] pairs. */
   function options(value: string): [string, string][] {
@@ -309,18 +317,17 @@
   {/if}
   <h3 class="section">Recording</h3>
   <label for="silence-split">Split into parts at a pause</label>
-  <select
+  <Dropdown
+    bind:this={silenceDropdown}
     id="silence-split"
+    label="Split into parts at a pause"
     disabled={!settingsReady}
-    onchange={(e) => {
-      onsilencesplit(Number(e.currentTarget.value));
+    value={String(settings.silenceSplitMs)}
+    options={splits(settings.silenceSplitMs).map(([ms, text]): [string, string] => [String(ms), text])}
+    onchange={(v: string) => {
+      onsilencesplit(Number(v));
     }}
-  >
-    {#each splits(settings.silenceSplitMs) as [ms, text] (ms)}
-      {@const value = String(ms)}
-      <option {...{ value }} selected={ms === settings.silenceSplitMs}>{text}</option>
-    {/each}
-  </select>
+  />
   {#if !web}
     <div class="vocabulary" role="group" aria-label="Toggle dictation shortcut">
       <span class="caption" aria-hidden="true">Toggle dictation shortcut</span>
@@ -423,17 +430,15 @@
     Enable post-processing with local AI (Ollama)
   </label>
   <label for="cleanup-model">Post-processing model</label>
-  <select
+  <Dropdown
+    bind:this={cleanupDropdown}
     id="cleanup-model"
+    label="Post-processing model"
     disabled={!settingsReady || listed === null}
-    onchange={(e) => {
-      oncleanupmodel(e.currentTarget.value);
-    }}
-  >
-    {#each options(settings.cleanupModel) as [value, text] (value)}
-      <option {...{ value }} selected={value === settings.cleanupModel}>{text}</option>
-    {/each}
-  </select>
+    value={settings.cleanupModel}
+    options={options(settings.cleanupModel)}
+    onchange={oncleanupmodel}
+  />
   <label class="switch">
     <input
       type="checkbox"
@@ -447,17 +452,15 @@
     Generate library titles with local AI (Ollama)
   </label>
   <label for="summary-model">Title model</label>
-  <select
+  <Dropdown
+    bind:this={summaryDropdown}
     id="summary-model"
+    label="Title model"
     disabled={!settingsReady || listed === null}
-    onchange={(e) => {
-      onsummarymodel(e.currentTarget.value);
-    }}
-  >
-    {#each options(settings.summaryModel) as [value, text] (value)}
-      <option {...{ value }} selected={value === settings.summaryModel}>{text}</option>
-    {/each}
-  </select>
+    value={settings.summaryModel}
+    options={options(settings.summaryModel)}
+    onchange={onsummarymodel}
+  />
   {#if web}
     <div class="vocabulary" role="group" aria-label="Server">
       <span class="caption" aria-hidden="true">Server</span>

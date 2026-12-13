@@ -72,6 +72,20 @@ test('every control in Settings is reachable inside the modal scroll body at a c
   await button(page, 'Settings').click();
   const body = page.locator('#settings .settings-body');
   await expect(body).toBeVisible();
+  const shrinks = await body.locator(':scope > *').evaluateAll((els) => els.map((el) => getComputedStyle(el).flexShrink));
+  expect(shrinks.length).toBeGreaterThan(0);
+  expect(shrinks.every((s) => s === '0'), 'every .settings-body direct child must resist flex-shrink').toBe(true);
+  for (const id of ['#silence-split', '#cleanup-model', '#summary-model']) {
+    const trigger = page.locator(id);
+    await trigger.scrollIntoViewIfNeeded();
+    const box = await trigger.boundingBox();
+    expect(box, `${id} bounding box`).not.toBeNull();
+    expect(box?.height ?? 0, `${id} desktop trigger height >= 32 px`).toBeGreaterThanOrEqual(32);
+    expect(
+      await trigger.evaluate((el) => el.scrollHeight <= el.clientHeight + 1),
+      `${id} must not clip vertically`,
+    ).toBe(true);
+  }
   await expectEveryItemReachable(body.locator(':scope > :not(.engines), :scope > .engines > .engine'), {
     container: body,
     checkAll: true,

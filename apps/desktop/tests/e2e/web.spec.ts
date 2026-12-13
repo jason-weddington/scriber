@@ -3090,16 +3090,20 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toHaveCount(0);
     await expect(dialog.getByRole('switch')).toHaveCount(2);
 
-    await expect(dialog.getByLabel('Split into parts at a pause')).toHaveValue('1500');
+    const splitButton = dialog.getByRole('button', { name: 'Split into parts at a pause' });
+    const cleanupButton = dialog.getByRole('button', { name: 'Post-processing model' });
+    const summaryButton = dialog.getByRole('button', { name: 'Title model' });
+    await expect(splitButton).toHaveText('1.5 s');
     await expect(dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).not.toBeChecked();
     await expect(dialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' })).toBeChecked();
-    await expect(dialog.getByRole('combobox', { name: 'Post-processing model' })).toHaveValue('qwen3.8:27b-mlx');
-    await expect(dialog.getByRole('combobox', { name: 'Title model' })).toHaveValue('gemma3:4b');
+    await expect(cleanupButton).toHaveText('qwen3.8:27b-mlx');
+    await expect(summaryButton).toHaveText('gemma3:4b');
     await expect(dialog.getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
     await expect(dialog.getByText('Scriber 0.12.0-web3')).toBeVisible();
 
     // Shared setting round-trip preserves full Settings shape including every hidden Mac-only field.
-    await dialog.getByLabel('Split into parts at a pause').selectOption('4000');
+    await splitButton.click();
+    await dialog.getByRole('listbox', { name: 'Split into parts at a pause' }).getByRole('option', { name: '4 s', exact: true }).click();
     await expect.poll(() => savedPayload).toEqual({
       ...initialSettings,
       silenceSplitMs: 4000,
@@ -3110,14 +3114,16 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
       silenceSplitMs: 4000,
       cleanup: true,
     });
-    await dialog.getByRole('combobox', { name: 'Post-processing model' }).selectOption('gemma3:4b');
+    await cleanupButton.click();
+    await dialog.getByRole('listbox', { name: 'Post-processing model' }).getByRole('option', { name: 'gemma3:4b', exact: true }).click();
     await expect.poll(() => savedPayload).toEqual({
       ...initialSettings,
       silenceSplitMs: 4000,
       cleanup: true,
       cleanupModel: 'gemma3:4b',
     });
-    await dialog.getByRole('combobox', { name: 'Title model' }).selectOption('qwen3.8:27b-mlx');
+    await summaryButton.click();
+    await dialog.getByRole('listbox', { name: 'Title model' }).getByRole('option', { name: 'qwen3.8:27b-mlx', exact: true }).click();
     await expect.poll(() => savedPayload).toEqual({
       ...initialSettings,
       silenceSplitMs: 4000,
@@ -3836,7 +3842,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     await expect(connectDialog).toBeHidden();
     await expect(settingsDialog).toBeVisible();
     await expect.poll(() => releaseSettingsB !== null).toBe(true);
-    await expect(settingsDialog.getByLabel('Split into parts at a pause')).toBeDisabled();
+    await expect(settingsDialog.getByRole('button', { name: 'Split into parts at a pause' })).toBeDisabled();
     await expect(settingsDialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).toBeDisabled();
     await expect(settingsDialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' })).toBeDisabled();
 
@@ -3856,8 +3862,9 @@ test('changing normalized origin clears prior server data, blocks stale completi
     // Release Server B's settings_get -> controls unlock with Server B's values!
     const releaseB = releaseSettingsB as (() => void) | null;
     releaseB?.();
-    await expect(settingsDialog.getByLabel('Split into parts at a pause')).toBeEnabled();
-    await expect(settingsDialog.getByLabel('Split into parts at a pause')).toHaveValue('4000');
+    const splitBtnB = settingsDialog.getByRole('button', { name: 'Split into parts at a pause' });
+    await expect(splitBtnB).toBeEnabled();
+    await expect(splitBtnB).toHaveText('4 s');
     await expect(settingsDialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).not.toBeChecked();
     await expect(settingsDialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' })).not.toBeChecked();
     await expect(settingsDialog.getByText('Scriber 2.0.0-B')).toBeVisible();
@@ -4311,12 +4318,13 @@ test('overlapping full Settings saves and an observed remote model switch preser
     await openWeb(page, server.url);
     await button(page, 'Settings').click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
-    const split = dialog.getByLabel('Split into parts at a pause');
+    const split = dialog.getByRole('button', { name: 'Split into parts at a pause' });
     const cleanup = dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' });
     await expect(dialog.locator('.engine[data-model="whisper-large-v3-turbo"] input[type="radio"]')).toBeChecked();
 
     // 1. Start first Settings write (silenceSplitMs: 2500), held on the server.
-    await split.selectOption('2500');
+    await split.click();
+    await dialog.getByRole('listbox', { name: 'Split into parts at a pause' }).getByRole('option', { name: '2.5 s', exact: true }).click();
     await expect.poll(() => sentSettings.length).toBe(1);
     expect(sentSettings[0]?.silenceSplitMs).toBe(2500);
     expect(sentSettings[0]?.speechModel).toBe('');

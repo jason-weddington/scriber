@@ -27,6 +27,7 @@
 //   ?libraryWidth=<n>   the drawer starts at that width in the settings
 //   ?ollama=down          the summarizer fails, so each entry keeps its excerpt, and ollama_models
 //                         rejects with "Local AI needs Ollama: connection refused."
+//   ?manyModels=1         ollama_models answers a long list of 12 installed models (MOCK_MANY_MODELS)
 //   ?summaryModel=<name>  the summary model starts as that name in the settings (else '', the default)
 //   ?cleanupModel=<name>  the post-processing model starts as that name in the settings (else '')
 //   ?cleanup=on           post-processing with the local model starts on in the settings
@@ -261,6 +262,22 @@ export const MOCK_DEFAULT_MODEL = 'qwen3.8:27b-mlx';
 
 /** The models the mock Ollama has installed, sorted. */
 export const MOCK_MODELS: readonly string[] = ['gemma3:4b', 'qwen3.8:27b-mlx'];
+
+/** The extended installed model list answered under ?manyModels=1. */
+export const MOCK_MANY_MODELS: readonly string[] = [
+  'gemma3:4b',
+  'qwen3.8:27b-mlx',
+  'deepseek-r2:14b',
+  'gemma3:12b',
+  'gemma3:27b',
+  'glm-5.3:9b',
+  'llama4:8b',
+  'mistral-small4:24b',
+  'phi5:14b',
+  'qwen3.8:8b',
+  'qwen3.8:14b',
+  'qwen3-coder:30b',
+];
 
 /** Why ollama_models rejects under ?ollama=down. */
 export const OLLAMA_DOWN = 'Local AI needs Ollama: connection refused.';
@@ -709,6 +726,7 @@ export class Mock {
   private readonly picked: string | null;
   private readonly attempts = new Map<number, number>();
   private readonly ollamaDown: boolean;
+  private readonly manyModels: boolean;
   private entries: (LibraryEntry & { transcript: string })[] = [];
   private libraryRevision = 0;
   private modelListings = 0;
@@ -778,6 +796,7 @@ export class Mock {
     this.failing = params.get('fail');
     this.fullscreenOn = params.get('fullscreen') === '1';
     this.ollamaDown = params.get('ollama') === 'down';
+    this.manyModels = params.get('manyModels') === '1';
     const initialSpeechModel = parseSpeechModel(params.get('speechModel') ?? undefined);
     this.requestedModel = initialSpeechModel;
     this.settings = {
@@ -1074,7 +1093,7 @@ export class Mock {
     this.modelListings += 1;
     await this.gate('ollama_models');
     if (this.ollamaDown) throw new Error(OLLAMA_DOWN);
-    return [...MOCK_MODELS];
+    return this.manyModels ? [...MOCK_MANY_MODELS] : [...MOCK_MODELS];
   }
 
   /** The input devices: the default and the others (see ?inputs= and setInputs). */

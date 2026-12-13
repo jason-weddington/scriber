@@ -648,9 +648,69 @@ button.icon {
   padding: 12px 14px;
 }
 
-.settings select {
+/* A scrolling column never squeezes its rows: each keeps its own height. */
+.settings-body > * {
+  flex-shrink: 0;
+}
+
+/* Scriber's drop-down (Dropdown.svelte): a field-like button with a chevron, and an in-page listbox. */
+button.dropdown {
+  position: relative;
   width: 100%;
-  min-height: 30px;
+  min-height: 32px;
+  padding: 0 30px 0 10px;
+  justify-content: flex-start;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  line-height: 1.4;
+}
+
+button.dropdown .dropdown-value {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+button.dropdown .chevron {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  margin-top: -6px;
+  color: var(--muted);
+}
+
+button.dropdown[aria-expanded='true'] {
+  border-color: var(--accent-ink);
+}
+
+.dropdown-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+}
+
+.dropdown-popover {
+  position: fixed;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--floating);
+}
+
+.dropdown-search {
+  flex-shrink: 0;
+  margin: 0 0 4px;
+  min-height: 32px;
   padding: 4px 8px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
@@ -659,9 +719,50 @@ button.icon {
   font: inherit;
 }
 
-.settings select:focus-visible {
-  outline: 2px solid var(--accent-ink);
-  outline-offset: 2px;
+.dropdown-popover [role='listbox'] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.dropdown-popover [role='listbox']:focus {
+  outline: none;
+}
+
+.dropdown-popover [role='option'],
+.dropdown-popover .none {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.dropdown-popover [role='option'].active {
+  background-color: var(--bg);
+}
+
+.dropdown-popover .check {
+  flex: 0 0 1em;
+  width: 1em;
+  color: var(--accent-ink);
+}
+
+.dropdown-popover .dropdown-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdown-popover .none {
+  margin: 0;
+  color: var(--muted);
+  cursor: default;
 }
 
 .settings .note {
@@ -1108,7 +1209,9 @@ button:active:not(:disabled, [aria-current='true']) {
     font-size: 15px;
   }
 
-  .settings select,
+  button.dropdown,
+  .dropdown-search,
+  .dropdown-popover [role='option'],
   .vocabulary input,
   .settings input[type='text'],
   .settings input[type='url'],

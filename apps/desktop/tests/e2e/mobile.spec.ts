@@ -750,10 +750,16 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     expect(closeBox?.width ?? 0).toBeGreaterThanOrEqual(44);
     expect(closeBox?.height ?? 0).toBeGreaterThanOrEqual(44);
 
-    const silenceSelect = dialog.locator('#silence-split');
-    await silenceSelect.scrollIntoViewIfNeeded();
-    await expect(silenceSelect).toHaveCSS('font-size', '16px');
-    expect((await silenceSelect.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    const silenceButton = dialog.getByRole('button', { name: 'Split into parts at a pause' });
+    await silenceButton.scrollIntoViewIfNeeded();
+    await expect(silenceButton).toHaveCSS('font-size', '16px');
+    expect((await silenceButton.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    for (const name of ['Post-processing model', 'Title model']) {
+      const trigger = dialog.getByRole('button', { name });
+      await trigger.scrollIntoViewIfNeeded();
+      await expect(trigger).toHaveCSS('font-size', '16px');
+      expect((await trigger.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    }
 
     const vocabInput = dialog.getByRole('textbox', { name: 'Vocabulary file', exact: true });
     await vocabInput.scrollIntoViewIfNeeded();
@@ -850,12 +856,53 @@ test.describe('one-handed iPhone layout (393 × 852)', () => {
     await button(page, 'Settings').click();
     const settingsBody = page.locator('#settings .settings-body');
     await expect(settingsBody).toBeVisible();
-    const controls: Locator = settingsBody.locator('input:not([disabled]), select:not([disabled]), button:not([disabled])');
+    const controls: Locator = settingsBody.locator('input:not([disabled]), button:not([disabled])');
     await expectEveryItemReachable(controls, {
       minItems: 4,
       container: settingsBody,
       checkAll: true,
     });
+  });
+
+  test('phone dropdown touch targets (>= 44 px) and overflowing option list reachability', async ({ page }) => {
+    await open(page, { manyModels: '1' });
+    await button(page, 'Settings').click();
+    const dialog = page.locator('#settings');
+    await expect(dialog).toBeVisible();
+
+    const trigger = dialog.getByRole('button', { name: 'Post-processing model' });
+    await expect(trigger).toBeEnabled();
+    await trigger.scrollIntoViewIfNeeded();
+    await expect(trigger).toHaveCSS('font-size', '16px');
+    expect((await trigger.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+    await trigger.click();
+    const search = dialog.getByRole('searchbox', { name: 'Search models' });
+    await expect(search).toBeVisible();
+    await expect(search).toHaveCSS('font-size', '16px');
+    expect((await search.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+    const listbox = dialog.getByRole('listbox', { name: 'Post-processing model' });
+    const options = listbox.getByRole('option');
+    await expect(options).toHaveCount(12);
+    await expect(options.first()).toHaveCSS('font-size', '16px');
+    const heights = await options.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(heights.every((h) => h >= 44), `expected every phone option >= 44 px, got ${JSON.stringify(heights)}`).toBe(true);
+
+    await expectEveryItemReachable(options, {
+      minItems: 12,
+      container: listbox,
+      checkAll: true,
+    });
+
+    // Also verify touch target sizes at the exact 600 px mobile breakpoint.
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 600, height: 852 });
+    await trigger.scrollIntoViewIfNeeded();
+    expect((await trigger.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    await trigger.click();
+    expect((await search.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    expect((await options.first().boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   });
 
   for (const colorScheme of ['light', 'dark'] as const) {

@@ -253,6 +253,41 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('settings dropdown popover', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page, { manyModels: '1' });
+          await button(page, 'Settings').click();
+          const dialog = page.getByRole('dialog', { name: 'Settings' });
+          const cleanupTrigger = dialog.locator('#cleanup-model');
+          const summaryTrigger = dialog.locator('#summary-model');
+          const settingsStatusRow = dialog.locator('.status-row');
+          await expect(cleanupTrigger).toBeEnabled();
+          // Bring the trigger into view first so clicking it does not scroll the modal body.
+          await cleanupTrigger.scrollIntoViewIfNeeded();
+          await nextFrame(page);
+          await expectNoShift(page, dialog, async () => {
+            await expectNoShift(page, cleanupTrigger, async () => {
+              await expectNoShift(page, summaryTrigger, async () => {
+                await expectNoShift(page, settingsStatusRow, async () => {
+                  await cleanupTrigger.click();
+                  await expect(dialog.getByRole('listbox', { name: 'Post-processing model' })).toBeVisible();
+                });
+              });
+            });
+          });
+          await expectNoShift(page, dialog, async () => {
+            await expectNoShift(page, cleanupTrigger, async () => {
+              await expectNoShift(page, summaryTrigger, async () => {
+                await expectNoShift(page, settingsStatusRow, async () => {
+                  await page.keyboard.press('Escape');
+                  await expect(dialog.getByRole('listbox', { name: 'Post-processing model' })).toHaveCount(0);
+                });
+              });
+            });
+          });
+          await rowHeight(page);
+        });
+
         test('settings and notices', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page);

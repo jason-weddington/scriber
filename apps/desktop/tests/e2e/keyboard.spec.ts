@@ -212,11 +212,104 @@ test('Space on the focused summary model dropdown sends no action', async ({ pag
   await key(page, 'Meta+n');
   await expect(status(page)).toHaveText('Click Record and start talking.');
   await button(page, 'Settings').click();
-  const dropdown = page.getByRole('combobox', { name: 'Title model' });
+  const dropdown = page.getByRole('button', { name: 'Title model' });
   await expect(dropdown).toBeEnabled();
   await dropdown.focus();
   await key(page, 'Space');
+  await expect(page.getByRole('listbox', { name: 'Title model' })).toBeVisible();
   expect(await acts(page)).toEqual(['new']);
+});
+
+test('Settings dropdown keyboard navigation, nested Escape, and Tab focus advancement', async ({ page }) => {
+  await open(page);
+  await button(page, 'Settings').click();
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  const split = dialog.getByRole('button', { name: 'Split into parts at a pause' });
+  const toggleShortcut = dialog.getByRole('button', { name: /Toggle dictation shortcut/ });
+
+  // ArrowDown opens the listbox on the trigger and focuses the listbox.
+  await split.focus();
+  await expect(split).toHaveAttribute('aria-expanded', 'false');
+  await key(page, 'ArrowDown');
+  await expect(split).toHaveAttribute('aria-expanded', 'true');
+  const splitListbox = dialog.getByRole('listbox', { name: 'Split into parts at a pause' });
+  await expect(splitListbox).toBeFocused();
+  await expect(splitListbox).toHaveAttribute('aria-activedescendant', 'silence-split-opt-0');
+
+  // ArrowDown, End, Home, ArrowUp navigate active options.
+  await key(page, 'ArrowDown');
+  await expect(splitListbox).toHaveAttribute('aria-activedescendant', 'silence-split-opt-1');
+  await key(page, 'End');
+  await expect(splitListbox).toHaveAttribute('aria-activedescendant', 'silence-split-opt-3');
+  await key(page, 'Home');
+  await expect(splitListbox).toHaveAttribute('aria-activedescendant', 'silence-split-opt-0');
+  await key(page, 'ArrowDown');
+  await key(page, 'ArrowDown');
+  await key(page, 'ArrowUp');
+  await expect(splitListbox).toHaveAttribute('aria-activedescendant', 'silence-split-opt-1');
+
+  // Escape closes ONLY the open list, leaves Settings open, restores focus to trigger, saves nothing.
+  await key(page, 'Escape');
+  await expect(splitListbox).toHaveCount(0);
+  await expect(split).toHaveAttribute('aria-expanded', 'false');
+  await expect(dialog).toBeVisible();
+  await expect(split).toBeFocused();
+  await expect(split).toHaveText('Off');
+
+  // ArrowUp opens again; ArrowDown + Enter commits choice and restores trigger focus.
+  await key(page, 'ArrowUp');
+  await expect(splitListbox).toBeVisible();
+  await key(page, 'ArrowDown');
+  await key(page, 'ArrowDown');
+  await key(page, 'Enter');
+  await expect(splitListbox).toHaveCount(0);
+  await expect(split).toHaveText('2.5 s');
+  await expect(split).toBeFocused();
+  await expect.poll(async () => page.evaluate(() => window.__mockBridge?.saved.at(-1)?.silenceSplitMs)).toBe(2500);
+
+  // Reopen with Enter; Tab closes the list and advances focus to the next Settings control.
+  await key(page, 'Enter');
+  await expect(splitListbox).toBeVisible();
+  await key(page, 'Tab');
+  await expect(splitListbox).toHaveCount(0);
+  await expect(split).toHaveAttribute('aria-expanded', 'false');
+  await expect(dialog).toBeVisible();
+  await expect(toggleShortcut).toBeFocused();
+});
+
+test('searchable Settings dropdown supports Escape to close only the list and Tab to close and advance focus', async ({
+  page,
+}) => {
+  await open(page, { manyModels: '1' });
+  await button(page, 'Settings').click();
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  const cleanup = dialog.getByRole('button', { name: 'Post-processing model' });
+  const summariesSwitch = dialog.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' });
+  await expect(cleanup).toBeEnabled();
+
+  await cleanup.focus();
+  await key(page, 'ArrowDown');
+  const search = dialog.getByRole('searchbox', { name: 'Search models' });
+  const listbox = dialog.getByRole('listbox', { name: 'Post-processing model' });
+  await expect(search).toBeFocused();
+
+  await search.fill('qwen');
+  await key(page, 'ArrowDown');
+  await expect(listbox).toHaveAttribute('aria-activedescendant', 'cleanup-model-opt-1');
+
+  // Escape from search input closes only the popover and restores focus to trigger.
+  await key(page, 'Escape');
+  await expect(listbox).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(cleanup).toBeFocused();
+
+  // Reopen and Tab closes the popover and moves focus to the following switch.
+  await key(page, 'Enter');
+  await expect(search).toBeFocused();
+  await key(page, 'Tab');
+  await expect(listbox).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(summariesSwitch).toBeFocused();
 });
 
 test('Space and Return while a library entry is shown send no action', async ({ page }) => {
@@ -658,9 +751,9 @@ test('⌘, lists the models once and does nothing while Settings is open', async
   expect(await listings(page)).toBe(0);
   await key(page, 'Meta+Comma');
   await expect(settings(page)).toBeVisible();
-  const model = page.getByRole('combobox', { name: 'Title model' });
+  const model = page.getByRole('button', { name: 'Title model' });
   await expect(model).toBeEnabled();
-  await expect.poll(() => model.locator('option').allTextContents()).toEqual(['gemma3:4b', 'qwen3.8:27b-mlx']);
+  await expect(model).toHaveText('qwen3.8:27b-mlx');
   expect(await listings(page)).toBe(1);
   await key(page, 'Meta+Comma');
   await nextFrame(page);

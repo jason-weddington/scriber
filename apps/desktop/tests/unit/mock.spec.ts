@@ -32,6 +32,7 @@ import {
   MOCK_DEFAULT_MODEL,
   MOCK_EFFECTIVE_MODEL,
   MOCK_INPUTS,
+  MOCK_MANY_MODELS,
   MOCK_MODELS,
   MOCK_SUMMARY,
   MOCK_VOCABULARY,
@@ -707,6 +708,9 @@ test('the installed models are listed, counted, and fail under ?ollama=down', as
   const down = new Mock('?ollama=down');
   await expect(down.ollamaModels()).rejects.toThrow(/^Local AI needs Ollama: connection refused\.$/);
   expect(down.handle.modelListings).toBe(1);
+  const many = new Mock('?manyModels=1');
+  expect(await many.ollamaModels()).toEqual(MOCK_MANY_MODELS);
+  expect(many.handle.modelListings).toBe(1);
 });
 
 test('a held listing waits for its release', async () => {

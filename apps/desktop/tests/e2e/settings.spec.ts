@@ -315,19 +315,53 @@ const MODELS = ['gemma3:4b', MODEL];
 const DOWN_NOTE = 'Local AI needs Ollama. Start Ollama, then reopen Settings.';
 
 function summaryModel(page: Page) {
-  return page.getByRole('combobox', { name: 'Title model' });
+  return page.getByRole('button', { name: 'Title model' });
 }
 
 function cleanupModel(page: Page) {
-  return page.getByRole('combobox', { name: 'Post-processing model' });
+  return page.getByRole('button', { name: 'Post-processing model' });
 }
 
 function summarySwitch(page: Page) {
   return page.getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' });
 }
 
-async function optionTexts(select: ReturnType<typeof summaryModel>): Promise<string[]> {
-  return select.locator('option').allTextContents();
+async function readDropdownOptions(
+  page: Page,
+  trigger: ReturnType<typeof summaryModel>,
+  label: string,
+): Promise<{ texts: string[]; selected: string[] }> {
+  await trigger.scrollIntoViewIfNeeded();
+  await expect(trigger).toHaveAttribute('aria-haspopup', 'listbox');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await trigger.click();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  const controls = await trigger.getAttribute('aria-controls');
+  expect(controls).toBeTruthy();
+  const listbox = page.getByRole('listbox', { name: label });
+  await expect(listbox).toBeVisible();
+  await expect(listbox).toHaveAttribute('id', controls ?? '');
+  const texts = await listbox.locator('[role="option"] .dropdown-text').allTextContents();
+  const selected = await listbox.locator('[role="option"][aria-selected="true"] .dropdown-text').allTextContents();
+  await page.keyboard.press('Escape');
+  await expect(listbox).toHaveCount(0);
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  return { texts, selected };
+}
+
+async function chooseDropdownOption(
+  page: Page,
+  trigger: ReturnType<typeof summaryModel>,
+  label: string,
+  optionText: string,
+): Promise<void> {
+  await trigger.scrollIntoViewIfNeeded();
+  await trigger.click();
+  const listbox = page.getByRole('listbox', { name: label });
+  await expect(listbox).toBeVisible();
+  await listbox.getByRole('option', { name: optionText, exact: true }).click();
+  await expect(listbox).toHaveCount(0);
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
 }
 
 async function listings(page: Page): Promise<number | undefined> {
@@ -336,20 +370,26 @@ async function listings(page: Page): Promise<number | undefined> {
 
 test('the model dropdowns list the installed models, with the default chosen', async ({ page }) => {
   await openSettings(page);
-  for (const select of [summaryModel(page), cleanupModel(page)]) {
-    await expect(select).toBeEnabled();
-    await expect(select).toHaveValue(MODEL);
-    await expect.poll(() => optionTexts(select)).toEqual(MODELS);
+  for (const [trigger, id, label] of [
+    [summaryModel(page), 'summary-model', 'Title model'],
+    [cleanupModel(page), 'cleanup-model', 'Post-processing model'],
+  ] as const) {
+    await expect(trigger).toBeEnabled();
+    await expect(trigger).toHaveAttribute('id', id);
+    await expect(trigger).toHaveText(MODEL);
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
   }
 });
 
 test('choosing a model saves it', async ({ page }) => {
   await openSettings(page);
-  await summaryModel(page).selectOption('gemma3:4b');
+  await chooseDropdownOption(page, summaryModel(page), 'Title model', 'gemma3:4b');
+  await expect(summaryModel(page)).toHaveText('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
     .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '' });
-  await cleanupModel(page).selectOption('gemma3:4b');
+  await chooseDropdownOption(page, cleanupModel(page), 'Post-processing model', 'gemma3:4b');
+  await expect(cleanupModel(page)).toHaveText('gemma3:4b');
   await expect
     .poll(async () => (await saved(page)).at(-1))
     .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '' });
@@ -359,25 +399,30 @@ test('choosing a model saves it', async ({ page }) => {
 test('a saved model that is not installed is still shown, marked', async ({ page }) => {
   await openSettings(page, { summaryModel: 'llama3:70b' });
   await expect(summaryModel(page)).toBeEnabled();
-  await expect(summaryModel(page)).toHaveValue('llama3:70b');
-  await expect.poll(async () => (await optionTexts(summaryModel(page)))[0]).toBe('llama3:70b (not installed)');
-  await expect.poll(() => optionTexts(summaryModel(page))).toEqual(['llama3:70b (not installed)', ...MODELS]);
+  await expect(summaryModel(page)).toHaveText('llama3:70b (not installed)');
+  expect(await readDropdownOptions(page, summaryModel(page), 'Title model')).toEqual({
+    texts: ['llama3:70b (not installed)', ...MODELS],
+    selected: ['llama3:70b (not installed)'],
+  });
 });
 
 test('while the models are listed the panel is open and the dropdowns wait', async ({ page }) => {
   await openSettings(page, { hold: 'ollama_models' });
-  for (const select of [summaryModel(page), cleanupModel(page)]) {
-    await expect(select).toBeDisabled();
-    expect(await optionTexts(select)).toEqual([MODEL]);
+  for (const trigger of [summaryModel(page), cleanupModel(page)]) {
+    await expect(trigger).toBeDisabled();
+    await expect(trigger).toHaveText(MODEL);
   }
   await expect(summarySwitch(page)).toBeEnabled();
   await expect(cleanupSwitch(page)).toBeEnabled();
   await expect(page.getByText('not installed')).toHaveCount(0);
   await expect(page.getByText('Local AI needs Ollama')).toHaveCount(0);
   await release(page, 'ollama_models');
-  for (const select of [summaryModel(page), cleanupModel(page)]) {
-    await expect(select).toBeEnabled();
-    await expect.poll(() => optionTexts(select)).toEqual(MODELS);
+  for (const [trigger, label] of [
+    [summaryModel(page), 'Title model'],
+    [cleanupModel(page), 'Post-processing model'],
+  ] as const) {
+    await expect(trigger).toBeEnabled();
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
   }
 });
 
@@ -386,9 +431,9 @@ test('without Ollama the dropdowns are disabled, the switches are not, and one l
   const note = page.getByText(DOWN_NOTE);
   await expect(note).toBeVisible();
   await expect(note).toHaveAttribute('title', 'Local AI needs Ollama: connection refused.');
-  for (const select of [summaryModel(page), cleanupModel(page)]) {
-    await expect(select).toBeDisabled();
-    expect(await optionTexts(select)).toEqual([MODEL]);
+  for (const trigger of [summaryModel(page), cleanupModel(page)]) {
+    await expect(trigger).toBeDisabled();
+    await expect(trigger).toHaveText(MODEL);
   }
   await expect(summarySwitch(page)).toBeEnabled();
   await expect(cleanupSwitch(page)).toBeEnabled();
@@ -423,14 +468,14 @@ test('the models are listed each time the modal opens, and only then', async ({ 
 test('a model that cannot be saved says why', async ({ page }) => {
   await openSettings(page, { fail: 'settings_set' });
   await expect(summaryModel(page)).toBeEnabled();
-  await summaryModel(page).selectOption('gemma3:4b');
+  await chooseDropdownOption(page, summaryModel(page), 'Title model', 'gemma3:4b');
   await expect(alert(page)).toHaveText('Mock failure: settings_set');
 });
 
 test('a post-processing model that cannot be saved says why', async ({ page }) => {
   await openSettings(page, { fail: 'settings_set' });
   await expect(cleanupModel(page)).toBeEnabled();
-  await cleanupModel(page).selectOption('gemma3:4b');
+  await chooseDropdownOption(page, cleanupModel(page), 'Post-processing model', 'gemma3:4b');
   await expect(alert(page)).toHaveText('Mock failure: settings_set');
 });
 
@@ -457,9 +502,12 @@ test('a stale listing is dropped and the latest one wins', async ({ page }) => {
   await expect(summaryModel(page)).toBeDisabled();
   await release(page, 'ollama_models');
   expect(await listings(page)).toBe(2);
-  for (const select of [summaryModel(page), cleanupModel(page)]) {
-    await expect(select).toBeEnabled();
-    await expect.poll(() => optionTexts(select)).toEqual(MODELS);
+  for (const [trigger, label] of [
+    [summaryModel(page), 'Title model'],
+    [cleanupModel(page), 'Post-processing model'],
+  ] as const) {
+    await expect(trigger).toBeEnabled();
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
   }
 });
 
@@ -777,29 +825,207 @@ test('closing Notices via Close, Escape or backdrop restores gear focus and reop
 });
 
 function splitSelect(page: Page) {
-  return page.getByLabel('Split into parts at a pause');
+  return page.getByRole('button', { name: 'Split into parts at a pause' });
 }
 
 test('the silence split is chosen in Settings and saved', async ({ page }) => {
   await openSettings(page);
-  await expect(splitSelect(page).locator('option')).toHaveText(['Off', '1.5 s', '2.5 s', '4 s']);
-  await expect(splitSelect(page)).toHaveValue('0');
-  await splitSelect(page).selectOption({ label: '2.5 s' });
+  await expect(splitSelect(page)).toHaveAttribute('id', 'silence-split');
+  await expect(splitSelect(page)).toHaveText('Off');
+  expect(await readDropdownOptions(page, splitSelect(page), 'Split into parts at a pause')).toEqual({
+    texts: ['Off', '1.5 s', '2.5 s', '4 s'],
+    selected: ['Off'],
+  });
+  await chooseDropdownOption(page, splitSelect(page), 'Split into parts at a pause', '2.5 s');
   await expect.poll(async () => ((await saved(page)).at(-1) as { silenceSplitMs?: number } | undefined)?.silenceSplitMs).toBe(2500);
-  await expect(splitSelect(page)).toHaveValue('2500');
+  await expect(splitSelect(page)).toHaveText('2.5 s');
 });
 
 test('a saved silence split outside the four is shown first, selected', async ({ page }) => {
   await openSettings(page, { silenceSplitMs: '3000' });
-  await expect(splitSelect(page).locator('option')).toHaveText(['3 s', 'Off', '1.5 s', '2.5 s', '4 s']);
-  await expect(splitSelect(page)).toHaveValue('3000');
   await expect(splitSelect(page)).toBeEnabled();
+  await expect(splitSelect(page)).toHaveText('3 s');
+  expect(await readDropdownOptions(page, splitSelect(page), 'Split into parts at a pause')).toEqual({
+    texts: ['3 s', 'Off', '1.5 s', '2.5 s', '4 s'],
+    selected: ['3 s'],
+  });
+  // Re-choosing the current value closes without saving.
+  await chooseDropdownOption(page, splitSelect(page), 'Split into parts at a pause', '3 s');
+  expect(await saved(page)).toEqual([]);
+  // Choosing another value persists its numeric milliseconds.
+  await chooseDropdownOption(page, splitSelect(page), 'Split into parts at a pause', '1.5 s');
+  await expect.poll(async () => ((await saved(page)).at(-1) as { silenceSplitMs?: number } | undefined)?.silenceSplitMs).toBe(1500);
+  await expect(splitSelect(page)).toHaveText('1.5 s');
 });
 
 test('a silence split that fails to save says so', async ({ page }) => {
   await openSettings(page, { fail: 'settings_set' });
-  await splitSelect(page).selectOption({ label: '4 s' });
+  await chooseDropdownOption(page, splitSelect(page), 'Split into parts at a pause', '4 s');
   await expect(alert(page)).toContainText('Mock failure: settings_set');
+});
+
+test('searchable model dropdown filters case-insensitively, handles empty results safely, and pause list never searches', async ({
+  page,
+}) => {
+  await openSettings(page, { manyModels: '1' });
+  // Pause list has <= 8 options and never renders a search box.
+  await splitSelect(page).scrollIntoViewIfNeeded();
+  await splitSelect(page).click();
+  await expect(page.getByRole('listbox', { name: 'Split into parts at a pause' })).toBeVisible();
+  await expect(page.getByRole('searchbox')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Model list (> 8 options) opens with Search models focused.
+  await cleanupModel(page).scrollIntoViewIfNeeded();
+  await expect(cleanupModel(page)).toBeEnabled();
+  await cleanupModel(page).click();
+  const search = page.getByRole('searchbox', { name: 'Search models' });
+  const listbox = page.getByRole('listbox', { name: 'Post-processing model' });
+  await expect(search).toBeVisible();
+  await expect(search).toHaveAttribute('placeholder', 'Search models');
+  await expect(search).toBeFocused();
+  await expect(listbox.getByRole('option')).toHaveCount(12);
+
+  // Pointer hover updates the active highlight.
+  const firstOpt = listbox.getByRole('option').first();
+  await firstOpt.hover();
+  await expect(firstOpt).toHaveClass(/\bactive\b/);
+
+  // Case-insensitive substring filter narrows options and keeps active option valid.
+  await search.fill('QWEN');
+  await expect(listbox.locator('[role="option"] .dropdown-text')).toHaveText([
+    'qwen3.8:27b-mlx',
+    'qwen3.8:8b',
+    'qwen3.8:14b',
+    'qwen3-coder:30b',
+  ]);
+  await expect(listbox).toHaveAttribute('aria-activedescendant', 'cleanup-model-opt-0');
+
+  // Non-matching query shows empty message and keeps active-option state safe across navigation keys.
+  await search.fill('nonexistent-model-xyz');
+  await expect(listbox.getByRole('option')).toHaveCount(0);
+  await expect(page.getByText('No models match.')).toBeVisible();
+  await expect(listbox).not.toHaveAttribute('aria-activedescendant', /.*/);
+  for (const k of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter']) {
+    await page.keyboard.press(k);
+    await expect(listbox).not.toHaveAttribute('aria-activedescendant', /.*/);
+  }
+  await expect(page.getByText('No models match.')).toBeVisible();
+  expect(await saved(page)).toEqual([]);
+
+  // Filtering to a match and pressing Enter commits it and closes.
+  await search.fill('CODER');
+  await expect(listbox.locator('[role="option"] .dropdown-text')).toHaveText(['qwen3-coder:30b']);
+  await page.keyboard.press('Enter');
+  await expect(listbox).toHaveCount(0);
+  await expect(cleanupModel(page)).toHaveText('qwen3-coder:30b');
+  await expect(cleanupModel(page)).toBeFocused();
+  await expect.poll(async () => ((await saved(page)).at(-1) as { cleanupModel?: string } | undefined)?.cleanupModel).toBe('qwen3-coder:30b');
+});
+
+test('open dropdown popover dismisses on outside click, viewport resize, and dialog close without saving', async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 720 });
+  await openSettings(page, { manyModels: '1' });
+  await cleanupModel(page).scrollIntoViewIfNeeded();
+  await expect(cleanupModel(page)).toBeEnabled();
+
+  // Outside click dismisses only the popover and saves nothing.
+  await cleanupModel(page).click();
+  const listbox = page.getByRole('listbox', { name: 'Post-processing model' });
+  await expect(listbox).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(listbox).toHaveCount(0);
+  await expect(modal(page)).toBeVisible();
+  expect(await saved(page)).toEqual([]);
+
+  // Viewport resize dismisses the popover without saving.
+  await cleanupModel(page).click();
+  await expect(listbox).toBeVisible();
+  await page.setViewportSize({ width: 880, height: 680 });
+  await expect(listbox).toHaveCount(0);
+  await expect(modal(page)).toBeVisible();
+  expect(await saved(page)).toEqual([]);
+
+  // Programmatic dialog close clears popup state so reopening starts closed.
+  await cleanupModel(page).click();
+  await expect(listbox).toBeVisible();
+  await page.evaluate(() => {
+    document.querySelector<HTMLDialogElement>('#settings')?.close();
+  });
+  await nextFrame(page);
+  await expect(modal(page)).toBeHidden();
+  await button(page, 'Settings').click();
+  await expect(modal(page)).toBeVisible();
+  await expect(listbox).toHaveCount(0);
+  await expect(cleanupModel(page)).toHaveAttribute('aria-expanded', 'false');
+  expect(await saved(page)).toEqual([]);
+});
+
+test('dropdown positions below when room permits and above near the bottom edge, matching trigger width', async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 720 });
+  await openSettings(page);
+
+  // Near top of scrollport: opens 4 px below.
+  await splitSelect(page).scrollIntoViewIfNeeded();
+  await splitSelect(page).click();
+  const splitBox = await splitSelect(page).boundingBox();
+  const splitPopover = await modal(page).locator('.dropdown-popover').boundingBox();
+  expect(splitBox).not.toBeNull();
+  expect(splitPopover).not.toBeNull();
+  if (splitBox === null || splitPopover === null) throw new Error('missing split boxes');
+  expect(Math.abs(splitPopover.width - splitBox.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(splitPopover.y - (splitBox.y + splitBox.height + 4))).toBeLessThanOrEqual(1);
+  await page.keyboard.press('Escape');
+
+  // Scrolled to bottom so Title model has < 180 px below and more above: opens 4 px above.
+  await settingsBody(page).evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await nextFrame(page);
+  await summaryModel(page).click();
+  const summaryBox = await summaryModel(page).boundingBox();
+  const summaryPopover = await modal(page).locator('.dropdown-popover').boundingBox();
+  expect(summaryBox).not.toBeNull();
+  expect(summaryPopover).not.toBeNull();
+  if (summaryBox === null || summaryPopover === null) throw new Error('missing summary boxes');
+  expect(Math.abs(summaryPopover.width - summaryBox.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(summaryPopover.y + summaryPopover.height - (summaryBox.y - 4))).toBeLessThanOrEqual(1);
+  expect(summaryPopover.height).toBeLessThanOrEqual(280);
+});
+
+test('long dropdown values truncate with ellipsis inside trigger and listbox without horizontal overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 620, height: 480 });
+  const longModel = `${'long-model-name-'.repeat(8)}v1`;
+  const fullLabel = `${longModel} (not installed)`;
+  await openSettings(page, { summaryModel: longModel });
+  await expect(summaryModel(page)).toBeEnabled();
+  await summaryModel(page).scrollIntoViewIfNeeded();
+  await expect(summaryModel(page)).toHaveAttribute('title', fullLabel);
+  const triggerMetrics = await summaryModel(page).evaluate((el) => {
+    const val = el.querySelector('.dropdown-value');
+    const body = el.closest('.settings-body');
+    return {
+      fitsBody: body !== null && el.getBoundingClientRect().right <= body.getBoundingClientRect().right + 1,
+      truncated: val !== null && val.scrollWidth > val.clientWidth,
+      ellipsis: val !== null && getComputedStyle(val).textOverflow === 'ellipsis',
+      noWindowScrollX: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+    };
+  });
+  expect(triggerMetrics).toEqual({ fitsBody: true, truncated: true, ellipsis: true, noWindowScrollX: true });
+
+  await summaryModel(page).click();
+  const firstOption = page.getByRole('listbox', { name: 'Title model' }).getByRole('option').first();
+  await expect(firstOption).toHaveAttribute('title', fullLabel);
+  const optMetrics = await firstOption.evaluate((el) => {
+    const text = el.querySelector('.dropdown-text');
+    const pop = el.closest('.dropdown-popover');
+    return {
+      truncated: text !== null && text.scrollWidth > text.clientWidth,
+      ellipsis: text !== null && getComputedStyle(text).textOverflow === 'ellipsis',
+      fitsPopover: pop !== null && el.getBoundingClientRect().right <= pop.getBoundingClientRect().right + 1,
+    };
+  });
+  expect(optMetrics).toEqual({ truncated: true, ellipsis: true, fitsPopover: true });
 });
 
 function shortcutButton(page: Page) {

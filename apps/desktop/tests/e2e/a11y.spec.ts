@@ -278,14 +278,40 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the settings modal listing the models', async ({ page }) => {
       await open(page, { hold: 'ollama_models' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('combobox', { name: 'Title model' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: 'Title model' })).toBeDisabled();
       await expectNoViolations(page);
     });
 
     test('the settings modal with the models listed', async ({ page }) => {
       await open(page);
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('combobox', { name: 'Title model' })).toBeEnabled();
+      await expect(page.getByRole('button', { name: 'Title model' })).toBeEnabled();
+      await expectNoViolations(page);
+    });
+
+    test('the settings modal with a short dropdown open', async ({ page }) => {
+      await open(page);
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      const trigger = page.getByRole('button', { name: 'Split into parts at a pause' });
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.click();
+      await expect(page.getByRole('listbox', { name: 'Split into parts at a pause' })).toBeVisible();
+      await expectNoViolations(page);
+    });
+
+    test('the settings modal with a searchable dropdown open', async ({ page }) => {
+      await open(page, { manyModels: '1' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      const trigger = page.getByRole('button', { name: 'Post-processing model' });
+      await expect(trigger).toBeEnabled();
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.click();
+      const search = page.getByRole('searchbox', { name: 'Search models' });
+      await expect(search).toBeVisible();
+      await expect(page.getByRole('listbox', { name: 'Post-processing model' })).toBeVisible();
+      await expectNoViolations(page);
+      await search.fill('no-matching-model');
+      await expect(page.getByText('No models match.')).toBeVisible();
       await expectNoViolations(page);
     });
 
