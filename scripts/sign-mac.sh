@@ -1,0 +1,641 @@
+#!/usr/bin/env bash
+# Private macOS Developer ID signing and notarization helper for scripts/install.sh.
+# Sourced directly by scripts/install.sh; compatible with macOS Bash 3.2.
+{ set +x +v; } 2>/dev/null
+
+_scriber_sign_mode=""
+_scriber_sign_identity=""
+_scriber_sign_team_id=""
+_scriber_sign_keychain=""
+_scriber_sign_keychain_password=""
+_scriber_notary_keychain=""
+_scriber_notary_profile=""
+_scriber_effective_sign_mode="adhoc"
+
+_scriber_sign_is_valid_key() {
+  case "$1" in
+    "") return 1 ;;
+    [0123456789]*) return 1 ;;
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+_scriber_sign_is_valid_team_id() {
+  if [ "${#1}" -ne 10 ]; then
+    return 1
+  fi
+  case "$1" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+_scriber_sign_is_valid_hex40() {
+  if [ "${#1}" -ne 40 ]; then
+    return 1
+  fi
+  case "$1" in
+    *[!0123456789ABCDEFabcdef]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+_scriber_sign_trim_ws() {
+  local s=$1
+  while [ "${s# }" != "$s" ] || [ "${s#	}" != "$s" ]; do
+    s=${s#[ 	]}
+  done
+  while [ "${s% }" != "$s" ] || [ "${s%	}" != "$s" ]; do
+    s=${s%[ 	]}
+  done
+  _scriber_trimmed=$s
+}
+
+_scriber_sign_expand_keychain_path() {
+  local p=$1
+  case "$p" in
+    "~/"*)
+      if [ -z "${HOME:-}" ]; then
+        echo "error: HOME must be set to expand ~/ in keychain path" >&2
+        return 1
+      fi
+      _scriber_expanded="${HOME%/}/${p#"~/"}"
+      ;;
+    *)
+      _scriber_expanded=$p
+      ;;
+  esac
+  return 0
+}
+
+# Load and validate signing/notarization configuration before building.
+# Usage: scriber_sign_preflight <notarize_flag:0|1> <entitlements_path> <caller_pwd>
+scriber_sign_preflight() {
+  { set +x +v; } 2>/dev/null
+  local notarize_requested=${1:-0}
+  local entitlements_path=${2:-}
+  local caller_pwd=${3:-$PWD}
+
+  _scriber_sign_mode=""
+  _scriber_sign_identity=""
+  _scriber_sign_team_id=""
+  _scriber_sign_keychain=""
+  _scriber_sign_keychain_password=""
+  _scriber_notary_keychain=""
+  _scriber_notary_profile=""
+  _scriber_effective_sign_mode="adhoc"
+
+  # Snapshot process environment presence (including explicitly empty values).
+  local env_mode_set=0 env_mode_val=""
+  local env_identity_set=0 env_identity_val=""
+  local env_team_set=0 env_team_val=""
+  local env_keychain_set=0 env_keychain_val=""
+  local env_password_set=0 env_password_val=""
+  local env_notary_keychain_set=0 env_notary_keychain_val=""
+  local env_notary_profile_set=0 env_notary_profile_val=""
+
+  if [ -n "${SCRIBER_SIGN_MODE+x}" ]; then
+    env_mode_set=1
+    env_mode_val=$SCRIBER_SIGN_MODE
+  fi
+  if [ -n "${SCRIBER_SIGN_IDENTITY+x}" ]; then
+    env_identity_set=1
+    env_identity_val=$SCRIBER_SIGN_IDENTITY
+  fi
+  if [ -n "${SCRIBER_SIGN_TEAM_ID+x}" ]; then
+    env_team_set=1
+    env_team_val=$SCRIBER_SIGN_TEAM_ID
+  fi
+  if [ -n "${SCRIBER_SIGN_KEYCHAIN+x}" ]; then
+    env_keychain_set=1
+    env_keychain_val=$SCRIBER_SIGN_KEYCHAIN
+  fi
+  if [ -n "${SCRIBER_SIGN_KEYCHAIN_PASSWORD+x}" ]; then
+    env_password_set=1
+    env_password_val=$SCRIBER_SIGN_KEYCHAIN_PASSWORD
+  fi
+  if [ -n "${SCRIBER_NOTARY_KEYCHAIN+x}" ]; then
+    env_notary_keychain_set=1
+    env_notary_keychain_val=$SCRIBER_NOTARY_KEYCHAIN
+  fi
+  if [ -n "${SCRIBER_NOTARY_KEYCHAIN_PROFILE+x}" ]; then
+    env_notary_profile_set=1
+    env_notary_profile_val=$SCRIBER_NOTARY_KEYCHAIN_PROFILE
+  fi
+
+  # Remove password from the exported process environment so no unrelated child
+  # process (pnpm, cargo, node, codesign, xcrun, spctl, ditto) ever inherits it.
+  unset SCRIBER_SIGN_KEYCHAIN_PASSWORD
+
+  # Determine signing env file (SCRIBER_SIGN_ENV is environment-only).
+  local sign_env_file=""
+  local env_file_explicit=0
+  local default_file_exists=0
+
+  if [ -n "${SCRIBER_SIGN_ENV+x}" ]; then
+    env_file_explicit=1
+    if [ -z "$SCRIBER_SIGN_ENV" ]; then
+      echo "error: SCRIBER_SIGN_ENV is set but empty" >&2
+      return 1
+    fi
+    sign_env_file=$SCRIBER_SIGN_ENV
+    case "$sign_env_file" in
+      /*) ;;
+      *) sign_env_file="$caller_pwd/$sign_env_file" ;;
+    esac
+    if [ ! -f "$sign_env_file" ] || [ ! -r "$sign_env_file" ]; then
+      echo "error: signing env file is not readable: $SCRIBER_SIGN_ENV" >&2
+      return 1
+    fi
+  elif [ -n "${HOME:-}" ]; then
+    local default_env_file="${HOME%/}/.config/scriber/signing.env"
+    if [ -e "$default_env_file" ] || [ -L "$default_env_file" ]; then
+      default_file_exists=1
+      if [ ! -f "$default_env_file" ] || [ ! -r "$default_env_file" ]; then
+        echo "error: default signing env file is not readable: $default_env_file" >&2
+        return 1
+      fi
+      sign_env_file=$default_env_file
+    fi
+  fi
+
+  local file_mode_val=""
+  local file_identity_set=0 file_identity_val=""
+  local file_team_val=""
+  local file_keychain_val=""
+  local file_password_val=""
+  local file_notary_keychain_val=""
+  local file_notary_profile_val=""
+
+  if [ -n "$sign_env_file" ]; then
+    local line_no=0
+    local line=""
+    local trimmed=""
+    local key=""
+    local val=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      line_no=$((line_no + 1))
+      line=${line%$'\r'}
+      _scriber_sign_trim_ws "$line"
+      trimmed=$_scriber_trimmed
+      if [ -z "$trimmed" ] || [ "${trimmed#\#}" != "$trimmed" ]; then
+        continue
+      fi
+      case "$line" in
+        *=*) ;;
+        *)
+          echo "error: malformed assignment in signing env file at line $line_no" >&2
+          return 1
+          ;;
+      esac
+      key=${line%%=*}
+      val=${line#*=}
+      if ! _scriber_sign_is_valid_key "$key"; then
+        echo "error: malformed assignment in signing env file at line $line_no" >&2
+        return 1
+      fi
+      case "$key" in
+        SCRIBER_SIGN_MODE)
+          file_mode_val=$val
+          ;;
+        SCRIBER_SIGN_IDENTITY)
+          file_identity_set=1
+          file_identity_val=$val
+          ;;
+        SCRIBER_SIGN_TEAM_ID)
+          file_team_val=$val
+          ;;
+        SCRIBER_SIGN_KEYCHAIN)
+          file_keychain_val=$val
+          ;;
+        SCRIBER_SIGN_KEYCHAIN_PASSWORD)
+          file_password_val=$val
+          ;;
+        SCRIBER_NOTARY_KEYCHAIN)
+          file_notary_keychain_val=$val
+          ;;
+        SCRIBER_NOTARY_KEYCHAIN_PROFILE)
+          file_notary_profile_val=$val
+          ;;
+        *)
+          # Ignore unknown well-formed keys (including SCRIBER_SIGN_ENV).
+          ;;
+      esac
+    done < "$sign_env_file"
+  fi
+
+  # Apply precedence: process env wins over file even when explicitly empty.
+  if [ "$env_mode_set" -eq 1 ]; then
+    _scriber_sign_mode=$env_mode_val
+  else
+    _scriber_sign_mode=$file_mode_val
+  fi
+
+  if [ "$env_identity_set" -eq 1 ]; then
+    _scriber_sign_identity=$env_identity_val
+  else
+    _scriber_sign_identity=$file_identity_val
+  fi
+
+  if [ "$env_team_set" -eq 1 ]; then
+    _scriber_sign_team_id=$env_team_val
+  else
+    _scriber_sign_team_id=$file_team_val
+  fi
+
+  if [ "$env_keychain_set" -eq 1 ]; then
+    _scriber_sign_keychain=$env_keychain_val
+  else
+    _scriber_sign_keychain=$file_keychain_val
+  fi
+
+  if [ "$env_password_set" -eq 1 ]; then
+    _scriber_sign_keychain_password=$env_password_val
+  else
+    _scriber_sign_keychain_password=$file_password_val
+  fi
+
+  if [ "$env_notary_keychain_set" -eq 1 ]; then
+    _scriber_notary_keychain=$env_notary_keychain_val
+  else
+    _scriber_notary_keychain=$file_notary_keychain_val
+  fi
+
+  if [ "$env_notary_profile_set" -eq 1 ]; then
+    _scriber_notary_profile=$env_notary_profile_val
+  else
+    _scriber_notary_profile=$file_notary_profile_val
+  fi
+
+  # Expand only leading ~/ on configured keychain paths.
+  if [ -n "$_scriber_sign_keychain" ]; then
+    _scriber_sign_expand_keychain_path "$_scriber_sign_keychain" || return 1
+    _scriber_sign_keychain=$_scriber_expanded
+  fi
+  if [ -n "$_scriber_notary_keychain" ]; then
+    _scriber_sign_expand_keychain_path "$_scriber_notary_keychain" || return 1
+    _scriber_notary_keychain=$_scriber_expanded
+  fi
+
+  # Validate SCRIBER_SIGN_MODE.
+  case "$_scriber_sign_mode" in
+    ""|adhoc|distribution) ;;
+    *)
+      echo "error: unsupported SCRIBER_SIGN_MODE: $_scriber_sign_mode (expected adhoc or distribution)" >&2
+      return 1
+      ;;
+  esac
+
+  # Validate optional Team ID whenever supplied.
+  if [ -n "$_scriber_sign_team_id" ]; then
+    if ! _scriber_sign_is_valid_team_id "$_scriber_sign_team_id"; then
+      echo "error: SCRIBER_SIGN_TEAM_ID must be exactly 10 ASCII alphanumeric characters" >&2
+      return 1
+    fi
+  fi
+
+  # Password requires a signing keychain.
+  if [ -n "$_scriber_sign_keychain_password" ] && [ -z "$_scriber_sign_keychain" ]; then
+    _scriber_sign_keychain_password=""
+    echo "error: SCRIBER_SIGN_KEYCHAIN_PASSWORD requires SCRIBER_SIGN_KEYCHAIN" >&2
+    return 1
+  fi
+
+  # Determine whether Developer ID signing is required.
+  local require_dev_id=0
+  if [ "$notarize_requested" -eq 1 ] || \
+     [ "$_scriber_sign_mode" = "distribution" ] || \
+     [ "$env_identity_set" -eq 1 ] || \
+     [ "$file_identity_set" -eq 1 ] || \
+     [ "$env_file_explicit" -eq 1 ] || \
+     [ "$default_file_exists" -eq 1 ]; then
+    require_dev_id=1
+  fi
+
+  if [ "$require_dev_id" -eq 1 ]; then
+    if [ "$_scriber_sign_mode" = "adhoc" ]; then
+      echo "error: SCRIBER_SIGN_MODE=adhoc conflicts with Developer ID signing configuration or --notarize" >&2
+      return 1
+    fi
+    _scriber_effective_sign_mode="distribution"
+  else
+    _scriber_effective_sign_mode="adhoc"
+  fi
+
+  if [ "$_scriber_effective_sign_mode" = "distribution" ]; then
+    if [ -z "$_scriber_sign_identity" ]; then
+      echo "error: Developer ID signing requires a non-empty SCRIBER_SIGN_IDENTITY" >&2
+      return 1
+    fi
+    case "$_scriber_sign_identity" in
+      "Developer ID Application: "?*) ;;
+      *)
+        echo "error: SCRIBER_SIGN_IDENTITY must be a Developer ID Application certificate name" >&2
+        return 1
+        ;;
+    esac
+    if [ -z "$entitlements_path" ] || [ ! -f "$entitlements_path" ] || [ ! -r "$entitlements_path" ]; then
+      echo "error: entitlements file is missing or unreadable: $entitlements_path" >&2
+      return 1
+    fi
+    if [ "$notarize_requested" -eq 1 ] && [ -z "$_scriber_notary_profile" ]; then
+      echo "error: --notarize requires a non-empty SCRIBER_NOTARY_KEYCHAIN_PROFILE" >&2
+      return 1
+    fi
+  fi
+
+  return 0
+}
+
+# Verify ad-hoc signature or sign and verify with Developer ID.
+# Usage: scriber_sign_app <app_path> <entitlements_path>
+scriber_sign_app() {
+  { set +x +v; } 2>/dev/null
+  local app_path=$1
+  local entitlements_path=$2
+
+  if [ "$_scriber_effective_sign_mode" = "adhoc" ]; then
+    codesign --verify --deep --strict "$app_path"
+    return $?
+  fi
+
+  # Unlock signing keychain if a password was provided; never disclose password.
+  if [ -n "$_scriber_sign_keychain_password" ]; then
+    { set +x +v; } 2>/dev/null
+    if ! security unlock-keychain -p "$_scriber_sign_keychain_password" "$_scriber_sign_keychain" >/dev/null 2>&1; then
+      _scriber_sign_keychain_password=""
+      echo "error: failed to unlock signing keychain" >&2
+      return 1
+    fi
+    _scriber_sign_keychain_password=""
+  fi
+
+  # Resolve unique exact Developer ID Application identity with usable private key.
+  local find_out=""
+  if [ -n "$_scriber_sign_keychain" ]; then
+    if ! find_out=$(security find-identity -v -p codesigning "$_scriber_sign_keychain"); then
+      echo "error: security find-identity failed" >&2
+      return 1
+    fi
+  else
+    if ! find_out=$(security find-identity -v -p codesigning); then
+      echo "error: security find-identity failed" >&2
+      return 1
+    fi
+  fi
+
+  local matched_fp=""
+  local match_count=0
+  local line=""
+  local idx=""
+  local rest=""
+  local fp=""
+  local label=""
+
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    _scriber_sign_trim_ws "$line"
+    line=$_scriber_trimmed
+    case "$line" in
+      *")"*) ;;
+      *) continue ;;
+    esac
+    idx=${line%%")"*}
+    case "$idx" in
+      ""|*[!0123456789]*) continue ;;
+    esac
+    rest=${line#*")"}
+    _scriber_sign_trim_ws "$rest"
+    rest=$_scriber_trimmed
+    fp=${rest%%[ 	]*}
+    if ! _scriber_sign_is_valid_hex40 "$fp"; then
+      continue
+    fi
+    rest=${rest#"$fp"}
+    _scriber_sign_trim_ws "$rest"
+    rest=$_scriber_trimmed
+    case "$rest" in
+      \"*\") ;;
+      *) continue ;;
+    esac
+    label=${rest#\"}
+    label=${label%\"}
+    if [ "$label" = "$_scriber_sign_identity" ]; then
+      matched_fp=$fp
+      match_count=$((match_count + 1))
+    fi
+  done <<< "$find_out"
+
+  if [ "$match_count" -eq 0 ]; then
+    echo "error: signing identity not found with usable private key: $_scriber_sign_identity" >&2
+    return 1
+  fi
+  if [ "$match_count" -gt 1 ]; then
+    echo "error: ambiguous signing identity matched $match_count certificates: $_scriber_sign_identity" >&2
+    return 1
+  fi
+
+  # Sign the app bundle using the unique matched fingerprint.
+  if [ -n "$_scriber_sign_keychain" ]; then
+    codesign --sign "$matched_fp" \
+      --force \
+      --options runtime \
+      --timestamp \
+      --entitlements "$entitlements_path" \
+      --keychain "$_scriber_sign_keychain" \
+      "$app_path"
+  else
+    codesign --sign "$matched_fp" \
+      --force \
+      --options runtime \
+      --timestamp \
+      --entitlements "$entitlements_path" \
+      "$app_path"
+  fi
+
+  # Deep strict verification.
+  codesign --verify --deep --strict --verbose=4 "$app_path"
+
+  # Inspect display metadata (codesign --display writes to stderr).
+  local display_out=""
+  if ! display_out=$(codesign --display --verbose=4 "$app_path" 2>&1); then
+    echo "error: codesign --display failed for $app_path" >&2
+    return 1
+  fi
+
+  local first_authority=""
+  local saw_authority=0
+  local has_runtime_flag=0
+  local timestamp_val=""
+  local saw_timestamp=0
+  local team_id_val=""
+  local saw_team_id=0
+
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    case "$line" in
+      Authority=*)
+        if [ "$saw_authority" -eq 0 ]; then
+          first_authority=${line#Authority=}
+          saw_authority=1
+        fi
+        ;;
+      "CodeDirectory "*)
+        case "$line" in
+          *" flags=0x"*)
+            local after_flags=${line#*" flags=0x"}
+            local hex_flags=""
+            local i=0
+            local len=${#after_flags}
+            local ch=""
+            while [ "$i" -lt "$len" ]; do
+              ch=${after_flags:$i:1}
+              case "$ch" in
+                [0123456789ABCDEFabcdef])
+                  hex_flags="${hex_flags}${ch}"
+                  i=$((i + 1))
+                  ;;
+                *)
+                  break
+                  ;;
+              esac
+            done
+            local next_ch=""
+            if [ "$i" -lt "$len" ]; then
+              next_ch=${after_flags:$i:1}
+            fi
+            case "$next_ch" in
+              ""|"("|" "|"	") ;;
+              *) hex_flags="" ;;
+            esac
+            if [ -n "$hex_flags" ] && [ "${#hex_flags}" -le 15 ]; then
+              if [ "$(( (16#$hex_flags) & 16#10000 ))" -ne 0 ]; then
+                has_runtime_flag=1
+              fi
+            fi
+            ;;
+        esac
+        ;;
+      Timestamp=*)
+        if [ "$saw_timestamp" -eq 0 ]; then
+          timestamp_val=${line#Timestamp=}
+          saw_timestamp=1
+        fi
+        ;;
+      TeamIdentifier=*)
+        if [ "$saw_team_id" -eq 0 ]; then
+          team_id_val=${line#TeamIdentifier=}
+          saw_team_id=1
+        fi
+        ;;
+    esac
+  done <<< "$display_out"
+
+  if [ "$saw_authority" -eq 0 ] || [ "$first_authority" != "$_scriber_sign_identity" ]; then
+    echo "error: signature Authority does not match selected Developer ID identity" >&2
+    return 1
+  fi
+  if [ "$has_runtime_flag" -eq 0 ]; then
+    echo "error: signature is missing hardened runtime flag (0x10000)" >&2
+    return 1
+  fi
+  _scriber_sign_trim_ws "$timestamp_val"
+  local trimmed_ts=$_scriber_trimmed
+  if [ "$saw_timestamp" -eq 0 ] || [ -z "$trimmed_ts" ]; then
+    echo "error: signature is missing a secure timestamp" >&2
+    return 1
+  fi
+  case "$trimmed_ts" in
+    [Nn][Oo][Nn][Ee])
+      echo "error: signature is missing a secure timestamp" >&2
+      return 1
+      ;;
+  esac
+  if [ "$saw_team_id" -eq 0 ] || ! _scriber_sign_is_valid_team_id "$team_id_val"; then
+    echo "error: signature is missing a valid TeamIdentifier" >&2
+    return 1
+  fi
+  if [ -n "$_scriber_sign_team_id" ] && [ "$team_id_val" != "$_scriber_sign_team_id" ]; then
+    echo "error: signature TeamIdentifier ($team_id_val) does not match SCRIBER_SIGN_TEAM_ID ($_scriber_sign_team_id)" >&2
+    return 1
+  fi
+
+  return 0
+}
+
+# Submit the signed app bundle for notarization, then staple, validate, and assess.
+# Usage: scriber_notarize_app <app_path> <app_title>
+scriber_notarize_app() {
+  { set +x +v; } 2>/dev/null
+  local app_path=$1
+  local app_title=$2
+
+  local tmp_base=${TMPDIR:-/tmp}
+  tmp_base=${tmp_base%/}
+  local notary_dir=""
+  notary_dir=$(umask 077 && mktemp -d "${tmp_base}/scriber-notary.XXXXXX")
+  chmod 700 "$notary_dir"
+  if declare -F scriber_register_cleanup >/dev/null 2>&1; then
+    scriber_register_cleanup "$notary_dir"
+  fi
+
+  local notary_zip="$notary_dir/$app_title.zip"
+  local notary_json="$notary_dir/notarytool.json"
+
+  ditto -c -k --keepParent "$app_path" "$notary_zip"
+  if [ ! -f "$notary_zip" ]; then
+    echo "error: failed to create notarization submission archive" >&2
+    return 1
+  fi
+
+  if [ -n "$_scriber_notary_keychain" ]; then
+    if ! xcrun notarytool submit "$notary_zip" \
+      --keychain-profile "$_scriber_notary_profile" \
+      --keychain "$_scriber_notary_keychain" \
+      --wait \
+      --output-format json >"$notary_json"; then
+      echo "error: notarytool submit failed" >&2
+      return 1
+    fi
+  else
+    if ! xcrun notarytool submit "$notary_zip" \
+      --keychain-profile "$_scriber_notary_profile" \
+      --wait \
+      --output-format json >"$notary_json"; then
+      echo "error: notarytool submit failed" >&2
+      return 1
+    fi
+  fi
+
+  if ! node -e '
+    const fs = require("fs");
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    } catch {
+      process.exit(1);
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !Object.prototype.hasOwnProperty.call(parsed, "status") ||
+      typeof parsed.status !== "string" ||
+      parsed.status !== "Accepted"
+    ) {
+      process.exit(1);
+    }
+  ' "$notary_json"; then
+    echo "error: notarization submission was not accepted" >&2
+    return 1
+  fi
+
+  rm -rf "$notary_dir"
+
+  xcrun stapler staple "$app_path"
+  xcrun stapler validate "$app_path"
+  spctl --assess -vvv --type execute "$app_path"
+
+  return 0
+}

@@ -28,6 +28,7 @@ A change that touches only `docs/**` and top-level `*.md` skips clippy, tests, c
 | `gitleaks` | Secrets committed once and public forever; the commit hook scans staged changes, push and full scan the tree | Seconds |
 | `check-architecture.sh` | Violations of the layering rules (Tauri, async runtimes or `axum` in the core or the engine, logic in the adapter, `@tauri-apps` imported outside `bridge.ts`, `#[allow]`) | Seconds |
 | `selftest-checks.sh` | A custom check that has silently stopped checking (including real locked `tokio` and `axum` plants in both protected crates) | Seconds |
+| `test-install-signing.sh` | Regressions in `scripts/install.sh` and `scripts/sign-mac.sh` (CLI parsing, ad-hoc default, Developer ID config parsing and precedence, keychain unlock privacy under xtrace, identity/signature/notarization validation, round-trip archiving and cleanup) using isolated `PATH` stubs and real Node without Apple tools, credentials, a GUI or `/Applications` writes | Seconds |
 | `clippy` (both workspaces, `-D warnings`, `--locked`) | Bug classes the compiler accepts, plus the lint table below; `--locked` keeps the lockfile honest | Tens of seconds |
 | Core, engine and server tests via `cargo llvm-cov nextest --no-report` | Behaviour regressions, in an instrumented build shared with coverage | Minutes cold, seconds warm |
 | Workspace tests under `TZ=Pacific/Chatham LANG=de_DE.UTF-8` | Hidden dependence on the machine's time zone or locale | One more test run |

@@ -90,7 +90,7 @@ bash scripts/gate.sh release         # full plus mutation testing; release.sh ru
 bash scripts/install.sh
 ```
 
-Builds the release app, verifies its signature (ad hoc, so it runs on the machine that built it) and installs it in `/Applications`. The first Record asks for the microphone; allow it in the prompt (or later in System Settings, Privacy & Security, Microphone).
+Builds the release app, verifies its signature (ad hoc in the default unconfigured install path, so it runs on the machine that built it) and installs it in `/Applications`. For Apple Developer ID signing, notarization, and distribution ZIP archiving (`--build-only`, `--notarize`, `--archive <zip>`), see the Verification section of `docs/tauri-design-notes.md`. The first Record asks for the microphone; allow it in the prompt (or later in System Settings, Privacy & Security, Microphone).
 
 ## Use the web app
 
