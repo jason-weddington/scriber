@@ -297,7 +297,7 @@ scriber_sparkle_package_app() {
     return 1
   fi
 
-  # Inject the four updater Info.plist string keys using native plutil with literal arguments.
+  # Inject the updater Info.plist keys using native plutil with literal arguments.
   if ! plutil -replace CFBundleVersion -string "$_scriber_update_build_number" -- "$info_plist"; then
     echo "error: failed to write CFBundleVersion to $info_plist" >&2
     return 1
@@ -312,6 +312,14 @@ scriber_sparkle_package_app() {
   fi
   if ! plutil -replace ScriberUpdateChannel -string "$_scriber_update_channel" -- "$info_plist"; then
     echo "error: failed to write ScriberUpdateChannel to $info_plist" >&2
+    return 1
+  fi
+  if ! plutil -replace SUVerifyUpdateBeforeExtraction -bool true -- "$info_plist"; then
+    echo "error: failed to write SUVerifyUpdateBeforeExtraction to $info_plist" >&2
+    return 1
+  fi
+  if ! plutil -replace SURequireSignedFeed -bool true -- "$info_plist"; then
+    echo "error: failed to write SURequireSignedFeed to $info_plist" >&2
     return 1
   fi
   if ! plutil -lint -- "$info_plist" >/dev/null; then

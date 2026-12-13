@@ -71,6 +71,7 @@ step pnpm-install in_app pnpm install --frozen-lockfile --prefer-offline --silen
 step architecture scripts/check-architecture.sh
 step checks-selftest scripts/selftest-checks.sh
 step install-signing-test scripts/test-install-signing.sh
+step mac-updates-test scripts/test-mac-updates.sh
 # Root workspace clippy, tests and coverage run with default features (not
 # --all-features) so normal gate hosts are not required to install the opt-in
 # Vulkan toolchain; `deny` below still audits the full feature graph via

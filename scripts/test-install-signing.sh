@@ -240,7 +240,7 @@ EOF
   # Helper JS for plutil stub (written with quoted heredoc to avoid shell escaping issues).
   "$REAL_CAT" > "$CASE_DIR/plutil-helper.js" <<'JS'
 const fs = require("fs");
-const [key, val, file] = process.argv.slice(2);
+const [key, kind, val, file] = process.argv.slice(2);
 const escapeXml = (s) =>
   s.replace(/&/g, "&amp;")
    .replace(/</g, "&lt;")
@@ -249,19 +249,32 @@ const escapeXml = (s) =>
    .replace(/'/g, "&apos;");
 let xml = fs.readFileSync(file, "utf8");
 const escKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const re = new RegExp("(<key>" + escKey + "</key>\\s*<string>)[\\s\\S]*?(</string>)");
-const escapedVal = escapeXml(val);
+let valueNode = "";
+if (kind === "string") {
+  valueNode = "<string>" + escapeXml(val) + "</string>";
+} else if (kind === "bool") {
+  if (val === "true" || val === "YES") {
+    valueNode = "<true/>";
+  } else if (val === "false" || val === "NO") {
+    valueNode = "<false/>";
+  } else {
+    process.exit(1);
+  }
+} else {
+  process.exit(1);
+}
+const re = new RegExp("(<key>" + escKey + "</key>\\s*)(?:<string>[\\s\\S]*?</string>|<true\\s*/>|<false\\s*/>)");
 if (re.test(xml)) {
-  xml = xml.replace(re, (_, a, b) => a + escapedVal + b);
+  xml = xml.replace(re, (_, prefix) => prefix + valueNode);
 } else {
   const idx = xml.lastIndexOf("</dict>");
   if (idx === -1) process.exit(1);
-  xml = xml.slice(0, idx) + "\t<key>" + escapeXml(key) + "</key>\n\t<string>" + escapedVal + "</string>\n" + xml.slice(idx);
+  xml = xml.slice(0, idx) + "\t<key>" + escapeXml(key) + "</key>\n\t" + valueNode + "\n" + xml.slice(idx);
 }
 fs.writeFileSync(file, xml, "utf8");
 JS
 
-  # Stub: plutil (supports -replace <key> -string <val> -- <file> and -lint -- <file>)
+  # Stub: plutil (supports -replace <key> -string <val>|--bool <val> -- <file> and -lint -- <file>)
   "$REAL_CAT" > "$CASE_DIR/bin/plutil" <<EOF
 #!$REAL_BASH
 set -euo pipefail
@@ -270,17 +283,25 @@ stub_check_no_pw_env plutil
 stub_log plutil "\$@"
 case "\${1:-}" in
   -replace)
-    if [ \$# -ne 6 ] || [ "\${3:-}" != "-string" ] || [ "\${5:-}" != "--" ]; then
+    if [ \$# -ne 6 ] || [ "\${5:-}" != "--" ]; then
       echo "unexpected plutil -replace invocation: \$*" >&2
       exit 98
     fi
+    case "\${3:-}" in
+      -string) kind="string" ;;
+      -bool) kind="bool" ;;
+      *)
+        echo "unexpected plutil -replace type: \$*" >&2
+        exit 98
+        ;;
+    esac
     if [ "\${STUB_PLUTIL_REPLACE_EXIT:-0}" != "0" ]; then
       exit "\$STUB_PLUTIL_REPLACE_EXIT"
     fi
     if [ -n "\${STUB_PLUTIL_FAIL_KEY:-}" ] && [ "\$2" = "\$STUB_PLUTIL_FAIL_KEY" ]; then
       exit 1
     fi
-    "$REAL_NODE" "$CASE_DIR/plutil-helper.js" "\$2" "\$4" "\$6"
+    "$REAL_NODE" "$CASE_DIR/plutil-helper.js" "\$2" "\$kind" "\$4" "\$6"
     exit 0
     ;;
   -lint)
@@ -801,7 +822,7 @@ pin_fixture_sha_in_case() {
   ' "$CASE_DIR/repo/scripts/sparkle.sh" "$new_sha"
 }
 
-# Assert XML plist string key values (KEY=VALUE) and absent keys (!KEY).
+# Assert XML plist key values (KEY=VALUE for string, KEY=bool:true|false for boolean) and absent keys (!KEY).
 assert_plist_entries() {
   local name=$1
   local plist_file=$2
@@ -817,10 +838,15 @@ assert_plist_entries() {
        .replace(/&lt;/g, "<")
        .replace(/&amp;/g, "&");
     const map = new Map();
-    const re = /<key>([^<]+)<\/key>\s*<string>([\s\S]*?)<\/string>/g;
+    const re = /<key>([^<]+)<\/key>\s*(?:<string>([\s\S]*?)<\/string>|<(true|false)\s*\/>)/g;
     let m;
     while ((m = re.exec(xml)) !== null) {
-      map.set(unescapeXml(m[1]), unescapeXml(m[2]));
+      const k = unescapeXml(m[1]);
+      if (m[3] !== undefined) {
+        map.set(k, { type: "bool", value: m[3] === "true" });
+      } else {
+        map.set(k, { type: "string", value: unescapeXml(m[2]) });
+      }
     }
     for (const check of checks) {
       if (check.startsWith("!")) {
@@ -834,11 +860,18 @@ assert_plist_entries() {
         const k = check.slice(0, eq);
         const v = check.slice(eq + 1);
         if (!map.has(k)) {
-          console.error(`missing plist string key ${k}`);
+          console.error(`missing plist key ${k}`);
           process.exit(1);
         }
-        if (map.get(k) !== v) {
-          console.error(`plist key ${k}: expected ${JSON.stringify(v)}, got ${JSON.stringify(map.get(k))}`);
+        const entry = map.get(k);
+        if (v === "bool:true" || v === "bool:false") {
+          const want = v === "bool:true";
+          if (entry.type !== "bool" || entry.value !== want) {
+            console.error(`plist key ${k}: expected bool ${want}, got ${JSON.stringify(entry)}`);
+            process.exit(1);
+          }
+        } else if (entry.type !== "string" || entry.value !== v) {
+          console.error(`plist key ${k}: expected string ${JSON.stringify(v)}, got ${JSON.stringify(entry)}`);
           process.exit(1);
         }
       }
@@ -948,7 +981,9 @@ elif assert_log_contains "default ad-hoc install" "pgrep<SEP>-f<SEP>/Application
        "CFBundleVersion=0.20.0" \
        "!SUFeedURL" \
        "!SUPublicEDKey" \
-       "!ScriberUpdateChannel"; then
+       "!ScriberUpdateChannel" \
+       "!SUVerifyUpdateBeforeExtraction" \
+       "!SURequireSignedFeed"; then
   pass_case "zero-config default install uses ad-hoc verify, leaves Info.plist unchanged, and skips Sparkle"
 fi
 
@@ -1992,16 +2027,25 @@ elif assert_plist_entries "sparkle embed and plist override" "$built_app/Content
        "CFBundleVersion=80" \
        "SUFeedURL=$override_feed" \
        "SUPublicEDKey=$SYNTH_ED_KEY" \
-       "ScriberUpdateChannel=preview" && \
+       "ScriberUpdateChannel=preview" \
+       "SUVerifyUpdateBeforeExtraction=bool:true" \
+       "SURequireSignedFeed=bool:true" && \
      assert_no_scratch_left "sparkle embed and plist override"; then
-  # Confirm plutil writes and lint occur before security/codesign, without --keychain when unset.
+  # Confirm plutil writes (4 strings + 2 bools) and lint occur before security/codesign, without --keychain when unset.
   if ! "$REAL_NODE" -e '
     const fs = require("fs");
     const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
     const plutilIndices = lines.map((l, i) => l.startsWith("plutil<SEP>") ? i : -1).filter((i) => i >= 0);
     const firstSignIdx = lines.findIndex((l) => l.startsWith("security<SEP>") || l.startsWith("codesign<SEP>"));
-    if (plutilIndices.length !== 5 || firstSignIdx === -1 || plutilIndices[plutilIndices.length - 1] >= firstSignIdx) {
-      console.error("expected 5 plutil calls before signing", { plutilIndices, firstSignIdx });
+    if (plutilIndices.length !== 7 || firstSignIdx === -1 || plutilIndices[plutilIndices.length - 1] >= firstSignIdx) {
+      console.error("expected 7 plutil calls before signing", { plutilIndices, firstSignIdx });
+      process.exit(1);
+    }
+    const verifyBoolIdx = lines.findIndex((l) => l.includes("plutil<SEP>-replace<SEP>SUVerifyUpdateBeforeExtraction<SEP>-bool<SEP>true<SEP>--<SEP>"));
+    const signedFeedBoolIdx = lines.findIndex((l) => l.includes("plutil<SEP>-replace<SEP>SURequireSignedFeed<SEP>-bool<SEP>true<SEP>--<SEP>"));
+    const lintIdx = lines.findIndex((l) => l.startsWith("plutil<SEP>-lint<SEP>--<SEP>"));
+    if (verifyBoolIdx === -1 || signedFeedBoolIdx === -1 || lintIdx === -1 || !(verifyBoolIdx < lintIdx && signedFeedBoolIdx < lintIdx)) {
+      console.error("expected both Sparkle Boolean true writes before plutil -lint", { verifyBoolIdx, signedFeedBoolIdx, lintIdx });
       process.exit(1);
     }
     if (lines.some((l) => l.includes("--keychain<SEP>"))) {
@@ -2011,7 +2055,7 @@ elif assert_plist_entries "sparkle embed and plist override" "$built_app/Content
   ' "$STUB_LOG"; then
     fail_case "sparkle embed and plist override" "plutil ordering or keychain check failed"
   else
-    pass_case "embeds Sparkle.framework with intact symlinks/modes, license, and 4 Info.plist strings (env feed overrides file)"
+    pass_case "embeds Sparkle.framework with intact symlinks/modes, license, 4 strings, and 2 signed-update booleans (env feed overrides file)"
   fi
 fi
 
@@ -2053,6 +2097,8 @@ check_packaging_fail_before_signing "copy-ditto-error" "valid" --env "STUB_DITTO
 check_packaging_fail_before_signing "copy-dereferenced-symlinks" "valid" --env "STUB_DITTO_DEREF_SYMLINKS=1"
 check_packaging_fail_before_signing "plist-missing-file" "valid" --env "STUB_PNPM_SKIP_INFO_PLIST=1"
 check_packaging_fail_before_signing "plist-replace-error" "valid" --env "STUB_PLUTIL_FAIL_KEY=SUFeedURL"
+check_packaging_fail_before_signing "plist-verify-bool-error" "valid" --env "STUB_PLUTIL_FAIL_KEY=SUVerifyUpdateBeforeExtraction"
+check_packaging_fail_before_signing "plist-signed-feed-bool-error" "valid" --env "STUB_PLUTIL_FAIL_KEY=SURequireSignedFeed"
 check_packaging_fail_before_signing "plist-lint-error" "valid" --env "STUB_PLUTIL_LINT_EXIT=1"
 
 # Direct scriber_sign_app check: missing nested target in pre-populated Sparkle.framework fails before signing.
@@ -2140,6 +2186,8 @@ else
       ["plutil", "-replace", "SUFeedURL", "-string", feed, "--", plist],
       ["plutil", "-replace", "SUPublicEDKey", "-string", edKey, "--", plist],
       ["plutil", "-replace", "ScriberUpdateChannel", "-string", "stable", "--", plist],
+      ["plutil", "-replace", "SUVerifyUpdateBeforeExtraction", "-bool", "true", "--", plist],
+      ["plutil", "-replace", "SURequireSignedFeed", "-bool", "true", "--", plist],
       ["plutil", "-lint", "--", plist],
       ["security", "unlock-keychain", "-p", "synth-updater-pw", signKc],
       ["security", "find-identity", "-v", "-p", "codesigning", signKc],
@@ -2205,7 +2253,9 @@ else
            "CFBundleVersion=42" \
            "SUFeedURL=$feed_override" \
            "SUPublicEDKey=$SYNTH_ED_KEY" \
-           "ScriberUpdateChannel=stable" && \
+           "ScriberUpdateChannel=stable" \
+           "SUVerifyUpdateBeforeExtraction=bool:true" \
+           "SURequireSignedFeed=bool:true" && \
          assert_no_scratch_left "full updater notarize-to-archive" "$CASE_DIR/out"; then
       pass_case "full updater build signs inside-out, verifies individually and deeply, notarizes, and publishes verified ZIP"
     fi
