@@ -453,6 +453,7 @@ pub(crate) struct FakeDownloader {
     pub(crate) opens: Arc<AtomicU32>,
     pub(crate) urls: Arc<Mutex<Vec<String>>>,
     pub(crate) error: Arc<Mutex<Option<String>>>,
+    pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     pub(crate) panic_on_open: Arc<AtomicBool>,
 }
@@ -467,6 +468,19 @@ impl FakeDownloader {
         };
         (gated, tx)
     }
+
+    /// Reports entry on the returned receiver and waits (bounded by `PATIENCE`)
+    /// on the returned sender before answering.
+    pub(crate) fn gated_with_entry(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            entered: Some(Arc::new(Mutex::new(entered_tx))),
+            gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
+    }
 }
 
 impl Downloader for FakeDownloader {
@@ -476,9 +490,18 @@ impl Downloader for FakeDownloader {
             .unwrap_or_else(PoisonError::into_inner)
             .push(url.to_string());
         let _before = self.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(entered) = &self.entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
         if let Some(gate) = &self.gate {
             // A closed gate (the test ended) lets the answer through.
-            let _opened = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
         }
         assert!(
             !self.panic_on_open.swap(false, Ordering::SeqCst),
@@ -513,16 +536,59 @@ impl Clock for FakeClock {
     }
 }
 
-/// An encoder that counts its calls and writes nothing.
+/// An encoder that counts its calls, optionally gates execution, optionally
+/// writes real M4A bytes under `write_to`, and optionally fails.
 #[derive(Clone, Default)]
 pub(crate) struct FakeEncoder {
     pub(crate) calls: Arc<AtomicU32>,
+    pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
+    pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
+    pub(crate) write_to: Option<PathBuf>,
+    pub(crate) fail: Arc<AtomicBool>,
+}
+
+impl FakeEncoder {
+    /// Reports entry on the returned receiver and waits (bounded by `PATIENCE`)
+    /// on the returned sender before returning.
+    pub(crate) fn gated(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            entered: Some(Arc::new(Mutex::new(entered_tx))),
+            gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
+    }
 }
 
 impl Encoder for FakeEncoder {
-    fn to_m4a(&self, _wav: &str, _m4a: &str) -> Result<(), PortError> {
+    fn to_m4a(&self, _wav: &str, m4a: &str) -> Result<(), PortError> {
         let _before = self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        if let Some(entered) = &self.entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
+        if let Some(gate) = &self.gate {
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
+        if let Some(root) = &self.write_to {
+            let target = root.join(m4a);
+            if let Some(parent) = target.parent() {
+                let _created = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(target, b"fake-m4a").map_err(|e| PortError(e.to_string()))?;
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            Err(PortError("encoder failed".to_string()))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -530,6 +596,7 @@ impl Encoder for FakeEncoder {
 /// message on `gate` first.
 #[derive(Clone, Default)]
 pub(crate) struct FakeSummarizer {
+    pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
     pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     /// The model each call named.
     pub(crate) models: Arc<Mutex<Vec<String>>>,
@@ -540,10 +607,24 @@ impl FakeSummarizer {
     pub(crate) fn gated() -> (Self, Sender<()>) {
         let (tx, rx) = mpsc::channel();
         let gated = Self {
+            entered: None,
             gate: Some(Arc::new(Mutex::new(rx))),
             models: Arc::default(),
         };
         (gated, tx)
+    }
+
+    /// Reports entry on the returned receiver and waits (bounded by `PATIENCE`)
+    /// on the returned sender before answering.
+    pub(crate) fn gated_with_entry() -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            entered: Some(Arc::new(Mutex::new(entered_tx))),
+            gate: Some(Arc::new(Mutex::new(gate_rx))),
+            models: Arc::default(),
+        };
+        (gated, entered_rx, gate_tx)
     }
 }
 
@@ -553,9 +634,18 @@ impl Summarizer for FakeSummarizer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(model.to_string());
+        if let Some(entered) = &self.entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
         if let Some(gate) = &self.gate {
             // A closed gate (the test ended) lets the answer through.
-            let _opened = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
         }
         Ok("A dictated note.".to_string())
     }
@@ -571,6 +661,8 @@ pub(crate) struct FakeCleaner {
     pub(crate) models: Arc<Mutex<Vec<String>>>,
     /// The request of each call, in order.
     pub(crate) requests: Arc<Mutex<Vec<String>>>,
+    pub(crate) entered: Option<Arc<Mutex<Sender<()>>>>,
+    pub(crate) gate: Option<Arc<Mutex<Receiver<()>>>>,
     pub(crate) panic_on_clean: Arc<AtomicBool>,
 }
 
@@ -581,8 +673,25 @@ impl Default for FakeCleaner {
             calls: Arc::default(),
             models: Arc::default(),
             requests: Arc::default(),
+            entered: None,
+            gate: None,
             panic_on_clean: Arc::default(),
         }
+    }
+}
+
+impl FakeCleaner {
+    /// Reports entry on the returned receiver and waits (bounded by `PATIENCE`)
+    /// on the returned sender before answering.
+    pub(crate) fn gated(self) -> (Self, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let gated = Self {
+            entered: Some(Arc::new(Mutex::new(entered_tx))),
+            gate: Some(Arc::new(Mutex::new(gate_rx))),
+            ..self
+        };
+        (gated, entered_rx, gate_tx)
     }
 }
 
@@ -602,6 +711,18 @@ impl Cleaner for FakeCleaner {
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.to_string());
         let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(entered) = &self.entered {
+            let _sent = entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(());
+        }
+        if let Some(gate) = &self.gate {
+            let _opened = gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(PATIENCE);
+        }
         assert!(
             !self.panic_on_clean.swap(false, Ordering::SeqCst),
             "test-local cleaner unwind"

@@ -22,8 +22,9 @@ mod tests {
         Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
         ModelInstallState, ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX,
         OLLAMA_CLOUD_URL, OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport,
-        Source, SpeechModel, SpeechModelsInfo, StreamRecorder, VocabularyOrder, WordList,
-        catalog_install_state, download_catalog_model, download_catalog_model_with, level_sink,
+        Source, SpeechModel, SpeechModelsInfo, StreamRecorder, UpdateBlocker, UpdateInstallError,
+        VocabularyOrder, WordList, catalog_install_state, download_catalog_model,
+        download_catalog_model_with, level_sink,
     };
     use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
@@ -31,8 +32,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::common::{
-        FakeCleaner, FakeDownloader, FakeSummarizer, FakeTranscriber, FakeWarmer, Fakes, PATIENCE,
-        RecordingClipboard, closed_url, events, serve_once, until,
+        FakeCleaner, FakeDownloader, FakeEncoder, FakeSummarizer, FakeTranscriber, FakeWarmer,
+        Fakes, PATIENCE, RecordingClipboard, closed_url, events, serve_once, until,
     };
 
     /// The SHA-256 of b"abcd".
@@ -109,7 +110,12 @@ mod tests {
                 EngineError::Timeout.to_string(),
                 EngineError::NotStopped.to_string(),
                 EngineError::ShutDown.to_string(),
+                EngineError::UpdateInstallReserved.to_string(),
                 EngineError::ModelBusy.to_string(),
+                UpdateInstallError::Busy(vec![UpdateBlocker::ActiveRecording]).to_string(),
+                UpdateInstallError::FlushFailed.to_string(),
+                UpdateInstallError::AlreadyReserved.to_string(),
+                UpdateInstallError::ShutDown.to_string(),
             ],
             [
                 "The speech model is already installed or downloading.",
@@ -122,7 +128,12 @@ mod tests {
                 "The transcript was not ready in time.",
                 "There is no stopped session to wait for.",
                 "The engine has shut down.",
+                "An update install is reserved.",
                 "The speech model is busy.",
+                "Cannot install an update while work is active.",
+                "Could not flush pending saves before installing an update.",
+                "An update install is already reserved.",
+                "The engine has shut down.",
             ],
             "sentences"
         );
@@ -8562,5 +8573,601 @@ mod tests {
             entries, expected,
             "failed download removes only its own partial"
         );
+    }
+
+    fn wait_until_engine(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for condition");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn update_install_blockers_names_recording_paused_transcription_and_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let (transcriber, decode_entered) = FakeTranscriber::default().entering();
+        let (transcriber, decode_gate) = transcriber.gated();
+        let (cleaner, clean_entered, clean_gate) = FakeCleaner::default().gated();
+        let fakes = Fakes {
+            transcriber,
+            cleaner,
+            ..Fakes::default()
+        };
+        let (engine, rx) = fakes.open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            ..config(&dir)
+        });
+        engine.load_model().unwrap();
+        assert!(engine.model_status().loaded, "resident idle model loaded");
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "resident idle model context is allowed"
+        );
+
+        let _rec = engine.record().unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::ActiveRecording],
+            "recording reports ActiveRecording without reserving"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            UpdateInstallError::Busy(vec![UpdateBlocker::ActiveRecording]),
+            "busy install leaves recording intact"
+        );
+
+        let _paused = engine.pause().unwrap();
+        decode_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::PausedSession, UpdateBlocker::Transcription],
+            "paused with pending segment reports canonical blockers"
+        );
+
+        decode_gate.send(()).unwrap();
+        let _settled = until(&rx, |s| s.phase == Phase::Paused && s.pending == 0).unwrap();
+        wait_until_engine(PATIENCE, || {
+            engine.update_install_blockers() == vec![UpdateBlocker::PausedSession]
+        });
+
+        // Obsolete post-Discard Segment still reports Transcription until worker retires.
+        let _resumed = engine.resume().unwrap();
+        let _paused2 = engine.pause().unwrap();
+        decode_entered.recv_timeout(PATIENCE).unwrap();
+        let _discarded = engine.discard().unwrap();
+        assert_eq!(engine.state().phase, Phase::Ready, "discarded to Ready");
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::Transcription],
+            "obsolete post-Discard Segment still blocks as Transcription"
+        );
+        decode_gate.send(()).unwrap();
+        wait_until_engine(PATIENCE, || engine.update_install_blockers().is_empty());
+
+        // Local-AI Cleanup post-processing reports Transcription.
+        let mut s = engine.settings();
+        s.cleanup = true;
+        let _saved = engine.set_settings(s).unwrap();
+        let _rec2 = engine.record().unwrap();
+        let _done = engine.stop().unwrap();
+        decode_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::Transcription],
+            "transcribing reports Transcription"
+        );
+        decode_gate.send(()).unwrap();
+        clean_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::Transcription],
+            "post-processing cleanup reports Transcription"
+        );
+        clean_gate.send(()).unwrap();
+        assert_eq!(
+            engine.wait(PATIENCE).unwrap(),
+            "hello world",
+            "dictation finishes after cleanup"
+        );
+        wait_until_engine(PATIENCE, || engine.update_install_blockers().is_empty());
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn update_install_blockers_names_download_encode_summary_and_model_lifecycle() {
+        // SpeechModelDownload.
+        let dl_dir = TempDir::new().unwrap();
+        let missing = dl_dir.path().join("missing.gguf");
+        let (downloader, dl_entered, dl_gate) = FakeDownloader {
+            body: b"abcd".to_vec(),
+            ..FakeDownloader::default()
+        }
+        .gated_with_entry();
+        let dl_fakes = Fakes {
+            transcriber: FakeTranscriber {
+                model: Some(missing),
+                ..FakeTranscriber::default()
+            },
+            downloader,
+            source: Some(Source {
+                url: "https://example.invalid/m.gguf".to_string(),
+                bytes: 4,
+                sha256: ABCD.to_string(),
+            }),
+            ..Fakes::default()
+        };
+        let (dl_engine, _dl_rx) = dl_fakes.open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            ..config(&dl_dir)
+        });
+        let _started = dl_engine.download_model().unwrap();
+        dl_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            dl_engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelDownload],
+            "active download reports SpeechModelDownload"
+        );
+        dl_gate.send(()).unwrap();
+        wait_until_engine(PATIENCE, || dl_engine.update_install_blockers().is_empty());
+        let _dl_rep = dl_engine.shutdown();
+
+        // LibraryAudioEncode + LibraryTitleSummary + real TempDir DataDir flush.
+        let lib_dir = TempDir::new().unwrap();
+        let (encoder, enc_entered, enc_gate) = FakeEncoder {
+            write_to: Some(lib_dir.path().to_path_buf()),
+            ..FakeEncoder::default()
+        }
+        .gated();
+        let (summarizer, sum_entered, sum_gate) = FakeSummarizer::gated_with_entry();
+        let (lib_engine, _lib_rx) = Fakes {
+            encoder,
+            summarizer,
+            ..Fakes::default()
+        }
+        .open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            library: true,
+            library_summaries: true,
+            ..config(&lib_dir)
+        });
+        lib_engine.load_model().unwrap();
+        let _lib_rec = lib_engine.record().unwrap();
+        assert_eq!(
+            lib_engine.stop_and_wait(PATIENCE).unwrap(),
+            "hello world",
+            "library dictation finished"
+        );
+        enc_entered.recv_timeout(PATIENCE).unwrap();
+        sum_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            lib_engine.update_install_blockers(),
+            vec![
+                UpdateBlocker::LibraryAudioEncode,
+                UpdateBlocker::LibraryTitleSummary,
+            ],
+            "Encode and Summary report canonical blockers"
+        );
+        enc_gate.send(()).unwrap();
+        wait_until_engine(PATIENCE, || {
+            lib_engine.update_install_blockers() == vec![UpdateBlocker::LibraryTitleSummary]
+        });
+        sum_gate.send(()).unwrap();
+        wait_until_engine(PATIENCE, || lib_engine.update_install_blockers().is_empty());
+        let lib_permit = lib_engine.try_begin_update_install().unwrap();
+        assert!(
+            lib_engine.cancel_update_install(&lib_permit),
+            "cancel real DataDir permit"
+        );
+        let _lib_rep = lib_engine.shutdown();
+    }
+
+    #[test]
+    fn update_install_blockers_names_warm_load_unload_and_settings_switch() {
+        let lc_dir = TempDir::new().unwrap();
+        let (lc_transcriber, load_entered, load_gate) = FakeTranscriber::default().gated_load();
+        let (lc_transcriber, rel_entered, rel_gate) = lc_transcriber.gated_release();
+        let (lc_engine, _lc_rx) = Fakes::with(lc_transcriber).open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Eager,
+            ..config(&lc_dir)
+        });
+        load_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            lc_engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "Eager Warm reports SpeechModelLifecycle"
+        );
+        load_gate.send(()).unwrap();
+        wait_until_engine(PATIENCE, || lc_engine.update_install_blockers().is_empty());
+
+        let unload_handle = thread::spawn({
+            let eng = lc_engine.clone();
+            move || eng.unload_model()
+        });
+        rel_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            lc_engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "explicit unload_model reports SpeechModelLifecycle"
+        );
+        rel_gate.send(()).unwrap();
+        assert_eq!(unload_handle.join().unwrap(), Ok(true), "unload freed");
+        assert!(
+            lc_engine.update_install_blockers().is_empty(),
+            "unload clears"
+        );
+
+        let load_handle = thread::spawn({
+            let eng = lc_engine.clone();
+            move || eng.load_model()
+        });
+        load_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            lc_engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "explicit load_model reports SpeechModelLifecycle"
+        );
+        load_gate.send(()).unwrap();
+        assert_eq!(load_handle.join().unwrap(), Ok(()), "load succeeded");
+        assert!(
+            lc_engine.update_install_blockers().is_empty(),
+            "load clears"
+        );
+        let _lc_rep = lc_engine.shutdown();
+    }
+
+    #[test]
+    fn update_install_blockers_names_settings_catalog_switch() {
+        let sw_dir = TempDir::new().unwrap();
+        let body = b"catalog-switch-model-bytes";
+        let len = u64::try_from(body.len()).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        let models_dir = sw_dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::write(
+            models_dir.join(SpeechModel::WhisperLargeV3Turbo.spec().filename),
+            body,
+        )
+        .unwrap();
+        std::fs::write(
+            models_dir.join(SpeechModel::ParakeetTdt06bV3.spec().filename),
+            body,
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let mut digests = BTreeMap::new();
+        let _w = digests.insert(SpeechModel::WhisperLargeV3Turbo, (len, sha.clone()));
+        let _p = digests.insert(SpeechModel::ParakeetTdt06bV3, (len, sha));
+        let sw_engine = Engine::open_catalog_for_test(
+            EngineConfig {
+                model: ModelSource::Catalog,
+                model_lifecycle: ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(sw_dir.path())
+            },
+            CatalogTestEnv {
+                devices: Vec::new(),
+                artifact_digests: digests,
+                downloader: Box::new(FakeDownloader::default()),
+                on_load: Arc::new(|_, _| Ok("cpu".to_string())),
+                on_drop: Arc::new(move || {
+                    let _sent = entered_tx.lock().unwrap().send(());
+                    let _opened = release_rx.lock().unwrap().recv_timeout(PATIENCE);
+                }),
+            },
+            Arc::new(|_| {}),
+        );
+        sw_engine.load_model().unwrap();
+        let mut next = sw_engine.settings();
+        next.speech_model = SpeechModel::WhisperLargeV3Turbo.id().to_string();
+        let switch_handle = thread::spawn({
+            let eng = sw_engine.clone();
+            move || eng.set_settings(next)
+        });
+        entered_rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            sw_engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "set_settings catalog switch reports SpeechModelLifecycle"
+        );
+        release_tx.send(()).unwrap();
+        let _saved = switch_handle.join().unwrap().unwrap();
+        assert!(
+            sw_engine.update_install_blockers().is_empty(),
+            "switch blocker clears"
+        );
+        let _sw_rep = sw_engine.shutdown();
+    }
+
+    fn assert_all_regular_work_refused_as_reserved(engine: &Engine) {
+        let refused = Err(EngineError::UpdateInstallReserved);
+        assert_eq!(engine.record(), refused, "record refused");
+        assert_eq!(engine.act(Action::New, ""), refused, "act(New) refused");
+        assert_eq!(
+            engine.act(Action::Copy, "edited"),
+            refused,
+            "act(Copy) refused"
+        );
+        assert_eq!(engine.pause(), refused, "pause refused");
+        assert_eq!(engine.resume(), refused, "resume refused");
+        assert_eq!(engine.stop(), refused, "stop refused");
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE),
+            Err(EngineError::UpdateInstallReserved),
+            "stop_and_wait refused"
+        );
+        assert_eq!(engine.discard(), refused, "discard refused");
+        assert_eq!(engine.retry(), refused, "retry refused");
+        assert_eq!(engine.download_model(), refused, "download_model refused");
+        assert_eq!(engine.toggle(), refused, "toggle refused");
+        assert_eq!(engine.press_pause(), refused, "press_pause refused");
+        assert_eq!(
+            engine.load_model(),
+            Err(EngineError::UpdateInstallReserved),
+            "load_model refused"
+        );
+        assert_eq!(
+            engine.unload_model(),
+            Err(EngineError::UpdateInstallReserved),
+            "unload_model refused"
+        );
+        let mut mutated = engine.settings();
+        mutated.copy_sound = true;
+        assert_eq!(
+            engine.set_settings(mutated),
+            Err(EngineError::UpdateInstallReserved),
+            "set_settings refused"
+        );
+    }
+
+    #[test]
+    fn install_reservation_excludes_work_effects_and_preserves_read_only_queries() {
+        let dir = TempDir::new().unwrap();
+        let fakes = Fakes::default();
+        let (engine, rx) = fakes.open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            library: true,
+            ..config(&dir)
+        });
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE).unwrap(),
+            "hello world",
+            "initial session finished"
+        );
+        wait_until_engine(PATIENCE, || engine.update_install_blockers().is_empty());
+        while rx.try_recv().is_ok() {}
+
+        let starts_before = fakes.recorder.starts.load(Ordering::SeqCst);
+        let stops_before = fakes.recorder.stops.load(Ordering::SeqCst);
+        let transcript_before = std::fs::read(dir.path().join("segments/transcript.txt")).unwrap();
+        let mut initial_settings = engine.settings();
+        initial_settings.copy_sound = false;
+        let _saved = engine.set_settings(initial_settings).unwrap();
+        let settings_before = std::fs::read(dir.path().join("settings.json")).unwrap();
+        let state_before = engine.state();
+
+        let permit = engine.try_begin_update_install().unwrap();
+        assert_all_regular_work_refused_as_reserved(&engine);
+
+        assert_eq!(
+            (
+                fakes.recorder.starts.load(Ordering::SeqCst),
+                fakes.recorder.stops.load(Ordering::SeqCst),
+            ),
+            (starts_before, stops_before),
+            "no recorder calls during reservation"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("segments/transcript.txt")).unwrap(),
+            transcript_before,
+            "preliminary New did not delete finished transcript"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json")).unwrap(),
+            settings_before,
+            "refused set_settings did not rewrite settings.json"
+        );
+        assert!(
+            !dir.path().join("menubar-log.jsonl").exists(),
+            "refused toggle/press_pause did not write menubar-log.jsonl"
+        );
+        assert_eq!(
+            engine.state(),
+            state_before,
+            "session state and revision unchanged"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no Event::State emitted for refused calls"
+        );
+        assert_eq!(engine.library().len(), 1, "library() remains readable");
+        assert!(
+            engine.model_status().loaded,
+            "model_status() remains readable"
+        );
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "update_install_blockers() remains readable"
+        );
+
+        assert!(
+            engine.cancel_update_install(&permit),
+            "cancel reopens admission"
+        );
+        let _rec2 = engine.record().unwrap();
+        assert_eq!(
+            engine.stop_and_wait(PATIENCE).unwrap(),
+            "hello world",
+            "recording succeeds after cancel"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    fn open_stale_release_catalog_engine(
+        dir: &TempDir,
+        stream: Option<StreamRecorder>,
+    ) -> (Engine, PathBuf, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let body = b"catalog-stale-release-model-bytes";
+        let len = u64::try_from(body.len()).unwrap();
+        let sha = format!("{:x}", Sha256::digest(body));
+        let whisper_name = SpeechModel::WhisperLargeV3Turbo.spec().filename;
+        let orig_folder = dir.path().join("models");
+        let next_folder = dir.path().join("models-next");
+        std::fs::create_dir_all(&orig_folder).unwrap();
+        std::fs::create_dir_all(&next_folder).unwrap();
+        std::fs::write(orig_folder.join(&whisper_name), body).unwrap();
+        std::fs::write(next_folder.join(&whisper_name), body).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let mut digests = BTreeMap::new();
+        let _prev = digests.insert(SpeechModel::WhisperLargeV3Turbo, (len, sha));
+        let catalog_env = CatalogTestEnv {
+            devices: Vec::new(),
+            artifact_digests: digests,
+            downloader: Box::new(FakeDownloader::default()),
+            on_load: Arc::new(|_, _| Ok("cpu".to_string())),
+            on_drop: Arc::new(move || {
+                let _sent = entered_tx.lock().unwrap().send(());
+                let _opened = release_rx.lock().unwrap().recv_timeout(PATIENCE);
+            }),
+        };
+        let engine = Engine::open_catalog_for_test(
+            EngineConfig {
+                model: ModelSource::Catalog,
+                model_lifecycle: ModelLifecycle::Managed,
+                recorder: stream,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            catalog_env,
+            Arc::new(|_| {}),
+        );
+        (engine, next_folder, entered_rx, release_tx)
+    }
+
+    #[test]
+    fn immediate_folder_stale_release_reports_speech_model_lifecycle_until_finished() {
+        let dir = TempDir::new().unwrap();
+        let (engine, next_folder, drop_entered, drop_release) =
+            open_stale_release_catalog_engine(&dir, None);
+        engine.load_model().unwrap();
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "idle resident catalog model is install-ready"
+        );
+        let mut next = engine.settings();
+        next.model_folder = next_folder.display().to_string();
+        let set_handle = thread::spawn({
+            let eng = engine.clone();
+            move || eng.set_settings(next)
+        });
+        drop_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "set_settings immediate out-of-lock stale release reports SpeechModelLifecycle"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            UpdateInstallError::Busy(vec![UpdateBlocker::SpeechModelLifecycle]),
+            "try_begin_update_install refuses during immediate stale release"
+        );
+        drop_release.send(()).unwrap();
+        let _saved = set_handle.join().unwrap().unwrap();
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "blocker clears once immediate stale release completes"
+        );
+        assert!(
+            engine.try_begin_update_install().is_ok(),
+            "install succeeds after immediate stale release"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn worker_take_ready_stale_release_reports_speech_model_lifecycle_until_finished() {
+        let dir = TempDir::new().unwrap();
+        let stream = StreamRecorder::new();
+        let (engine, next_folder, drop_entered, drop_release) =
+            open_stale_release_catalog_engine(&dir, Some(stream.clone()));
+        engine.load_model().unwrap();
+        let _rec = engine.record().unwrap();
+        stream.push(&vec![0.5; 16_000]);
+
+        let mut next = engine.settings();
+        next.model_folder = next_folder.display().to_string();
+        let _saved = engine.set_settings(next).unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![
+                UpdateBlocker::ActiveRecording,
+                UpdateBlocker::SpeechModelLifecycle,
+            ],
+            "pending stale release reports SpeechModelLifecycle alongside ActiveRecording"
+        );
+
+        let _done = engine.stop().unwrap();
+        drop_entered.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(
+            engine.state().phase,
+            Phase::Finished,
+            "dictation already finished while worker runs out-of-lock stale release"
+        );
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![UpdateBlocker::SpeechModelLifecycle],
+            "Jobs::send_with out-of-lock stale release reports SpeechModelLifecycle"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            UpdateInstallError::Busy(vec![UpdateBlocker::SpeechModelLifecycle]),
+            "try_begin_update_install refuses during Jobs::send_with stale release"
+        );
+        drop_release.send(()).unwrap();
+        wait_until_engine(PATIENCE, || engine.update_install_blockers().is_empty());
+        assert!(
+            engine.try_begin_update_install().is_ok(),
+            "install succeeds after Jobs::send_with stale release finishes"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn engine_library_lists_absent_library_during_reservation_without_creating_directory() {
+        let dir = TempDir::new().unwrap();
+        let (engine, _rx) = Fakes::default().open(EngineConfig {
+            model_lifecycle: ModelLifecycle::Managed,
+            library: true,
+            ..config(&dir)
+        });
+        assert!(
+            !dir.path().join("library").exists(),
+            "library dir starts absent"
+        );
+        let permit = engine.try_begin_update_install().unwrap();
+        assert!(
+            engine.library().is_empty(),
+            "absent library lists empty during reservation"
+        );
+        assert!(
+            !dir.path().join("library").exists(),
+            "Engine::library never creates an absent library directory"
+        );
+        assert!(
+            engine.cancel_update_install(&permit),
+            "cancel reopens admission"
+        );
+        let _rep = engine.shutdown();
     }
 }

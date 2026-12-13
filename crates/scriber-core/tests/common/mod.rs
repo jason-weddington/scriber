@@ -394,6 +394,10 @@ impl Files for FakeFiles {
         self.reserved.borrow_mut().push(partial.clone());
         Ok(Some(partial))
     }
+
+    fn sync(&self, _path: &str) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// A network that serves `blocks` for any URL, one per read, then fails the

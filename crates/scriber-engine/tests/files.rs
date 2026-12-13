@@ -125,4 +125,36 @@ mod tests {
             "file where parent dir belongs surfaces create_dir_all error"
         );
     }
+
+    #[test]
+    fn data_dir_sync_flushes_files_and_directories_and_rejects_missing_paths() {
+        let tmp = TempDir::new().unwrap();
+        let d = DataDir::new(tmp.path().to_path_buf());
+        d.write("library/20261026-140309/entry.json", b"{}")
+            .unwrap();
+        assert!(
+            d.sync("library/20261026-140309/entry.json").is_ok(),
+            "sync succeeds on an existing file"
+        );
+        assert!(
+            d.sync("library/20261026-140309").is_ok(),
+            "sync succeeds on an existing subdirectory"
+        );
+        assert!(
+            d.sync("").is_ok(),
+            "sync succeeds on the data root directory"
+        );
+        assert!(
+            d.sync(tmp.path().to_str().unwrap()).is_ok(),
+            "sync succeeds on an absolute existing directory"
+        );
+        assert!(
+            d.sync("library/20261026-140309/missing.json").is_err(),
+            "sync fails on a missing file"
+        );
+        assert!(
+            d.sync("missing-dir").is_err(),
+            "sync fails on a missing directory"
+        );
+    }
 }

@@ -290,6 +290,13 @@ pub trait Files {
     /// The sibling partial could not be created for a reason other than a name
     /// collision.
     fn reserve_partial(&self, target: &str) -> Result<Option<String>, PortError>;
+
+    /// Flushes the file or directory at `path` to durable storage.
+    ///
+    /// # Errors
+    ///
+    /// The path is missing, cannot be opened, or cannot be synced.
+    fn sync(&self, path: &str) -> Result<(), PortError>;
 }
 
 /// The network, for the speech model's download.

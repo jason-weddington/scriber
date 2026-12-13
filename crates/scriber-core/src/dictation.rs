@@ -134,6 +134,23 @@ pub const COPIED: &str = "Copied to the clipboard.";
 /// Shown when every segment was silent.
 pub const NOTHING_HEARD: &str = "No speech was heard. If you spoke, check that Scriber may use the microphone in System Settings, Privacy & Security, Microphone.";
 
+/// Which kind of background work a [`Job`] performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// Loads the speech model into memory.
+    Warm,
+    /// Downloads the speech model artifact.
+    Download,
+    /// Transcribes a recorded audio segment.
+    Segment,
+    /// Encodes a library entry's WAV audio to M4A.
+    Encode,
+    /// Summarizes a library entry with a local language model.
+    Summary,
+    /// Runs local-AI post-processing cleanup on a finished transcript.
+    Cleanup,
+}
+
 /// Work for the worker: one segment to transcribe, made by Pause, Done or
 /// Retry; the speech model's warm-up, queued at launch and after a
 /// download; the model's download, queued at launch when it is missing
@@ -219,6 +236,19 @@ impl Job {
     #[must_use]
     pub fn uses_speech_model(&self) -> bool {
         matches!(self.0, Work::Warm | Work::Segment { .. })
+    }
+
+    /// Which kind of background work this job performs.
+    #[must_use]
+    pub const fn kind(&self) -> JobKind {
+        match self.0 {
+            Work::Warm => JobKind::Warm,
+            Work::Download { .. } => JobKind::Download,
+            Work::Segment { .. } => JobKind::Segment,
+            Work::Encode { .. } => JobKind::Encode,
+            Work::Summary { .. } => JobKind::Summary,
+            Work::Cleanup { .. } => JobKind::Cleanup,
+        }
     }
 
     fn mark(&self) -> Mark {
@@ -981,6 +1011,23 @@ impl Dictation {
             self.phase,
             Phase::Recording | Phase::Paused | Phase::Transcribing
         ) || matches!(self.fetch, Fetch::Running(_))
+    }
+
+    /// Pure session-derived install-readiness facts, with no port calls or I/O.
+    #[must_use]
+    pub fn install_facts(&self) -> crate::updater::InstallFacts {
+        let pending_count = self
+            .slots
+            .values()
+            .filter(|slot| **slot == Slot::Pending)
+            .count();
+        crate::updater::InstallFacts {
+            phase: self.phase,
+            pending_transcriptions: u32::try_from(pending_count).unwrap_or(u32::MAX),
+            post_processing: self.cleaning.is_some(),
+            speech_model_download: matches!(self.fetch, Fetch::Running(_)),
+            ..crate::updater::InstallFacts::default()
+        }
     }
 
     /// Failure reason for the currently selected model and normalized
@@ -2040,6 +2087,109 @@ mod hint_tests {
             hint,
             TranscribeHint::default(),
             "all-None budgets produce an empty TranscribeHint"
+        );
+    }
+
+    #[test]
+    fn job_kind_classifies_all_six_work_variants_and_install_facts_reads_pure_state() {
+        use super::{ActiveFetch, Cleaning, Dictation, Fetch, Job, JobKind, Slot, Work};
+        use crate::model::Phase;
+        use crate::speech::SpeechModel;
+        use crate::updater::InstallFacts;
+
+        let source = SpeechModel::WhisperLargeV3Turbo.source();
+        let cases = [
+            (Job(Work::Warm), JobKind::Warm, true),
+            (
+                Job(Work::Download {
+                    id: 1,
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    configured: String::new(),
+                    target: "models/m.gguf".to_string(),
+                    source,
+                }),
+                JobKind::Download,
+                false,
+            ),
+            (
+                Job(Work::Segment {
+                    session: 1,
+                    index: 0,
+                    samples: Vec::new(),
+                    hint: TranscribeHint::default(),
+                    loaded_only: false,
+                }),
+                JobKind::Segment,
+                true,
+            ),
+            (
+                Job(Work::Encode {
+                    id: "20261026-140309".to_string(),
+                }),
+                JobKind::Encode,
+                false,
+            ),
+            (
+                Job(Work::Summary {
+                    id: "20261026-140309".to_string(),
+                    text: "hello".to_string(),
+                }),
+                JobKind::Summary,
+                false,
+            ),
+            (
+                Job(Work::Cleanup {
+                    session: 1,
+                    text: "hello".to_string(),
+                    terms: Vec::new(),
+                    app_terms: Vec::new(),
+                }),
+                JobKind::Cleanup,
+                false,
+            ),
+        ];
+        for (job, expected_kind, expected_speech) in cases {
+            assert_eq!(job.kind(), expected_kind, "job kind classification");
+            assert_eq!(
+                job.uses_speech_model(),
+                expected_speech,
+                "uses_speech_model preserved"
+            );
+        }
+
+        let mut dictation = Dictation::default();
+        assert_eq!(
+            dictation.install_facts(),
+            InstallFacts::default(),
+            "idle dictation has default install facts"
+        );
+        dictation.phase = Phase::Paused;
+        let _s0 = dictation.slots.insert(0, Slot::Pending);
+        let _s1 = dictation.slots.insert(1, Slot::Heard(Some("ok".into())));
+        let _s2 = dictation.slots.insert(2, Slot::Pending);
+        dictation.cleaning = Some(Cleaning {
+            raw: "ok".into(),
+            terms: Vec::new(),
+            app_terms: Vec::new(),
+            learning_exclusions: Vec::new(),
+        });
+        dictation.fetch = Fetch::Running(ActiveFetch {
+            id: 1,
+            model: SpeechModel::WhisperLargeV3Turbo,
+            target: "models/m.gguf".into(),
+            total_bytes: 10,
+            received_bytes: 5,
+        });
+        assert_eq!(
+            dictation.install_facts(),
+            InstallFacts {
+                phase: Phase::Paused,
+                pending_transcriptions: 2,
+                post_processing: true,
+                speech_model_download: true,
+                ..InstallFacts::default()
+            },
+            "install_facts reports phase, pending count, cleanup and active download without ports"
         );
     }
 }

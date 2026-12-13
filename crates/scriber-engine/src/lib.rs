@@ -68,12 +68,12 @@ mod warm;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use scriber_core::cleanup;
-use scriber_core::dictation::{Dictation, Job};
+use scriber_core::dictation::{Dictation, Job, JobKind};
 use scriber_core::library;
 use scriber_core::ports::{JobQueue, Library, Ports};
 use scriber_core::settings;
@@ -107,6 +107,7 @@ pub use scriber_core::ports::{
     Recorder, Summarizer, TranscribeHint, Transcriber, Transcription, fail,
 };
 pub use scriber_core::speech::{SpeechModel, SpeechModelsInfo};
+pub use scriber_core::updater::UpdateBlocker;
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use speech_runtime::{
     ComputeDevice, ComputeDeviceType, DetailedPhrase, DetailedToken, DeviceBackend,
@@ -115,6 +116,7 @@ pub use speech_runtime::{
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
 pub use warm::Warmer;
 
+use crate::files::{TrackedEncoder, TrackedFiles};
 use crate::speech_runtime::{LoadedSession, NativeLoader};
 use crate::warm::KeepWarm;
 
@@ -362,6 +364,10 @@ pub enum EngineError {
     /// The engine was shut down ([`Engine::shutdown`]); nothing more can be done with it.
     #[error("The engine has shut down.")]
     ShutDown,
+    /// An update install handoff is reserved; ordinary work is refused until
+    /// it is cancelled.
+    #[error("An update install is reserved.")]
+    UpdateInstallReserved,
     /// The speech model is busy with speech work, a download, a load or a
     /// release.
     #[error("The speech model is busy.")]
@@ -383,6 +389,45 @@ pub enum EngineError {
     #[error("Could not list the microphones: {0}.")]
     Microphones(String),
 }
+
+/// Opaque, engine-bound proof that an update install handoff was granted for
+/// one attempt.
+///
+/// Stale or foreign permits cannot cancel another attempt, and dropping a
+/// permit does not reopen admission: pass it to
+/// [`Engine::cancel_update_install`] if installation is cancelled before
+/// shutdown.
+#[derive(Debug)]
+pub struct UpdateInstallPermit {
+    engine_id: u64,
+    attempt_id: u64,
+}
+
+/// Why [`Engine::try_begin_update_install`] did not grant an update install
+/// handoff.
+///
+/// Every variant carries a safe, typed outcome without settings, paths,
+/// transcripts, audio, secrets, or raw [`PortError`] text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UpdateInstallError {
+    /// One or more active work classes prevent installing safely now.
+    #[error("Cannot install an update while work is active.")]
+    Busy(Vec<UpdateBlocker>),
+    /// Flushing pending settings or library writes to durable storage failed;
+    /// maps to [`UpdateBlocker::FlushFailed`] for presentation.
+    #[error("Could not flush pending saves before installing an update.")]
+    FlushFailed,
+    /// Another install handoff attempt is already flushing or held.
+    #[error("An update install is already reserved.")]
+    AlreadyReserved,
+    /// The engine has shut down (before or during the flush).
+    #[error("The engine has shut down.")]
+    ShutDown,
+}
+
+/// Monotonic per-process engine identity counter for binding
+/// [`UpdateInstallPermit`]s to one [`Engine`] instance without a lock.
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What one [`Engine::shutdown`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,6 +509,108 @@ impl SpeechJobGuard {
 impl Drop for SpeechJobGuard {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// Per-engine atomic counts of admitted background jobs for update-install
+/// readiness accounting, independent of [`SpeechJobGuard`].
+#[derive(Default)]
+struct InstallWorkCounters {
+    warm: AtomicUsize,
+    download: AtomicUsize,
+    transcription: AtomicUsize,
+    encode: AtomicUsize,
+    summary: AtomicUsize,
+}
+
+impl InstallWorkCounters {
+    fn counter(&self, kind: JobKind) -> &AtomicUsize {
+        match kind {
+            JobKind::Warm => &self.warm,
+            JobKind::Download => &self.download,
+            JobKind::Segment | JobKind::Cleanup => &self.transcription,
+            JobKind::Encode => &self.encode,
+            JobKind::Summary => &self.summary,
+        }
+    }
+}
+
+/// Tracks an admitted worker job for update-install readiness from before
+/// spawn through `Dictation::complete`, persistence, event delivery,
+/// follow-on worker admissions and stale-release transfer, without relocking
+/// the session mutex on spawn failure or unwind.
+struct InstallWorkGuard {
+    inner: Arc<Inner>,
+    kind: JobKind,
+    active: bool,
+}
+
+impl InstallWorkGuard {
+    fn new(inner: Arc<Inner>, kind: JobKind) -> Self {
+        let _prev = inner
+            .install_work
+            .counter(kind)
+            .fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner,
+            kind,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.active {
+            self.active = false;
+            let _prev = self
+                .inner
+                .install_work
+                .counter(self.kind)
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for InstallWorkGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Releases one out-of-lock stale catalog context release reservation on
+/// return or unwind.
+struct StaleReleaseGuard(Arc<Inner>);
+
+impl Drop for StaleReleaseGuard {
+    fn drop(&mut self) {
+        let mut session = lock(&self.0.session);
+        session.active_stale_releases = session.active_stale_releases.saturating_sub(1);
+        self.0.condvar.notify_all();
+    }
+}
+
+/// Releases an in-progress update-install `Flushing` reservation if syncing
+/// unwinds unexpectedly; normal paths disarm it under the session lock.
+struct FlushGuard {
+    inner: Arc<Inner>,
+    disarmed: bool,
+}
+
+impl FlushGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut session = lock(&self.inner.session);
+            session.install_gate = InstallGate::Open;
+            self.inner.condvar.notify_all();
+        }
     }
 }
 
@@ -951,11 +1098,11 @@ struct CatalogController {
 impl CatalogController {
     fn scan_folder(
         &self,
-        files: &DataDir,
+        root: &Path,
         configured_folder: &str,
     ) -> BTreeMap<SpeechModel, ModelInstallState> {
         self.scan_folder_with(
-            files,
+            root,
             configured_folder,
             observe_regular_file,
             speech_runtime::verify_file,
@@ -964,7 +1111,7 @@ impl CatalogController {
 
     fn scan_folder_with(
         &self,
-        files: &DataDir,
+        root: &Path,
         configured_folder: &str,
         observe: impl Fn(&Path) -> Option<FileSignature>,
         verify: impl Fn(&Path, u64, &str) -> ModelInstallState,
@@ -973,7 +1120,7 @@ impl CatalogController {
             .into_iter()
             .map(|model| {
                 let rel = store::model_path_for_in(configured_folder, model);
-                let path = files.root().join(rel);
+                let path = root.join(rel);
                 let spec = (self.specs)(model);
                 let state = self.verify_model_with(
                     model,
@@ -1023,9 +1170,14 @@ impl CatalogController {
         }
     }
 
-    fn resolve(&self, files: &DataDir, requested: Option<SpeechModel>) -> CatalogResolution {
+    fn resolve(
+        &self,
+        files: &dyn Files,
+        root: &Path,
+        requested: Option<SpeechModel>,
+    ) -> CatalogResolution {
         let configured_folder = settings::load(files).model_folder;
-        let install_state = self.scan_folder(files, &configured_folder);
+        let install_state = self.scan_folder(root, &configured_folder);
         let installed: Vec<SpeechModel> = SpeechModel::ALL
             .into_iter()
             .filter(|m| install_state.get(m) == Some(&ModelInstallState::Verified))
@@ -1041,7 +1193,7 @@ impl CatalogController {
             },
         );
         let rel = store::model_path_for_in(&configured_folder, effective);
-        let path = files.root().join(rel);
+        let path = root.join(rel);
         let verified = install_state.get(&effective) == Some(&ModelInstallState::Verified);
         let source = self.source_for(effective);
         CatalogResolution {
@@ -1169,6 +1321,18 @@ impl Jobs {
             Box<dyn FnOnce() + Send>,
         ) -> std::io::Result<std::thread::JoinHandle<()>>,
     ) -> Result<(), PortError> {
+        self.send_with_hook(job, spawn, || {})
+    }
+
+    fn send_with_hook(
+        &self,
+        job: Job,
+        spawn: impl FnOnce(
+            std::thread::Builder,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+        after_backend: impl FnOnce() + Send + 'static,
+    ) -> Result<(), PortError> {
         let inner = self.0.upgrade().ok_or(fail("the engine has shut down"))?;
         // Only ever called, and `shut` only ever set, with the session lock
         // held: no job starts once shutdown has begun.
@@ -1178,6 +1342,7 @@ impl Jobs {
         let mut speech = job
             .uses_speech_model()
             .then(|| SpeechJobGuard::new(Arc::clone(&inner)));
+        let mut install_work = InstallWorkGuard::new(Arc::clone(&inner), job.kind());
         let thread = std::thread::Builder::new().name("scriber-job".to_string());
         let _job = spawn(
             thread,
@@ -1196,17 +1361,20 @@ impl Jobs {
                 if let Some(guard) = speech.as_mut() {
                     guard.finish();
                 }
+                after_backend();
                 let mut session = lock(&inner.session);
                 if let Some((dl_model, dl_target)) = outcome.promoted_download() {
                     inner.record_catalog_promotion(dl_model, dl_target);
                 }
                 let snapshot = session.dictation.complete(outcome, &ports);
                 (inner.events)(Event::State(snapshot));
+                let stale_release = inner.take_ready_stale_release(&mut session);
+                install_work.finish();
                 inner.condvar.notify_all();
-                let should_release_stale = inner.take_ready_stale_release(&mut session);
                 drop(session);
-                if should_release_stale {
+                if let Some(stale_guard) = stale_release {
                     inner.release_stale_catalog_context();
+                    drop(stale_guard);
                 }
             }),
         )
@@ -1218,6 +1386,41 @@ impl Jobs {
 impl JobQueue for Jobs {
     fn send(&self, job: Job) -> Result<(), PortError> {
         self.send_with(job, std::thread::Builder::spawn)
+    }
+}
+
+/// Update-install handoff reservation state protected by `Inner::session`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InstallGate {
+    /// Ordinary work admission is open.
+    #[default]
+    Open,
+    /// An idle install attempt holds exclusion while flushing dirty saves
+    /// outside the session lock.
+    Flushing {
+        attempt_id: u64,
+        invalidated_by_shutdown: bool,
+    },
+    /// Flush succeeded and `attempt_id` holds an active [`UpdateInstallPermit`].
+    Held { attempt_id: u64 },
+}
+
+impl InstallGate {
+    const fn is_reserved(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::Flushing { .. } | Self::Held { .. } => true,
+        }
+    }
+
+    fn invalidate_for_shutdown(&mut self) {
+        if let Self::Flushing {
+            invalidated_by_shutdown,
+            ..
+        } = self
+        {
+            *invalidated_by_shutdown = true;
+        }
     }
 }
 
@@ -1239,6 +1442,14 @@ struct Session {
     /// the retained old context should be released as soon as admitted work
     /// drains.
     pending_stale_release: bool,
+    /// Number of in-flight out-of-lock stale catalog context releases
+    /// (`Jobs::send_with`, `Engine::act`, or `Engine::set_settings`).
+    active_stale_releases: usize,
+    /// Per-engine update-install admission gate state.
+    install_gate: InstallGate,
+    /// Monotonic attempt counter for unique [`UpdateInstallPermit`]s on this
+    /// engine.
+    next_install_attempt: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1254,12 +1465,13 @@ impl LibraryMode {
 }
 
 struct Inner {
+    engine_id: u64,
     session: Mutex<Session>,
     /// Notified after every job's report, lifecycle reservation completion,
-    /// and shutdown, with `session` held.
+    /// install-gate transition and shutdown, with `session` held.
     condvar: Condvar,
     adapters: Adapters,
-    files: DataDir,
+    files: Arc<TrackedFiles>,
     clipboard: Arc<dyn Clipboard + Send + Sync>,
     events: Arc<dyn Fn(Event) + Send + Sync>,
     queue: Jobs,
@@ -1269,6 +1481,9 @@ struct Inner {
     /// yet finished. Updated atomically so queue admission under `session` and
     /// spawn-failure/unwind cleanup never relock `session`.
     speech_jobs: AtomicUsize,
+    /// Admitted worker counts for update-install readiness, kept separate from
+    /// `speech_jobs` and held through `Dictation::complete` and transfer.
+    install_work: InstallWorkCounters,
     /// Whether this engine was opened with [`ModelSource::Catalog`].
     can_download: bool,
     /// Whether [`Engine::model_status`] reads identity and missing path from
@@ -1339,13 +1554,8 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
         let weak = Weak::clone(&weak);
         let thread = std::thread::Builder::new().name("scriber-split".to_string());
         let _spawned = thread.spawn(move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let ports = inner.ports();
-            let mut session = lock(&inner.session);
-            if let Some(snapshot) = session.dictation.split(&ports) {
-                (inner.events)(Event::State(snapshot));
+            if let Some(inner) = weak.upgrade() {
+                inner.handle_split();
             }
         });
     })
@@ -1378,6 +1588,46 @@ impl Cleaner for Inner {
 }
 
 impl Inner {
+    fn check_admission(&self, session: &Session) -> Result<(), EngineError> {
+        if self.shut.load(Ordering::SeqCst) {
+            Err(EngineError::ShutDown)
+        } else if session.install_gate.is_reserved() {
+            Err(EngineError::UpdateInstallReserved)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn handle_split(&self) {
+        let ports = self.ports();
+        let mut session = lock(&self.session);
+        if self.check_admission(&session).is_err() {
+            return;
+        }
+        if let Some(snapshot) = session.dictation.split(&ports) {
+            (self.events)(Event::State(snapshot));
+        }
+    }
+
+    fn active_install_blockers(&self, session: &Session) -> Vec<UpdateBlocker> {
+        let mut facts = session.dictation.install_facts();
+        let transcription_workers =
+            u32::try_from(self.install_work.transcription.load(Ordering::SeqCst))
+                .unwrap_or(u32::MAX);
+        facts.pending_transcriptions = facts
+            .pending_transcriptions
+            .saturating_add(transcription_workers);
+        facts.speech_model_download |= self.install_work.download.load(Ordering::SeqCst) > 0;
+        facts.library_audio_encodes = self.install_work.encode.load(Ordering::SeqCst);
+        facts.library_title_summaries = self.install_work.summary.load(Ordering::SeqCst);
+        facts.speech_model_loading =
+            session.active_loads > 0 || self.install_work.warm.load(Ordering::SeqCst) > 0;
+        facts.speech_model_unloading =
+            session.releasing || session.pending_stale_release || session.active_stale_releases > 0;
+        facts.speech_model_switching = session.switching;
+        scriber_core::updater::evaluate_blockers(&facts)
+    }
+
     fn is_speech_busy(&self, session: &Session) -> bool {
         session.dictation.speech_model_busy()
             || session.active_loads > 0
@@ -1385,12 +1635,20 @@ impl Inner {
             || self.speech_jobs.load(Ordering::SeqCst) > 0
     }
 
-    fn take_ready_stale_release(&self, session: &mut Session) -> bool {
+    fn begin_stale_release(self: &Arc<Self>, session: &mut Session) -> StaleReleaseGuard {
+        session.active_stale_releases = session.active_stale_releases.saturating_add(1);
+        StaleReleaseGuard(Arc::clone(self))
+    }
+
+    fn take_ready_stale_release(
+        self: &Arc<Self>,
+        session: &mut Session,
+    ) -> Option<StaleReleaseGuard> {
         if session.pending_stale_release && !self.is_speech_busy(session) {
             session.pending_stale_release = false;
-            true
+            Some(self.begin_stale_release(session))
         } else {
-            false
+            None
         }
     }
 
@@ -1420,7 +1678,7 @@ impl Inner {
 
     fn ports(&self) -> Ports<'_> {
         let a = &self.adapters;
-        let files: &dyn Files = &self.files;
+        let files: &dyn Files = &*self.files;
         let ports = Ports::new(
             &*a.recorder,
             &*a.transcriber,
@@ -1623,7 +1881,7 @@ impl Engine {
                     specs,
                     verified_cache: CatalogCache::new_single_path(),
                 };
-                let resolved = controller.resolve(files, requested_model);
+                let resolved = controller.resolve(files, files.root(), requested_model);
                 let runtime = Arc::new(match loader_opt {
                     Some(loader) => SpeechRuntime::with_catalog_loader(
                         loader,
@@ -1680,8 +1938,10 @@ impl Engine {
         let stream = config.recorder.clone();
         let transcriber = open.transcriber;
         let downloader = env.downloader;
+        let tracked_files = TrackedFiles::new_data_dir(config.data_dir.clone());
         Self::with_adapters_internal(
             config,
+            tracked_files,
             open.download_source,
             open.catalog,
             Some(open.initial_status),
@@ -1753,7 +2013,8 @@ impl Engine {
         make: impl FnOnce(LevelSink) -> Adapters,
         events: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
-        Self::with_adapters_internal(config, None, None, None, make, events)
+        let files = TrackedFiles::new_data_dir(config.data_dir.clone());
+        Self::with_adapters_internal(config, files, None, None, None, make, events)
     }
 
     /// Test-boundary variant of [`Self::with_adapters`] supplying a synthetic
@@ -1766,7 +2027,8 @@ impl Engine {
         make: impl FnOnce(LevelSink) -> Adapters,
         events: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
-        Self::with_adapters_internal(config, Some(source), None, None, make, events)
+        let files = TrackedFiles::new_data_dir(config.data_dir.clone());
+        Self::with_adapters_internal(config, files, Some(source), None, None, make, events)
     }
 
     fn initial_catalog_source(
@@ -1782,15 +2044,16 @@ impl Engine {
 
     fn with_adapters_internal(
         config: EngineConfig,
+        files: TrackedFiles,
         explicit_source: Option<Source>,
         catalog: Option<CatalogController>,
         runtime_status: Option<PublishedModelStatus>,
         make: impl FnOnce(LevelSink) -> Adapters,
         events: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
-        let adapters = make(level_sink(Arc::clone(&events)));
+        let mut adapters = make(level_sink(Arc::clone(&events)));
         let EngineConfig {
-            data_dir,
+            data_dir: _,
             model,
             catalog_mirrors,
             device_selection: _,
@@ -1809,8 +2072,9 @@ impl Engine {
         } = config;
         let can_download = matches!(model, ModelSource::Catalog);
         let is_runtime_managed = runtime_status.is_some();
-        let files = DataDir::new(data_dir);
-        let (saved, speech_input) = settings::load_with_speech_model(&files);
+        let files = Arc::new(files);
+        adapters.encoder = Box::new(TrackedEncoder::new(adapters.encoder, Arc::clone(&files)));
+        let (saved, speech_input) = settings::load_with_speech_model(&*files);
         let published = runtime_status.unwrap_or_else(|| PublishedModelStatus {
             requested_model: SpeechModel::from_id(&saved.speech_model),
             effective_model: adapters.transcriber.active_model(),
@@ -1832,7 +2096,9 @@ impl Engine {
         } else {
             LibraryMode::Off
         };
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let inner = Arc::new_cyclic(|weak| Inner {
+            engine_id,
             session: Mutex::default(),
             condvar: Condvar::new(),
             adapters,
@@ -1842,6 +2108,7 @@ impl Engine {
             queue: Jobs(Weak::clone(weak)),
             shut: AtomicBool::new(false),
             speech_jobs: AtomicUsize::new(0),
+            install_work: InstallWorkCounters::default(),
             can_download,
             is_runtime_managed,
             published_status: Mutex::new(published),
@@ -1865,7 +2132,7 @@ impl Engine {
         let mut guard = lock(&inner.session);
         let active = inner.adapters.transcriber.active_model();
         if speech_input == settings::SpeechModelInput::Dropped {
-            log_dropped_speech_model(&inner.files, "startup", active);
+            log_dropped_speech_model(&*inner.files, "startup", active);
         }
         guard.dictation = match (model_lifecycle, model) {
             (ModelLifecycle::Eager, ModelSource::Local { .. }) => Dictation::launch_local(&ports),
@@ -1920,22 +2187,131 @@ impl Engine {
         }
     }
 
+    /// Side-effect-free snapshot of active work classes that currently block an
+    /// update install, in canonical core order.
+    ///
+    /// Never reserves admission, flushes pending saves, cancels work, or
+    /// replays a previous [`UpdateInstallError::FlushFailed`].
+    #[must_use]
+    pub fn update_install_blockers(&self) -> Vec<UpdateBlocker> {
+        let session = lock(&self.0.session);
+        self.0.active_install_blockers(&session)
+    }
+
+    /// Atomically gates new work admission, verifies that no active work blocks
+    /// quitting safely, and flushes all surviving tracked settings and library
+    /// saves outside the session lock before granting an engine-bound
+    /// [`UpdateInstallPermit`].
+    ///
+    /// If any work is active, returns [`UpdateInstallError::Busy`] immediately
+    /// without reserving admission, syncing, or cancelling work. Duplicate
+    /// attempts while flushing or held return
+    /// [`UpdateInstallError::AlreadyReserved`] without syncing. On sync
+    /// failure, releases the live reservation (preserving exact residual dirty
+    /// obligations for retry) and returns [`UpdateInstallError::FlushFailed`],
+    /// which maps to [`UpdateBlocker::FlushFailed`] for presentation. If
+    /// [`Self::shutdown`] ran before or during the flush, returns
+    /// [`UpdateInstallError::ShutDown`].
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateInstallError::Busy`], [`UpdateInstallError::FlushFailed`],
+    /// [`UpdateInstallError::AlreadyReserved`], or
+    /// [`UpdateInstallError::ShutDown`].
+    pub fn try_begin_update_install(&self) -> Result<UpdateInstallPermit, UpdateInstallError> {
+        let attempt_id = {
+            let mut session = lock(&self.0.session);
+            if self.0.shut.load(Ordering::SeqCst) {
+                return Err(UpdateInstallError::ShutDown);
+            }
+            if session.install_gate.is_reserved() {
+                return Err(UpdateInstallError::AlreadyReserved);
+            }
+            let blockers = self.0.active_install_blockers(&session);
+            if !blockers.is_empty() {
+                return Err(UpdateInstallError::Busy(blockers));
+            }
+            session.next_install_attempt = session.next_install_attempt.saturating_add(1);
+            let attempt_id = session.next_install_attempt;
+            session.install_gate = InstallGate::Flushing {
+                attempt_id,
+                invalidated_by_shutdown: false,
+            };
+            self.0.condvar.notify_all();
+            attempt_id
+        };
+        let mut flush_guard = FlushGuard::new(Arc::clone(&self.0));
+        let flushed = self.0.files.flush_dirty();
+        let mut session = lock(&self.0.session);
+        let live_flushing = session.install_gate
+            == InstallGate::Flushing {
+                attempt_id,
+                invalidated_by_shutdown: false,
+            };
+        flush_guard.disarmed = true;
+        if !live_flushing {
+            session.install_gate = InstallGate::Open;
+            self.0.condvar.notify_all();
+            return Err(UpdateInstallError::ShutDown);
+        }
+        match flushed {
+            Ok(()) => {
+                session.install_gate = InstallGate::Held { attempt_id };
+                Ok(UpdateInstallPermit {
+                    engine_id: self.0.engine_id,
+                    attempt_id,
+                })
+            }
+            Err(_err) => {
+                session.install_gate = InstallGate::Open;
+                self.0.condvar.notify_all();
+                Err(UpdateInstallError::FlushFailed)
+            }
+        }
+    }
+
+    /// Cancels a granted update install handoff, reopening ordinary work
+    /// admission.
+    ///
+    /// Returns `true` once only when `permit` matches this engine's currently
+    /// held attempt; stale, duplicate, or foreign permits and calls while no
+    /// permit is held (including while another attempt is flushing) return
+    /// `false` without altering exclusion or the live attempt's outcome.
+    #[must_use]
+    pub fn cancel_update_install(&self, permit: &UpdateInstallPermit) -> bool {
+        if permit.engine_id != self.0.engine_id {
+            return false;
+        }
+        let mut session = lock(&self.0.session);
+        if session.install_gate
+            == (InstallGate::Held {
+                attempt_id: permit.attempt_id,
+            })
+        {
+            session.install_gate = InstallGate::Open;
+            self.0.condvar.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Waits while an [`Self::unload_model`] or [`Self::set_settings`] switch
-    /// reservation is in progress unless shutdown intervenes, then refuses
-    /// [`EngineError::ShutDown`] if shut down.
+    /// reservation is in progress unless shutdown or an update-install
+    /// reservation intervenes, rechecking admission on every wake.
     fn wait_through_release<'a>(
         &self,
         mut session: MutexGuard<'a, Session>,
     ) -> Result<MutexGuard<'a, Session>, EngineError> {
         while session.releasing || session.switching {
-            self.refuse_if_shut()?;
+            self.0.check_admission(&session)?;
             session = self
                 .0
                 .condvar
                 .wait(session)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        self.refuse_if_shut()?;
+        self.0.check_admission(&session)?;
         Ok(session)
     }
 
@@ -2054,13 +2430,14 @@ impl Engine {
     pub fn act(&self, action: Action, text: &str) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
-        self.refuse_if_shut()?;
+        self.0.check_admission(&session)?;
         let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
         (self.0.events)(Event::State(snapshot.clone()));
-        let should_release_stale = self.0.take_ready_stale_release(&mut session);
+        let stale_release = self.0.take_ready_stale_release(&mut session);
         drop(session);
-        if should_release_stale {
+        if let Some(stale_guard) = stale_release {
             self.0.release_stale_catalog_context();
+            drop(stale_guard);
         }
         Ok(snapshot)
     }
@@ -2092,7 +2469,6 @@ impl Engine {
     pub fn record(&self) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
-        self.refuse_if_shut()?;
         self.record_locked(&mut session, &ports)
     }
 
@@ -2104,6 +2480,7 @@ impl Engine {
         session: &mut Session,
         ports: &Ports<'_>,
     ) -> Result<Snapshot, EngineError> {
+        self.0.check_admission(session)?;
         Self::gate_action(session, Action::Record, ports)?;
         match session.dictation.snapshot(ports).phase {
             Phase::Idle | Phase::Finished => {
@@ -2140,6 +2517,9 @@ impl Engine {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         let shut = self.refuse_if_shut();
+        if shut.is_ok() && session.install_gate.is_reserved() {
+            return Err(EngineError::UpdateInstallReserved);
+        }
         let phase = session.dictation.snapshot(&ports).phase;
         let toggle = menubar::toggle(phase);
         // A press after shutdown still logs its failure: the check comes
@@ -2212,6 +2592,9 @@ impl Engine {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         let shut = self.refuse_if_shut();
+        if shut.is_ok() && session.install_gate.is_reserved() {
+            return Err(EngineError::UpdateInstallReserved);
+        }
         let phase = session.dictation.snapshot(&ports).phase;
         let pause = menubar::pause(phase);
         // A press after shutdown still logs its failure: the check comes
@@ -2284,7 +2667,7 @@ impl Engine {
     /// `model-log.jsonl` write. Takes no lock.
     pub fn log_menubar(&self, event: &menubar::Log<'_>) {
         if let Ok(text) = serde_json::to_string(event) {
-            scriber_core::store::log_menubar(&self.0.files, &text);
+            scriber_core::store::log_menubar(&*self.0.files, &text);
         }
     }
 
@@ -2475,6 +2858,7 @@ impl Engine {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         let first = !self.0.shut.swap(true, Ordering::SeqCst);
+        session.install_gate.invalidate_for_shutdown();
         let paused_recording = first && session.dictation.apply(Action::Pause, "", &ports).is_ok();
         self.0.condvar.notify_all();
         while session.switching {
@@ -2501,7 +2885,7 @@ impl Engine {
     #[must_use]
     pub fn library(&self) -> Vec<LibraryEntry> {
         if self.0.library.is_on() {
-            library::list(&self.0.files)
+            library::list(&*self.0.files)
         } else {
             Vec::new()
         }
@@ -2517,7 +2901,7 @@ impl Engine {
         if !self.0.library.is_on() {
             return Err(EngineError::NotInLibrary);
         }
-        library::transcript(&self.0.files, id).ok_or(EngineError::NotInLibrary)
+        library::transcript(&*self.0.files, id).ok_or(EngineError::NotInLibrary)
     }
 
     /// Puts library entry `id`'s transcript on the clipboard.
@@ -2572,7 +2956,7 @@ impl Engine {
     /// none is saved).
     #[must_use]
     pub fn settings(&self) -> Settings {
-        let mut s = settings::load(&self.0.files);
+        let mut s = settings::load(&*self.0.files);
         if s.vocabulary.is_empty() {
             s.vocabulary = self.default_vocabulary();
         }
@@ -2625,16 +3009,16 @@ impl Engine {
     pub fn set_settings(&self, mut s: Settings) -> Result<Settings, EngineError> {
         let mut session = lock(&self.0.session);
         while session.switching {
-            self.refuse_if_shut()?;
+            self.0.check_admission(&session)?;
             session = self
                 .0
                 .condvar
                 .wait(session)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        self.refuse_if_shut()?;
+        self.0.check_admission(&session)?;
         let requested = s.model_folder.clone();
-        let saved = settings::load(&self.0.files);
+        let saved = settings::load(&*self.0.files);
         if s.vocabulary.is_empty() {
             s.vocabulary = saved.vocabulary;
         } else if s.vocabulary == self.default_vocabulary() {
@@ -2683,7 +3067,7 @@ impl Engine {
         };
         let folder_changed = new_effective_folder != saved.model_folder;
 
-        if let Err(e) = settings::save(&self.0.files, &s) {
+        if let Err(e) = settings::save(&*self.0.files, &s) {
             return Err(EngineError::Settings(e.to_string()));
         }
         let answered = self.settings();
@@ -2695,7 +3079,7 @@ impl Engine {
             dropped: !s.model_folder.is_empty() && answered.model_folder != s.model_folder,
         };
         if let Ok(text) = serde_json::to_string(&line) {
-            scriber_core::store::log_model(&self.0.files, &text);
+            scriber_core::store::log_model(&*self.0.files, &text);
         }
 
         if let Some(catalog) = &self.0.catalog {
@@ -2705,14 +3089,15 @@ impl Engine {
                 let old_model = catalog.runtime.active_model();
                 let old_path = catalog.runtime.target_path();
                 drop(session);
-                let resolved = catalog.resolve(&self.0.files, requested_model);
+                let resolved =
+                    catalog.resolve(&*self.0.files, self.0.files.root(), requested_model);
                 let target_changed = resolved.effective != old_model || resolved.path != old_path;
                 if target_changed {
                     let _freed = self.0.adapters.transcriber.release();
                 }
                 let mut post_switch = lock(&self.0.session);
                 if speech_input == settings::SpeechModelInput::Dropped {
-                    log_dropped_speech_model(&self.0.files, "settings", resolved.effective);
+                    log_dropped_speech_model(&*self.0.files, "settings", resolved.effective);
                 }
                 let missing_path =
                     (!resolved.verified).then(|| resolved.path.display().to_string());
@@ -2760,7 +3145,7 @@ impl Engine {
                 let mut switch_guard = SwitchGuard::new(Arc::clone(&self.0));
                 let current_model = catalog.runtime.active_model();
                 drop(session);
-                let install_state = catalog.scan_folder(&self.0.files, &new_effective_folder);
+                let install_state = catalog.scan_folder(self.0.files.root(), &new_effective_folder);
                 let new_rel = store::model_path_for_in(&new_effective_folder, current_model);
                 let new_path = self.0.files.root().join(new_rel);
                 let new_verified =
@@ -2776,19 +3161,22 @@ impl Engine {
                 }
                 let mut post_folder = lock(&self.0.session);
                 if speech_input == settings::SpeechModelInput::Dropped {
-                    log_dropped_speech_model(&self.0.files, "settings", current_model);
+                    log_dropped_speech_model(&*self.0.files, "settings", current_model);
                 }
-                let release_now = !self.0.is_speech_busy(&post_folder);
-                if !release_now {
+                let stale_release = if self.0.is_speech_busy(&post_folder) {
                     post_folder.pending_stale_release = true;
-                }
+                    None
+                } else {
+                    Some(self.0.begin_stale_release(&mut post_folder))
+                };
                 post_folder.switching = false;
                 self.0.condvar.notify_all();
                 drop(post_folder);
                 switch_guard.disarmed = true;
                 drop(switch_guard);
-                if release_now {
+                if let Some(stale_guard) = stale_release {
                     self.0.release_stale_catalog_context();
+                    drop(stale_guard);
                 }
                 self.0.keep_warm.refresh(|| self.settings());
                 return Ok(answered);
@@ -2797,7 +3185,7 @@ impl Engine {
 
         if speech_input == settings::SpeechModelInput::Dropped {
             log_dropped_speech_model(
-                &self.0.files,
+                &*self.0.files,
                 "settings",
                 self.0.adapters.transcriber.active_model(),
             );
@@ -3443,7 +3831,7 @@ mod tests {
 
         let calls = AtomicUsize::new(0);
         let map = fx.controller.scan_folder_with(
-            &fx.files,
+            fx.files.root(),
             folder,
             super::observe_regular_file,
             |p, b, s| {
@@ -3481,7 +3869,7 @@ mod tests {
         // Unchanged repeat scan (case-insensitive digest) returns Verified without invoking verifier.
         *super::lock(&fx.expected) = (fx.len, fx.sha_lower.to_ascii_uppercase());
         let repeat = fx.controller.scan_folder_with(
-            &fx.files,
+            fx.files.root(),
             "",
             super::observe_regular_file,
             |p, b, s| {
@@ -3516,7 +3904,7 @@ mod tests {
 
         // Changed expected byte length fails closed.
         *super::lock(&fx.expected) = (fx.len, fx.sha_lower.clone());
-        let _w = fx.controller.scan_folder(&fx.files, "");
+        let _w = fx.controller.scan_folder(fx.files.root(), "");
         *super::lock(&fx.expected) = (fx.len + 1, fx.sha_lower.clone());
         assert_eq!(
             scan_counting(&fx, "", &fx.whisper_path),
@@ -3532,7 +3920,7 @@ mod tests {
         let fx = cache_test_fixture();
         let body = b"synthetic-catalog-payload";
         let m = SpeechModel::WhisperLargeV3Turbo;
-        let _w1 = fx.controller.scan_folder(&fx.files, "");
+        let _w1 = fx.controller.scan_folder(fx.files.root(), "");
 
         // Changed mtime in place misses cache and re-verifies.
         let old_mtime = std::fs::metadata(&fx.whisper_path)
@@ -3568,7 +3956,7 @@ mod tests {
 
         // Changed path (different folder) retains only the new path; returning to A re-verifies A.
         std::fs::write(&fx.whisper_path, body).unwrap();
-        let _w2 = fx.controller.scan_folder(&fx.files, "");
+        let _w2 = fx.controller.scan_folder(fx.files.root(), "");
         let alt_dir = fx.dir.path().join("alt-models");
         std::fs::create_dir_all(&alt_dir).unwrap();
         let alt_str = alt_dir.to_str().unwrap();
@@ -3632,9 +4020,9 @@ mod tests {
         let fx = cache_test_fixture();
 
         // Seed cache, then remove file -> Missing and cache evicted.
-        let _w1 = fx.controller.scan_folder(&fx.files, "");
+        let _w1 = fx.controller.scan_folder(fx.files.root(), "");
         std::fs::remove_file(&fx.whisper_path).unwrap();
-        let removed = fx.controller.scan_folder(&fx.files, "");
+        let removed = fx.controller.scan_folder(fx.files.root(), "");
         assert_eq!(
             removed.get(&SpeechModel::WhisperLargeV3Turbo),
             Some(&super::ModelInstallState::Missing),
@@ -3651,7 +4039,7 @@ mod tests {
 
         // Restore, seed cache, and check non-regular / unavailable mtime / metadata ENOTDIR.
         std::fs::write(&fx.whisper_path, b"synthetic-catalog-payload").unwrap();
-        let _w2 = fx.controller.scan_folder(&fx.files, "");
+        let _w2 = fx.controller.scan_folder(fx.files.root(), "");
         assert!(
             super::observe_regular_file(&fx.dir.path().join("models")).is_none(),
             "directory yields no regular-file signature"
@@ -3674,7 +4062,7 @@ mod tests {
         );
         let enotdir = fx
             .controller
-            .scan_folder(&fx.files, fx.whisper_path.to_str().unwrap());
+            .scan_folder(fx.files.root(), fx.whisper_path.to_str().unwrap());
         assert_eq!(
             enotdir.get(&SpeechModel::WhisperLargeV3Turbo),
             Some(&super::ModelInstallState::Invalid),
@@ -3690,10 +4078,10 @@ mod tests {
         );
 
         // Unavailable mtime observer bypasses cache and never admits an entry.
-        let _w3 = fx.controller.scan_folder(&fx.files, "");
+        let _w3 = fx.controller.scan_folder(fx.files.root(), "");
         let calls = AtomicUsize::new(0);
         let no_mtime = fx.controller.scan_folder_with(
-            &fx.files,
+            fx.files.root(),
             "",
             |_| None,
             |p, b, s| {
@@ -3776,7 +4164,7 @@ mod tests {
             ),
         ];
         for (label, before_sig, after_sig) in cases {
-            let _seed = fx.controller.scan_folder(&fx.files, "");
+            let _seed = fx.controller.scan_folder(fx.files.root(), "");
             assert_eq!(
                 cached_paths(
                     &fx.controller.verified_cache,
@@ -3906,7 +4294,7 @@ mod tests {
             .unwrap()
             .set_modified(promoted_mtime)
             .unwrap();
-        let replaced = catalog.scan_folder(&engine.0.files, "");
+        let replaced = catalog.scan_folder(engine.0.files.root(), "");
         assert_eq!(
             replaced.get(&SpeechModel::WhisperLargeV3Turbo),
             Some(&super::ModelInstallState::Invalid),
@@ -3921,7 +4309,7 @@ mod tests {
         std::fs::write(&target_abs, body).unwrap();
         let cold_calls = AtomicUsize::new(0);
         let verified = catalog.scan_folder_with(
-            &engine.0.files,
+            engine.0.files.root(),
             "",
             super::observe_regular_file,
             |p, b, s| {
@@ -3980,7 +4368,7 @@ mod tests {
         let old_abs = dir.path().join(&old_rel);
         std::fs::create_dir_all(old_abs.parent().unwrap()).unwrap();
         std::fs::write(&old_abs, body).unwrap();
-        let _seeded = catalog.scan_folder(&engine.0.files, "");
+        let _seeded = catalog.scan_folder(engine.0.files.root(), "");
         assert_eq!(
             cached_paths(&catalog.verified_cache, SpeechModel::WhisperLargeV3Turbo),
             vec![old_abs],
@@ -4020,7 +4408,8 @@ mod tests {
 
         // When cache holds a verified entry at the newer active path, stale promotion preserves it.
         std::fs::write(&new_abs, body).unwrap();
-        let _new_verified = catalog.scan_folder(&engine.0.files, new_folder.to_str().unwrap());
+        let _new_verified =
+            catalog.scan_folder(engine.0.files.root(), new_folder.to_str().unwrap());
         engine
             .0
             .record_catalog_promotion(SpeechModel::WhisperLargeV3Turbo, &old_rel);
@@ -4708,6 +5097,1192 @@ mod tests {
             count_whisper_scan(&fx.catalog, &fx.folder_a, &fx.path_a, &fx.sig_a),
             (verified, 0),
             "post-promotion scan re-admits A"
+        );
+    }
+
+    #[derive(Default)]
+    struct BarrierFileState {
+        syncs: Vec<String>,
+        fail_sync_on: std::collections::BTreeSet<String>,
+        panic_sync: bool,
+        hold_sync_on: Option<String>,
+        sync_entered: Option<std::sync::mpsc::Sender<()>>,
+        sync_gate: Option<std::sync::mpsc::Receiver<()>>,
+        hold_rename_to: Option<String>,
+        rename_entered: Option<std::sync::mpsc::Sender<()>>,
+        rename_gate: Option<std::sync::mpsc::Receiver<()>>,
+        hold_remove_on: Option<String>,
+        remove_entered: Option<std::sync::mpsc::Sender<()>>,
+        remove_gate: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    struct BarrierBackend {
+        inner: super::DataDir,
+        state: std::sync::Mutex<BarrierFileState>,
+    }
+
+    impl BarrierBackend {
+        fn new(root: std::path::PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                inner: super::DataDir::new(root),
+                state: std::sync::Mutex::default(),
+            })
+        }
+
+        fn take_syncs(&self) -> Vec<String> {
+            std::mem::take(&mut super::lock(&self.state).syncs)
+        }
+    }
+
+    impl super::Files for BarrierBackend {
+        fn read(&self, path: &str) -> Result<Vec<u8>, PortError> {
+            self.inner.read(path)
+        }
+
+        fn write(&self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
+            self.inner.write(path, bytes)
+        }
+
+        fn list(&self, folder: &str) -> Result<Vec<String>, PortError> {
+            self.inner.list(folder)
+        }
+
+        fn remove(&self, path: &str) -> Result<(), PortError> {
+            let mut state = super::lock(&self.state);
+            let wait = if state.hold_remove_on.as_deref() == Some(path) {
+                state.hold_remove_on = None;
+                let tx = state.remove_entered.take();
+                let rx = state.remove_gate.take();
+                Some((tx, rx))
+            } else {
+                None
+            };
+            drop(state);
+            if let Some((Some(tx), Some(rx))) = wait {
+                let _sent = tx.send(());
+                let _opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            self.inner.remove(path)
+        }
+
+        fn append(&self, path: &str, bytes: &[u8]) -> Result<(), PortError> {
+            self.inner.append(path, bytes)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> Result<(), PortError> {
+            let mut state = super::lock(&self.state);
+            let wait = if state.hold_rename_to.as_deref() == Some(to) {
+                state.hold_rename_to = None;
+                let tx = state.rename_entered.take();
+                let rx = state.rename_gate.take();
+                Some((tx, rx))
+            } else {
+                None
+            };
+            drop(state);
+            if let Some((Some(tx), Some(rx))) = wait {
+                let _sent = tx.send(());
+                let _opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            self.inner.rename(from, to)
+        }
+
+        fn reserve_partial(&self, target: &str) -> Result<Option<String>, PortError> {
+            self.inner.reserve_partial(target)
+        }
+
+        fn sync(&self, path: &str) -> Result<(), PortError> {
+            let (panic_now, wait, fail_now) = {
+                let mut state = super::lock(&self.state);
+                state.syncs.push(path.to_string());
+                let panic_now = std::mem::take(&mut state.panic_sync);
+                let wait = if state.hold_sync_on.as_deref() == Some(path) {
+                    state.hold_sync_on = None;
+                    let tx = state.sync_entered.take();
+                    let rx = state.sync_gate.take();
+                    Some((tx, rx))
+                } else {
+                    None
+                };
+                let fail_now = state.fail_sync_on.contains(path);
+                (panic_now, wait, fail_now)
+            };
+            if let Some((Some(tx), Some(rx))) = wait {
+                let _sent = tx.send(());
+                let _opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            assert!(!panic_now, "test-local sync unwind");
+            if fail_now {
+                return Err(fail(format!("injected sync failure on {path}")));
+            }
+            self.inner.sync(path)
+        }
+    }
+
+    impl crate::files::PersistenceBackend for BarrierBackend {
+        fn root(&self) -> &std::path::Path {
+            self.inner.root()
+        }
+
+        fn list_existing(&self, folder: &str) -> Result<Vec<String>, PortError> {
+            self.inner.list_existing(folder)
+        }
+
+        fn path_is_file(&self, path: &std::path::Path) -> bool {
+            path.is_file()
+        }
+
+        fn path_is_dir(&self, path: &std::path::Path) -> bool {
+            path.is_dir()
+        }
+    }
+
+    struct WritingStubEncoder {
+        root: std::path::PathBuf,
+    }
+
+    impl Encoder for WritingStubEncoder {
+        fn to_m4a(&self, _wav: &str, m4a: &str) -> Result<(), PortError> {
+            let target = self.root.join(m4a);
+            std::fs::write(target, b"encoded-m4a").map_err(fail)
+        }
+    }
+
+    struct LoudStubRecorder {
+        takes: Arc<std::sync::atomic::AtomicUsize>,
+        closed: std::sync::Mutex<Vec<Captured>>,
+    }
+
+    impl Recorder for LoudStubRecorder {
+        fn start(&self, _device: &str, _split_ms: u64) -> Result<String, PortError> {
+            Ok("Fake Mic".to_string())
+        }
+
+        fn inputs(&self) -> Result<InputDevices, PortError> {
+            Ok(InputDevices::new(Some("Fake Mic".to_string()), []))
+        }
+
+        fn stop(&self) -> Result<Captured, PortError> {
+            Ok(Captured::new(vec![0.5; 16_000], 1, 16_000))
+        }
+
+        fn take_closed(&self) -> Vec<Captured> {
+            let _prev = self.takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::mem::take(&mut *super::lock(&self.closed))
+        }
+
+        fn on_split(&self, _notify: Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    struct ReadyTranscriber {
+        loaded: Arc<std::sync::atomic::AtomicBool>,
+        unloads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ReadyTranscriber {
+        fn new(loaded: bool) -> Self {
+            Self {
+                loaded: Arc::new(std::sync::atomic::AtomicBool::new(loaded)),
+                unloads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl Transcriber for ReadyTranscriber {
+        fn active_model(&self) -> SpeechModel {
+            SpeechModel::WhisperLargeV3Turbo
+        }
+
+        fn missing_model(&self) -> Option<String> {
+            None
+        }
+
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn warm(&self) -> Result<(), PortError> {
+            self.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn transcribe(
+            &self,
+            _samples: &[f32],
+            _hint: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Untimed("hello world".to_string()))
+        }
+
+        fn transcribe_loaded(
+            &self,
+            _samples: &[f32],
+            _hint: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Untimed("hello world".to_string()))
+        }
+
+        fn release(&self) -> bool {
+            self.loaded.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn unload(&self) -> bool {
+            let _prev = self
+                .unloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.loaded.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct MissingUntilWritten {
+        path: std::path::PathBuf,
+        warm_entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        warm_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Transcriber for MissingUntilWritten {
+        fn active_model(&self) -> SpeechModel {
+            SpeechModel::WhisperLargeV3Turbo
+        }
+        fn missing_model(&self) -> Option<String> {
+            (!self.path.is_file()).then(|| self.path.display().to_string())
+        }
+        fn is_loaded(&self) -> bool {
+            false
+        }
+        fn warm(&self) -> Result<(), PortError> {
+            if let Some(tx) = super::lock(&self.warm_entered).take() {
+                let _sent = tx.send(());
+            }
+            if let Some(rx) = super::lock(&self.warm_gate).take() {
+                let _opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            Ok(())
+        }
+        fn transcribe(&self, _: &[f32], _: &TranscribeHint) -> Result<Transcription, PortError> {
+            Ok(Transcription::Untimed(String::new()))
+        }
+        fn transcribe_loaded(
+            &self,
+            _: &[f32],
+            _: &TranscribeHint,
+        ) -> Result<Transcription, PortError> {
+            Ok(Transcription::Untimed(String::new()))
+        }
+        fn release(&self) -> bool {
+            false
+        }
+        fn unload(&self) -> bool {
+            false
+        }
+    }
+
+    struct TrackingWarmer {
+        warms: Arc<std::sync::atomic::AtomicUsize>,
+        releases: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Warmer for TrackingWarmer {
+        fn warm(&self, _model: &str) -> Result<(), PortError> {
+            let _prev = self.warms.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn release(&self, _model: &str) -> Result<(), PortError> {
+            let _prev = self
+                .releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn noop_event(_: super::Event) {}
+
+    fn tracked_barrier(backend: &Arc<BarrierBackend>) -> crate::files::TrackedFiles {
+        let cloned = Arc::clone(backend);
+        let dyn_backend: Arc<dyn crate::files::PersistenceBackend> = cloned;
+        crate::files::TrackedFiles::new(dyn_backend)
+    }
+
+    fn wait_until_lib(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(std::time::Instant::now);
+        while !pred() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for engine condition"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn spawn_capturing(
+        slot: &Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+    ) -> impl FnOnce(
+        std::thread::Builder,
+        Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let slot = Arc::clone(slot);
+        move |b, f| {
+            let h = b.spawn(f)?;
+            *super::lock(&slot) = Some(h);
+            std::thread::Builder::new().spawn(|| {})
+        }
+    }
+
+    #[test]
+    fn jobs_send_with_retains_obsolete_segment_blocker_across_post_backend_gap() {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let backend = BarrierBackend::new(dir.path().to_path_buf());
+        let (engine, _rx) = build_barrier_library_engine(&dir, &backend);
+        assert!(engine.input_devices().is_ok(), "recorder inputs covered");
+        assert!(
+            engine.unload_model().unwrap(),
+            "transcriber release covered"
+        );
+        engine.load_model().unwrap();
+
+        let _rec = engine.record().unwrap();
+        let _ready = engine.discard().unwrap();
+        let mut scratch = super::Dictation::default();
+        let scratch_ports = super::Ports {
+            transcriber: &PresentStub,
+            ..engine.0.ports()
+        };
+        scratch.new_session(&scratch_ports).unwrap();
+        scratch.record(&scratch_ports).unwrap();
+        let obsolete_segment = scratch.pause(&scratch_ports).unwrap().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let handle_slot = Arc::default();
+        engine
+            .0
+            .queue
+            .send_with_hook(obsolete_segment, spawn_capturing(&handle_slot), move || {
+                let _sent = entered_tx.send(());
+                let _opened = gate_rx.recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap();
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            engine.0.speech_jobs.load(Ordering::SeqCst),
+            0,
+            "SpeechJobGuard already ended at backend completion"
+        );
+        assert_eq!(
+            (engine.state().phase, engine.state().pending),
+            (super::Phase::Ready, 0),
+            "Dictation itself has no pending segments after Discard"
+        );
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![super::UpdateBlocker::Transcription],
+            "obsolete Segment still blocks install across the post-backend completion gap"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::Busy(vec![super::UpdateBlocker::Transcription]),
+            "try_begin_update_install refuses during post-backend gap"
+        );
+        gate_tx.send(()).unwrap();
+        super::lock(&handle_slot).take().unwrap().join().unwrap();
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "blocker clears after completion finishes"
+        );
+        let permit = engine.try_begin_update_install().unwrap();
+        assert!(
+            engine.cancel_update_install(&permit),
+            "cancel reopens admission"
+        );
+        // Download worker accounting reports SpeechModelDownload even when Dictation's own
+        // download flag is idle (e.g. between Dictation::complete and worker retirement).
+        {
+            let _dl_guard =
+                super::InstallWorkGuard::new(Arc::clone(&engine.0), super::JobKind::Download);
+            assert_eq!(
+                engine.update_install_blockers(),
+                vec![super::UpdateBlocker::SpeechModelDownload],
+                "download worker counter alone reports SpeechModelDownload"
+            );
+        }
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "dropping download worker guard clears SpeechModelDownload"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    #[test]
+    fn jobs_send_with_chains_download_to_warm_without_idle_gap() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dl_dir = TempDir::new().unwrap();
+        let body = b"chained-model-bytes";
+        let sha = {
+            use sha2::{Digest as _, Sha256};
+            format!("{:x}", Sha256::digest(body))
+        };
+        let source = super::Source {
+            url: "https://example.invalid/chained.gguf".to_string(),
+            bytes: u64::try_from(body.len()).unwrap(),
+            sha256: sha,
+        };
+        let target_path = dl_dir
+            .path()
+            .join(SpeechModel::WhisperLargeV3Turbo.spec().filename);
+        let (warm_entered_tx, warm_entered_rx) = mpsc::channel();
+        let (warm_gate_tx, warm_gate_rx) = mpsc::channel();
+
+        let probe = MissingUntilWritten {
+            path: target_path.clone(),
+            warm_entered: std::sync::Mutex::new(None),
+            warm_gate: std::sync::Mutex::new(None),
+        };
+        assert!(!probe.is_loaded(), "cover helper");
+        assert!(probe.warm().is_ok(), "cover helper");
+        assert!(
+            probe.transcribe(&[], &TranscribeHint::default()).is_ok(),
+            "cover helper"
+        );
+        assert!(
+            probe
+                .transcribe_loaded(&[], &TranscribeHint::default())
+                .is_ok(),
+            "cover helper"
+        );
+        assert!(!probe.release(), "cover helper");
+        assert!(!probe.unload(), "cover helper");
+
+        let engine_chain = Engine::with_adapters_and_source(
+            EngineConfig {
+                model: ModelSource::Catalog,
+                model_lifecycle: super::ModelLifecycle::Eager,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dl_dir.path())
+            },
+            source,
+            |_level| Adapters {
+                recorder: Box::new(StubAdapters),
+                transcriber: Box::new(MissingUntilWritten {
+                    path: target_path,
+                    warm_entered: std::sync::Mutex::new(Some(warm_entered_tx)),
+                    warm_gate: std::sync::Mutex::new(Some(warm_gate_rx)),
+                }),
+                downloader: Box::new(ScriptedDownloader {
+                    reply: Ok(body.to_vec()),
+                }),
+                clock: Box::new(StubAdapters),
+                encoder: Box::new(StubAdapters),
+                summarizer: Box::new(StubAdapters),
+                cleaner: Box::new(StubAdapters),
+                warmer: Arc::new(StubAdapters),
+            },
+            Arc::new(|_| {}),
+        );
+
+        warm_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            engine_chain.update_install_blockers(),
+            vec![super::UpdateBlocker::SpeechModelLifecycle],
+            "chained Warm holds SpeechModelLifecycle blocker immediately after Download"
+        );
+        warm_gate_tx.send(()).unwrap();
+        wait_until_lib(Duration::from_secs(5), || {
+            engine_chain.update_install_blockers().is_empty()
+        });
+        assert!(
+            engine_chain.try_begin_update_install().is_ok(),
+            "install succeeds after chained Warm completes"
+        );
+        let _rep = engine_chain.shutdown();
+    }
+
+    #[test]
+    fn jobs_send_with_retires_spawn_failure_and_unwind_reservations_for_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let panic_event = Arc::new(AtomicBool::new(false));
+        let panic_event_cb = Arc::clone(&panic_event);
+        let engine = Engine::with_adapters(
+            EngineConfig {
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("missing.gguf"),
+                },
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            stub_adapters,
+            Arc::new(move |_| {
+                assert!(
+                    !panic_event_cb.swap(false, Ordering::SeqCst),
+                    "test-local event callback unwind while session lock held"
+                );
+            }),
+        );
+
+        let mut scratch = super::Dictation::default();
+        let scratch_ports = super::Ports {
+            transcriber: &PresentStub,
+            ..engine.0.ports()
+        };
+        scratch.new_session(&scratch_ports).unwrap();
+        scratch.record(&scratch_ports).unwrap();
+        let seg_job = scratch.pause(&scratch_ports).unwrap().unwrap();
+        let _ready = engine.act(super::Action::New, "").unwrap();
+
+        // Spawn failure while session lock is already held on the calling thread must
+        // not deadlock and must clear install-work accounting so install can succeed.
+        let held = super::lock(&engine.0.session);
+        let err = engine
+            .0
+            .queue
+            .send_with(seg_job.clone(), |_, _| {
+                Err(std::io::Error::other("spawn failed"))
+            })
+            .unwrap_err();
+        assert!(err.0.contains("spawn failed"), "spawn error surfaced");
+        drop(held);
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "spawn failure cleared Transcription blocker"
+        );
+        let permit = engine.try_begin_update_install().unwrap();
+        assert!(
+            engine.cancel_update_install(&permit),
+            "retry succeeds after spawn failure"
+        );
+
+        // Worker unwind in after_backend (outside session lock) clears blocker cleanly.
+        let unwind_handle = Arc::default();
+        let unwind_hook = || panic!("test-local after_backend unwind");
+        engine
+            .0
+            .queue
+            .send_with_hook(
+                seg_job.clone(),
+                spawn_capturing(&unwind_handle),
+                unwind_hook,
+            )
+            .unwrap();
+        assert!(
+            super::lock(&unwind_handle).take().unwrap().join().is_err(),
+            "after_backend worker unwound"
+        );
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "after_backend unwind cleared Transcription blocker"
+        );
+
+        // Worker unwind inside events callback while session lock IS held must not
+        // deadlock on InstallWorkGuard::drop and must clear blocker for retry.
+        panic_event.store(true, Ordering::SeqCst);
+        let ev_handle = Arc::default();
+        engine
+            .0
+            .queue
+            .send_with(seg_job, spawn_capturing(&ev_handle))
+            .unwrap();
+        assert!(
+            super::lock(&ev_handle).take().unwrap().join().is_err(),
+            "event-callback worker unwound"
+        );
+        wait_until_lib(Duration::from_secs(5), || {
+            engine.update_install_blockers().is_empty()
+        });
+        assert!(
+            engine.try_begin_update_install().is_ok(),
+            "install succeeds after unwind cleanup"
+        );
+        let _rep = engine.shutdown();
+    }
+
+    fn build_barrier_library_engine(
+        dir: &TempDir,
+        backend: &Arc<BarrierBackend>,
+    ) -> (Engine, std::sync::mpsc::Receiver<super::Event>) {
+        let root = dir.path().to_path_buf();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let ev_tx = std::sync::Mutex::new(ev_tx);
+        let engine = Engine::with_adapters_internal(
+            EngineConfig {
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("model.gguf"),
+                },
+                model_lifecycle: super::ModelLifecycle::Managed,
+                library: true,
+                library_summaries: true,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            tracked_barrier(backend),
+            None,
+            None,
+            None,
+            move |_level| Adapters {
+                recorder: Box::new(LoudStubRecorder {
+                    takes: Arc::default(),
+                    closed: std::sync::Mutex::default(),
+                }),
+                transcriber: Box::new(ReadyTranscriber::new(true)),
+                downloader: Box::new(StubAdapters),
+                clock: Box::new(StubAdapters),
+                encoder: Box::new(WritingStubEncoder { root }),
+                summarizer: Box::new(StubAdapters),
+                cleaner: Box::new(StubAdapters),
+                warmer: Arc::new(StubAdapters),
+            },
+            Arc::new(move |e| {
+                let _sent = super::lock(&ev_tx).send(e);
+            }),
+        );
+        (engine, ev_rx)
+    }
+
+    #[test]
+    fn try_begin_update_install_holds_encode_and_summary_writes_and_retries_exact_residuals() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::Files as _;
+
+        let dir = TempDir::new().unwrap();
+        let backend = BarrierBackend::new(dir.path().to_path_buf());
+        assert_eq!(
+            backend.list("models").unwrap(),
+            Vec::<String>::new(),
+            "list"
+        );
+        let rp = backend.reserve_partial("models/x").unwrap().unwrap();
+        backend.append(&rp, b"1").unwrap();
+        backend.remove(&rp).unwrap();
+
+        let (engine, _ev_rx) = build_barrier_library_engine(&dir, &backend);
+        let empty_permit = engine.try_begin_update_install().unwrap();
+        assert!(
+            backend.take_syncs().is_empty(),
+            "empty dirty set performs zero syncs"
+        );
+        assert!(
+            engine.cancel_update_install(&empty_permit),
+            "cancel empty permit"
+        );
+
+        let mut s = engine.settings();
+        s.auto_check_updates = true;
+        let _saved = engine.set_settings(s).unwrap();
+
+        let entry_id = "20261026-140309";
+        let wav_path = format!("library/{entry_id}/audio.wav");
+        let entry_json = format!("library/{entry_id}/entry.json");
+        let (rem_entered_tx, rem_entered_rx) = mpsc::channel();
+        let (rem_gate_tx, rem_gate_rx) = mpsc::channel();
+        let (ren_entered_tx, ren_entered_rx) = mpsc::channel();
+        let (ren_gate_tx, ren_gate_rx) = mpsc::channel();
+        {
+            let mut st = super::lock(&backend.state);
+            st.hold_remove_on = Some(wav_path);
+            st.remove_entered = Some(rem_entered_tx);
+            st.remove_gate = Some(rem_gate_rx);
+            st.hold_rename_to = Some(entry_json.clone());
+            st.rename_entered = Some(ren_entered_tx);
+            st.rename_gate = Some(ren_gate_rx);
+        }
+
+        let _rec = engine.record().unwrap();
+        let stop_handle = std::thread::spawn({
+            let eng = engine.clone();
+            move || eng.stop_and_wait(Duration::from_secs(5))
+        });
+        ren_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (sum_ren_entered_tx, sum_ren_entered_rx) = mpsc::channel();
+        let (sum_ren_gate_tx, sum_ren_gate_rx) = mpsc::channel();
+        {
+            let mut st = super::lock(&backend.state);
+            st.hold_rename_to = Some(entry_json);
+            st.rename_entered = Some(sum_ren_entered_tx);
+            st.rename_gate = Some(sum_ren_gate_rx);
+        }
+        ren_gate_tx.send(()).unwrap();
+        assert_eq!(
+            stop_handle.join().unwrap().unwrap(),
+            "hello world",
+            "dictation finished"
+        );
+
+        rem_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        sum_ren_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            engine.update_install_blockers(),
+            vec![
+                super::UpdateBlocker::LibraryAudioEncode,
+                super::UpdateBlocker::LibraryTitleSummary,
+            ],
+            "Encode and Summary hold blockers through their completion writes"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::Busy(vec![
+                super::UpdateBlocker::LibraryAudioEncode,
+                super::UpdateBlocker::LibraryTitleSummary,
+            ]),
+            "Busy attempt refuses without syncing"
+        );
+        assert!(
+            backend.take_syncs().is_empty(),
+            "Busy attempt performs zero syncs"
+        );
+
+        rem_gate_tx.send(()).unwrap();
+        sum_ren_gate_tx.send(()).unwrap();
+        wait_until_lib(Duration::from_secs(5), || {
+            engine.update_install_blockers().is_empty()
+        });
+
+        verify_residual_flush_retries(&engine, &backend, entry_id);
+        let _rep = engine.shutdown();
+    }
+
+    fn verify_residual_flush_retries(engine: &Engine, backend: &BarrierBackend, entry_id: &str) {
+        let _fail_settings = super::lock(&backend.state)
+            .fail_sync_on
+            .insert("settings.json".to_string());
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::FlushFailed,
+            "sync failure returns FlushFailed"
+        );
+        assert!(
+            engine.update_install_blockers().is_empty(),
+            "update_install_blockers never replays FlushFailed"
+        );
+        assert_eq!(
+            backend.take_syncs(),
+            vec![
+                format!("library/{entry_id}/audio.m4a"),
+                format!("library/{entry_id}/entry.json"),
+                format!("library/{entry_id}/transcript.txt"),
+                "settings.json".to_string(),
+            ],
+            "files synced in order before dirs; removed audio.wav retired"
+        );
+        assert!(
+            engine.act(super::Action::New, "").is_ok(),
+            "FlushFailed released reservation"
+        );
+
+        {
+            let mut st = super::lock(&backend.state);
+            st.fail_sync_on.clear();
+            let _fail_lib = st.fail_sync_on.insert("library".to_string());
+        }
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::FlushFailed,
+            "second flush fails on library dir"
+        );
+        assert_eq!(
+            backend.take_syncs(),
+            vec![
+                "settings.json".to_string(),
+                format!("library/{entry_id}"),
+                "library".to_string(),
+            ],
+            "retry syncs exact residual file and child dir before failing parent"
+        );
+
+        {
+            let mut st = super::lock(&backend.state);
+            st.fail_sync_on.clear();
+            st.panic_sync = true;
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _res = engine.try_begin_update_install();
+        }));
+        assert!(panicked.is_err(), "sync unwind observed");
+        assert_eq!(
+            backend.take_syncs(),
+            vec!["library".to_string()],
+            "panicking sync did not clear library dir"
+        );
+
+        let granted = engine.try_begin_update_install().unwrap();
+        assert_eq!(
+            backend.take_syncs(),
+            vec!["library".to_string(), String::new()],
+            "final retry syncs exact residual directories children before ancestors"
+        );
+        assert!(
+            engine.cancel_update_install(&granted),
+            "cancel granted permit"
+        );
+        let _clean = engine.try_begin_update_install().unwrap();
+        assert!(
+            backend.take_syncs().is_empty(),
+            "post-flush retry performs zero syncs"
+        );
+    }
+
+    fn verify_held_sync_exclusion(
+        engine_a: &Engine,
+        backend_a: &BarrierBackend,
+        dir_a: &TempDir,
+        stale_permit: &super::UpdateInstallPermit,
+    ) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut s = engine_a.settings();
+        s.copy_sound = false;
+        let _saved = engine_a.set_settings(s).unwrap();
+        let (sync_entered_tx, sync_entered_rx) = mpsc::channel();
+        let (sync_gate_tx, sync_gate_rx) = mpsc::channel();
+        {
+            let mut st = super::lock(&backend_a.state);
+            st.hold_sync_on = Some("settings.json".to_string());
+            st.sync_entered = Some(sync_entered_tx);
+            st.sync_gate = Some(sync_gate_rx);
+        }
+        let eng_flush = engine_a.clone();
+        let flush_thread = std::thread::spawn(move || eng_flush.try_begin_update_install());
+        sync_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        assert_eq!(
+            engine_a.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::AlreadyReserved,
+            "duplicate during Flushing rejected"
+        );
+        assert!(
+            !engine_a.cancel_update_install(stale_permit),
+            "stale permit cannot cancel during Flushing"
+        );
+        assert_eq!(
+            engine_a.toggle().unwrap_err(),
+            super::EngineError::UpdateInstallReserved,
+            "toggle refused during Flushing"
+        );
+        assert_eq!(
+            engine_a.press_pause().unwrap_err(),
+            super::EngineError::UpdateInstallReserved,
+            "press_pause refused during Flushing"
+        );
+        assert!(
+            !dir_a.path().join("menubar-log.jsonl").exists(),
+            "refused toggle/press_pause wrote no menubar log"
+        );
+        assert!(
+            engine_a.library().is_empty() && !dir_a.path().join("library").exists(),
+            "library() during Flushing lists empty without creating folder"
+        );
+
+        sync_gate_tx.send(()).unwrap();
+        let permit_a2 = flush_thread.join().unwrap().unwrap();
+        assert!(
+            !engine_a.cancel_update_install(stale_permit),
+            "stale permit cannot cancel attempt 2"
+        );
+        assert!(
+            engine_a.cancel_update_install(&permit_a2),
+            "matching permit_a2 cancels attempt 2"
+        );
+    }
+
+    #[test]
+    fn cancel_update_install_and_held_sync_exclusion_preserve_ownership() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir_a = TempDir::new().unwrap();
+        let backend_a = BarrierBackend::new(dir_a.path().to_path_buf());
+        let recorder_takes = Arc::new(AtomicUsize::new(0));
+        let recorder_takes_a = Arc::clone(&recorder_takes);
+        let engine_a = Engine::with_adapters_internal(
+            EngineConfig {
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir_a.path().join("model.gguf"),
+                },
+                model_lifecycle: super::ModelLifecycle::Managed,
+                library: true,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir_a.path())
+            },
+            tracked_barrier(&backend_a),
+            None,
+            None,
+            None,
+            move |_level| Adapters {
+                recorder: Box::new(LoudStubRecorder {
+                    takes: recorder_takes_a,
+                    closed: std::sync::Mutex::new(vec![Captured::new(
+                        vec![0.5; 16_000],
+                        1,
+                        16_000,
+                    )]),
+                }),
+                transcriber: Box::new(ReadyTranscriber::new(true)),
+                downloader: Box::new(StubAdapters),
+                clock: Box::new(StubAdapters),
+                encoder: Box::new(StubAdapters),
+                summarizer: Box::new(StubAdapters),
+                cleaner: Box::new(StubAdapters),
+                warmer: Arc::new(StubAdapters),
+            },
+            Arc::new(noop_event),
+        );
+        let dir_b = TempDir::new().unwrap();
+        let engine_b = Engine::with_adapters(
+            EngineConfig {
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir_b.path())
+            },
+            stub_adapters,
+            Arc::new(noop_event),
+        );
+
+        let permit_a1 = {
+            let permit_b = engine_b.try_begin_update_install().unwrap();
+            let permit_a1 = engine_a.try_begin_update_install().unwrap();
+            assert!(
+                !engine_a.cancel_update_install(&permit_b),
+                "foreign permit rejected"
+            );
+            assert_eq!(
+                engine_a.act(super::Action::New, "").unwrap_err(),
+                super::EngineError::UpdateInstallReserved,
+                "foreign cancel left reservation held"
+            );
+            assert!(
+                engine_a.cancel_update_install(&permit_a1),
+                "matching permit cancels once"
+            );
+            assert!(
+                !engine_a.cancel_update_install(&permit_a1),
+                "second cancel on same permit returns false"
+            );
+            permit_a1
+        };
+        assert_eq!(
+            engine_b.act(super::Action::New, "").unwrap_err(),
+            super::EngineError::UpdateInstallReserved,
+            "dropping permit does not reopen admission"
+        );
+        assert_eq!(
+            engine_b.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::AlreadyReserved,
+            "dropped permit still holds reservation"
+        );
+        let _rep_b = engine_b.shutdown();
+
+        verify_held_sync_exclusion(&engine_a, &backend_a, &dir_a, &permit_a1);
+
+        let _rec = engine_a.record().unwrap();
+        super::lock(&engine_a.0.session).install_gate = super::InstallGate::Held { attempt_id: 77 };
+        engine_a.0.handle_split();
+        assert_eq!(
+            recorder_takes.load(Ordering::SeqCst),
+            0,
+            "handle_split refuses to take_closed while reserved even if Recording"
+        );
+        super::lock(&engine_a.0.session).install_gate = super::InstallGate::Open;
+        engine_a.0.handle_split();
+        assert_eq!(
+            recorder_takes.load(Ordering::SeqCst),
+            1,
+            "handle_split takes closed segment once reservation is open"
+        );
+        let _rep_a = engine_a.shutdown();
+    }
+
+    fn verify_lifecycle_waiters_refuse_on_wake(engine: &Engine) {
+        use std::time::Duration;
+
+        {
+            let mut sess = super::lock(&engine.0.session);
+            sess.releasing = true;
+            sess.switching = true;
+        }
+        let load_waiter = std::thread::spawn({
+            let eng = engine.clone();
+            move || eng.load_model()
+        });
+        let settings_waiter = std::thread::spawn({
+            let eng = engine.clone();
+            let s = eng.settings();
+            move || eng.set_settings(s)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut sess = super::lock(&engine.0.session);
+            sess.releasing = false;
+            sess.switching = false;
+            sess.install_gate = super::InstallGate::Held { attempt_id: 99 };
+            engine.0.condvar.notify_all();
+        }
+        assert_eq!(
+            load_waiter.join().unwrap(),
+            Err(super::EngineError::UpdateInstallReserved),
+            "load_model waiter refused on wake into reservation"
+        );
+        assert_eq!(
+            settings_waiter.join().unwrap(),
+            Err(super::EngineError::UpdateInstallReserved),
+            "set_settings waiter refused on wake into reservation"
+        );
+        {
+            let mut sess = super::lock(&engine.0.session);
+            sess.install_gate = super::InstallGate::Open;
+            sess.releasing = true;
+            sess.switching = true;
+        }
+        let load_waiter_still_busy = std::thread::spawn({
+            let eng = engine.clone();
+            move || eng.load_model()
+        });
+        let settings_waiter_still_busy = std::thread::spawn({
+            let eng = engine.clone();
+            let s = eng.settings();
+            move || eng.set_settings(s)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut sess = super::lock(&engine.0.session);
+            sess.install_gate = super::InstallGate::Held { attempt_id: 100 };
+            engine.0.condvar.notify_all();
+        }
+        assert_eq!(
+            load_waiter_still_busy.join().unwrap(),
+            Err(super::EngineError::UpdateInstallReserved),
+            "load_model waiter refused on wake even while releasing/switching remains set"
+        );
+        assert_eq!(
+            settings_waiter_still_busy.join().unwrap(),
+            Err(super::EngineError::UpdateInstallReserved),
+            "set_settings waiter refused on wake even while switching remains set"
+        );
+        {
+            let mut sess = super::lock(&engine.0.session);
+            sess.releasing = false;
+            sess.switching = false;
+            sess.install_gate = super::InstallGate::Open;
+        }
+    }
+
+    #[test]
+    fn lifecycle_waiters_and_shutdown_during_held_sync_recheck_admission_and_cleanup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let backend = BarrierBackend::new(dir.path().to_path_buf());
+        let transcriber = ReadyTranscriber::new(true);
+        let unloads = Arc::clone(&transcriber.unloads);
+        let warmer_warms = Arc::new(AtomicUsize::new(0));
+        let warmer_warms_cb = Arc::clone(&warmer_warms);
+        let warmer_releases = Arc::new(AtomicUsize::new(0));
+        let warmer_releases_cb = Arc::clone(&warmer_releases);
+        let engine = Engine::with_adapters_internal(
+            EngineConfig {
+                model: ModelSource::Local {
+                    model: SpeechModel::WhisperLargeV3Turbo,
+                    path: dir.path().join("model.gguf"),
+                },
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            tracked_barrier(&backend),
+            None,
+            None,
+            None,
+            move |_level| Adapters {
+                recorder: Box::new(StubAdapters),
+                transcriber: Box::new(transcriber),
+                downloader: Box::new(StubAdapters),
+                clock: Box::new(StubAdapters),
+                encoder: Box::new(StubAdapters),
+                summarizer: Box::new(StubAdapters),
+                cleaner: Box::new(StubAdapters),
+                warmer: Arc::new(TrackingWarmer {
+                    warms: warmer_warms_cb,
+                    releases: warmer_releases_cb,
+                }),
+            },
+            Arc::new(noop_event),
+        );
+
+        verify_lifecycle_waiters_refuse_on_wake(&engine);
+
+        let mut s = engine.settings();
+        s.cleanup = true;
+        let _saved = engine.set_settings(s).unwrap();
+        wait_until_lib(Duration::from_secs(5), || {
+            warmer_warms.load(Ordering::SeqCst) >= 1
+        });
+        let (sd_entered_tx, sd_entered_rx) = mpsc::channel();
+        let (sd_gate_tx, sd_gate_rx) = mpsc::channel();
+        {
+            let mut st = super::lock(&backend.state);
+            st.hold_sync_on = Some("settings.json".to_string());
+            st.sync_entered = Some(sd_entered_tx);
+            st.sync_gate = Some(sd_gate_rx);
+        }
+        let sd_flush_thread = std::thread::spawn({
+            let eng = engine.clone();
+            move || eng.try_begin_update_install()
+        });
+        sd_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let report = engine.shutdown();
+        assert!(
+            report.first && report.freed_model,
+            "shutdown during held sync still runs transcriber unload"
+        );
+        assert_eq!(
+            unloads.load(Ordering::SeqCst),
+            1,
+            "transcriber::unload called"
+        );
+        assert!(
+            warmer_releases.load(Ordering::SeqCst) >= 1,
+            "cleanup keep-warm model released"
+        );
+        assert_eq!(
+            engine.act(super::Action::New, "").unwrap_err(),
+            super::EngineError::ShutDown,
+            "work rejected with ShutDown while invalidated sync drains"
+        );
+        assert_eq!(
+            engine.try_begin_update_install().unwrap_err(),
+            super::UpdateInstallError::ShutDown,
+            "subsequent install attempt returns ShutDown"
+        );
+
+        sd_gate_tx.send(()).unwrap();
+        assert_eq!(
+            sd_flush_thread.join().unwrap().unwrap_err(),
+            super::UpdateInstallError::ShutDown,
+            "invalidated Flushing attempt returns ShutDown even when sync succeeds"
         );
     }
 }
