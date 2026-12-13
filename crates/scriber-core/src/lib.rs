@@ -29,8 +29,10 @@
 //! no word list knows) and derives spoken aliases for symbol terms, and
 //! [`decimals`] normalizes spoken decimals and dotted versions in the
 //! finished transcript, [`shortcuts`] writes spoken keyboard shortcuts as Mac
-//! glyphs in the finished transcript, and [`speech`] owns the Rust-only speech
-//! model catalog, pure automatic selection, and third-party credits.
+//! glyphs in the finished transcript, [`speech`] owns the Rust-only speech
+//! model catalog, pure automatic selection, and third-party credits, and
+//! [`updater`] owns the pure macOS updater wire values, check scheduling
+//! policy, safe failure classification, and install-readiness blocker rules.
 
 pub mod app_terms;
 pub mod audio;
@@ -51,6 +53,7 @@ pub mod speech;
 pub mod store;
 pub mod sync;
 pub mod transcript;
+pub mod updater;
 pub mod vocabulary;
 
 pub use dictation::assemble_transcribe_hint;

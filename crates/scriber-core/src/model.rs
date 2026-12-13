@@ -229,6 +229,11 @@ pub struct Settings {
     /// unrelated unknown fields are still refused.
     #[serde(default)]
     pub speech_model: String,
+    /// Whether Scriber checks for Mac app updates automatically every 24 hours;
+    /// opt-in (`false` by default). Missing on bridge input defaults to `false`
+    /// while wrong wire types and unrelated unknown fields are still refused.
+    #[serde(default)]
+    pub auto_check_updates: bool,
 }
 
 /// The input devices the microphone menu offers.

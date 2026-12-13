@@ -124,7 +124,8 @@
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
-    "speechModel": "parakeet-tdt-0.6b-v3"
+    "speechModel": "parakeet-tdt-0.6b-v3",
+    "autoCheckUpdates": false
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",
@@ -195,6 +196,204 @@
       }
     ],
     "installed": ["parakeet-tdt-0.6b-v3", "whisper-large-v3-turbo"]
+  },
+  "updateConfig": {
+    "channel": "stable",
+    "installedVersion": "0.21.0",
+    "installedBuild": "30"
+  },
+  "updateConfigPreview": {
+    "channel": "preview",
+    "installedVersion": "0.22.0-preview.1",
+    "installedBuild": "80"
+  },
+  "updateStatusUnconfigured": {
+    "status": "unconfigured"
+  },
+  "updateStatusIdle": {
+    "status": "idle",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": null
+  },
+  "updateStatusChecking": {
+    "status": "checking",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000
+  },
+  "updateStatusUpToDate": {
+    "status": "upToDate",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000
+  },
+  "updateStatusAvailable": {
+    "status": "available",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "version": "0.21.1",
+    "build": "31",
+    "releaseNotes": "Fixes microphone fallback after sleep."
+  },
+  "updateStatusAvailableNoNotes": {
+    "status": "available",
+    "config": {
+      "channel": "preview",
+      "installedVersion": "0.22.0-preview.1",
+      "installedBuild": "80"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "version": "0.22.0-preview.2",
+    "build": "81",
+    "releaseNotes": null
+  },
+  "updateStatusDownloading": {
+    "status": "downloading",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "bytesDownloaded": 12582912,
+    "bytesTotal": 52428800
+  },
+  "updateStatusDownloadingUnknownTotal": {
+    "status": "downloading",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "bytesDownloaded": 12582912,
+    "bytesTotal": null
+  },
+  "updateStatusVerifying": {
+    "status": "verifying",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000
+  },
+  "updateStatusReadyToRestart": {
+    "status": "readyToRestart",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000
+  },
+  "updateStatusBlocked": {
+    "status": "blocked",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "blockers": [
+      "activeRecording",
+      "pausedSession",
+      "transcription",
+      "speechModelDownload",
+      "libraryAudioEncode",
+      "libraryTitleSummary",
+      "speechModelLifecycle",
+      "flushFailed"
+    ]
+  },
+  "updateStatusInstalling": {
+    "status": "installing",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000
+  },
+  "updateStatusErrorCheckHint": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "kind": "check",
+    "localNetworkHintEligible": true
+  },
+  "updateStatusErrorCheckNoHint": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": null,
+    "kind": "check",
+    "localNetworkHintEligible": false
+  },
+  "updateStatusErrorDownload": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "kind": "download",
+    "localNetworkHintEligible": false
+  },
+  "updateStatusErrorVerify": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "kind": "verify",
+    "localNetworkHintEligible": false
+  },
+  "updateStatusErrorSwap": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "kind": "swap",
+    "localNetworkHintEligible": false
+  },
+  "updateStatusErrorRelaunch": {
+    "status": "error",
+    "config": {
+      "channel": "stable",
+      "installedVersion": "0.21.0",
+      "installedBuild": "30"
+    },
+    "lastSuccessfulCheck": 1776000000,
+    "kind": "relaunch",
+    "localNetworkHintEligible": false
   },
   "level": 0.5
 }

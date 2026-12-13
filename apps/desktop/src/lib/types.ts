@@ -99,7 +99,15 @@ export interface Settings {
   copySound: boolean;
   /** The user's saved speech model preference, as a catalog ID, or '' for Automatic. */
   speechModel: string;
+  /** Whether Scriber checks for Mac app updates automatically every 24 hours; opt-in (false by default). */
+  autoCheckUpdates: boolean;
 }
+
+/** Compatible wire input accepted by `settings_set`, where serde-default fields may be omitted. */
+export type SettingsInput = Omit<Settings, 'speechModel' | 'autoCheckUpdates'> & {
+  speechModel?: string;
+  autoCheckUpdates?: boolean;
+};
 
 /** The input devices the microphone menu offers. */
 export interface InputDevices {
@@ -144,3 +152,63 @@ export interface SpeechModelsInfo {
   models: SpeechModelSpec[];
   installed: SpeechModelId[];
 }
+
+/** Release channel embedded into a configured Mac app build. */
+export type UpdateChannel = 'stable' | 'preview';
+
+/** Embedded release metadata for a configured Mac build. */
+export interface UpdateConfig {
+  channel: UpdateChannel;
+  installedVersion: string;
+  installedBuild: string;
+}
+
+/** Update phase where an error occurred. */
+export type UpdateErrorKind = 'check' | 'download' | 'verify' | 'swap' | 'relaunch';
+
+/** Reasons installing a verified update is currently blocked. */
+export type UpdateBlocker =
+  | 'activeRecording'
+  | 'pausedSession'
+  | 'transcription'
+  | 'speechModelDownload'
+  | 'libraryAudioEncode'
+  | 'libraryTitleSummary'
+  | 'speechModelLifecycle'
+  | 'flushFailed';
+
+/** Common fields carried by every configured `UpdateStatus` variant. */
+export interface ConfiguredUpdateStatusBase {
+  config: UpdateConfig;
+  lastSuccessfulCheck: number | null;
+}
+
+/** Tagged updater status crossing the bridge (`status` discriminator). */
+export type UpdateStatus =
+  | { status: 'unconfigured' }
+  | (ConfiguredUpdateStatusBase & { status: 'idle' })
+  | (ConfiguredUpdateStatusBase & { status: 'checking' })
+  | (ConfiguredUpdateStatusBase & { status: 'upToDate' })
+  | (ConfiguredUpdateStatusBase & {
+      status: 'available';
+      version: string;
+      build: string;
+      releaseNotes: string | null;
+    })
+  | (ConfiguredUpdateStatusBase & {
+      status: 'downloading';
+      bytesDownloaded: number;
+      bytesTotal: number | null;
+    })
+  | (ConfiguredUpdateStatusBase & { status: 'verifying' })
+  | (ConfiguredUpdateStatusBase & { status: 'readyToRestart' })
+  | (ConfiguredUpdateStatusBase & {
+      status: 'blocked';
+      blockers: UpdateBlocker[];
+    })
+  | (ConfiguredUpdateStatusBase & { status: 'installing' })
+  | (ConfiguredUpdateStatusBase & {
+      status: 'error';
+      kind: UpdateErrorKind;
+      localNetworkHintEligible: boolean;
+    });

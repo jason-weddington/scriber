@@ -115,6 +115,7 @@
     pauseShortcut: DEFAULT_PAUSE_SHORTCUT,
     copySound: true,
     speechModel: '',
+    autoCheckUpdates: false,
   };
 
   interface SettingsWrite {

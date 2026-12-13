@@ -4,14 +4,14 @@
 //! `library_open`, `vocabulary`, `cleanup`, `summary_model`,
 //! `cleanup_model`, `library_width`, `input_device`, `silence_split_ms`,
 //! `keep_segments`, `learned_vocabulary`, `model_folder`, `toggle_shortcut`,
-//! `pause_shortcut`, `copy_sound` and `speech_model`. Reading is lenient: a missing, unreadable or invalid file
+//! `pause_shortcut`, `copy_sound`, `speech_model` and `auto_check_updates`. Reading is lenient: a missing, unreadable or invalid file
 //! means the defaults (`summaries` and `library_open` true, `vocabulary`
 //! empty, `cleanup` false, both models `""`, meaning the engine's default
 //! model, `library_width` 220, `input_device` `""`, meaning the Mac's default
 //! input device, `silence_split_ms` 0, meaning no split, `keep_segments` false,
 //! `learned_vocabulary` empty, meaning `learned.txt` in the data folder,
 //! `model_folder` empty, meaning `models` in the data folder, `copy_sound` true,
-//! `speech_model` `""`, meaning Automatic),
+//! `speech_model` `""`, meaning Automatic, `auto_check_updates` false),
 //! and each key is taken on its own, so a missing key or one of another type
 //! takes its default and unknown keys are ignored. `vocabulary` is kept only
 //! when it is an absolute path (it starts with `/`); anything else means `""`,
@@ -22,7 +22,7 @@
 //! kept exactly as stored when it is a string, else `""`.
 //! `silence_split_ms` is kept when it is a non-negative integer that is 0 or
 //! in [`SILENCE_SPLIT_MIN_MS`]..=[`SILENCE_SPLIT_MAX_MS`]; anything else (out
-//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. `speech_model` is kept only when it is a recognized exact catalog ID ([`crate::speech::SpeechModel::from_id`]); missing, `""` or another type means `""` (Automatic), and an unrecognized non-empty string normalizes to `""` (Automatic) and is reported as [`SpeechModelInput::Dropped`] by [`load_with_speech_model`]. Saving writes the file beside itself and renames it
+//! of range, negative, a fraction, another type) means 0. `keep_segments` is true only for the JSON boolean true; anything else means false. `learned_vocabulary` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default learned list in the data folder. `model_folder` is kept only when it is an absolute path (it starts with `/`); anything else means `""`, the default `models` folder in the data folder. `toggle_shortcut` is kept only when `crate::menubar::accelerator` accepts it; anything else (missing, not a string, not Scriber's form, or no ⌥/⌘) means `Opt+Cmd+D`. `copy_sound` is true only for the JSON boolean true; anything else (missing, another type) means true. `speech_model` is kept only when it is a recognized exact catalog ID ([`crate::speech::SpeechModel::from_id`]); missing, `""` or another type means `""` (Automatic), and an unrecognized non-empty string normalizes to `""` (Automatic) and is reported as [`SpeechModelInput::Dropped`] by [`load_with_speech_model`]. `auto_check_updates` is true only for the JSON boolean true; missing or any other type means false. Saving writes the file beside itself and renames it
 //! into place.
 
 use serde::Serialize;
@@ -76,6 +76,7 @@ struct Disk {
     pause_shortcut: String,
     copy_sound: bool,
     speech_model: String,
+    auto_check_updates: bool,
 }
 
 /// How a raw `speech_model` input was classified when normalized.
@@ -196,6 +197,7 @@ pub fn load_with_speech_model(files: &dyn Files) -> (Settings, SpeechModelInput)
             pause_shortcut,
             copy_sound: flag("copy_sound", true),
             speech_model,
+            auto_check_updates: flag("auto_check_updates", false),
         },
         speech_input,
     )
@@ -230,6 +232,7 @@ pub fn save(files: &dyn Files, s: &Settings) -> Result<(), PortError> {
         pause_shortcut: s.pause_shortcut.clone(),
         copy_sound: s.copy_sound,
         speech_model: s.speech_model.clone(),
+        auto_check_updates: s.auto_check_updates,
     };
     let bytes = serde_json::to_vec(&disk).map_err(fail)?;
     files.write(SETTINGS_PARTIAL, &bytes)?;

@@ -646,6 +646,18 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
         const libText = await b.libraryGet(shapes.libraryEntry.id);
         const gotSettings = await b.settingsGet();
         const savedSettings = await b.settingsSet({ ...gotSettings, libraryWidth: 280 });
+        const enabledUpdates = await b.settingsSet({ ...savedSettings, autoCheckUpdates: true });
+        let badAutoCheckErr: string | null = null;
+        try {
+          await b.settingsSet({ ...enabledUpdates, autoCheckUpdates: 'true' } as unknown as Settings);
+        } catch (e) {
+          badAutoCheckErr = e instanceof Error ? e.message : String(e);
+        }
+        const afterBadAutoCheck = await b.settingsGet();
+        const withoutAutoCheck = Object.fromEntries(
+          Object.entries(afterBadAutoCheck).filter(([k]) => k !== 'autoCheckUpdates'),
+        ) as unknown as Settings;
+        const omittedAutoCheck = await b.settingsSet(withoutAutoCheck);
         const speechModels = await b.speechModels();
         const models = await b.ollamaModels();
 
@@ -683,6 +695,10 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           libText,
           gotSettings,
           savedSettings,
+          enabledUpdates,
+          badAutoCheckErr,
+          afterBadAutoCheck,
+          omittedAutoCheck,
           speechModels,
           models,
           rejected,
@@ -705,6 +721,10 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
     expect(matrix.libText).toBe('Archived transcript body.');
     expect(matrix.gotSettings).toEqual(SHAPES.settings);
     expect(matrix.savedSettings.libraryWidth).toBe(280);
+    expect(matrix.enabledUpdates.autoCheckUpdates).toBe(true);
+    expect(matrix.badAutoCheckErr).toBe('Invalid arguments for settings_set.');
+    expect(matrix.afterBadAutoCheck.autoCheckUpdates).toBe(true);
+    expect(matrix.omittedAutoCheck.autoCheckUpdates).toBe(false);
     expect(matrix.speechModels).toEqual(SHAPES.speechModelsInfo);
     expect(
       server.log.some((entry) => entry.kind === 'rpc' && entry.call === 'speech_models' && entry.argKeys.length === 0 && entry.ok),
@@ -3044,6 +3064,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     pauseShortcut: 'Opt+Cmd+J',
     copySound: false,
     speechModel: 'parakeet-tdt-0.6b-v3',
+    autoCheckUpdates: true,
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -3746,6 +3767,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     pauseShortcut: 'Opt+Cmd+B',
     copySound: true,
     speechModel: 'parakeet-tdt-0.6b-v3',
+    autoCheckUpdates: false,
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3764,6 +3786,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     pauseShortcut: 'Opt+Cmd+Y',
     copySound: false,
     speechModel: 'qwen3-asr-1.7b',
+    autoCheckUpdates: true,
   };
 
   let releaseStaleEntryA: (() => void) | null = null;

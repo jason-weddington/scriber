@@ -38,6 +38,7 @@
 //   ?silenceSplitMs=<n>   the silence split starts as n ms in the settings (else 0, off)
 //   ?keepSegments=1       the hidden keep_segments setting starts true (else false)
 //   ?copySound=off        the menu bar's copy sound starts off (else it is on)
+//   ?autoCheckUpdates=on  automatic Mac update checks start on in the settings (else false)
 //   ?learnedVocabulary=<path>  the learned list starts at that absolute path (else DEFAULT_LEARNED_VOCABULARY)
 //   ?modelFolder=<path>   the model folder starts at that absolute path (else DEFAULT_MODEL_FOLDER)
 //   ?toggleShortcut=<value>   the toggle shortcut starts as that Scriber form (else DEFAULT_TOGGLE_SHORTCUT)
@@ -98,6 +99,7 @@ import type {
   LibraryEntry,
   Phase,
   Settings,
+  SettingsInput,
   Snapshot,
   SpeechModelId,
   SpeechModelSpec,
@@ -818,6 +820,7 @@ export class Mock {
       pauseShortcut: (params.get('pauseShortcut') ?? '').replaceAll(' ', '+'),
       copySound: params.get('copySound') !== 'off',
       speechModel: initialSpeechModel ?? '',
+      autoCheckUpdates: params.get('autoCheckUpdates') === 'on',
     };
     const inputs = params.get('inputs');
     this.inputs =
@@ -1025,17 +1028,39 @@ export class Mock {
     };
   }
 
-  async settingsSet(settings: Settings): Promise<Settings> {
-    this.saved.push({ ...settings });
+  async settingsSet(settings: SettingsInput): Promise<Settings> {
+    const rawAutoCheckUpdates = (settings as Record<string, unknown>).autoCheckUpdates;
+    if (rawAutoCheckUpdates !== undefined && typeof rawAutoCheckUpdates !== 'boolean') {
+      throw new Error('Invalid settings: autoCheckUpdates must be a boolean.');
+    }
+    const autoCheckUpdates = rawAutoCheckUpdates ?? false;
+    const normalizedInput: Settings = {
+      ...settings,
+      speechModel: settings.speechModel ?? '',
+      autoCheckUpdates,
+    };
+    this.saved.push({ ...normalizedInput });
     await this.gate('settings_set');
     this.check('settings_set');
     // The engine's write rule: '' keeps the saved glossary, the default is saved as ''.
     const vocabulary =
-      settings.vocabulary === '' ? this.settings.vocabulary : settings.vocabulary === MOCK_VOCABULARY ? '' : settings.vocabulary;
+      normalizedInput.vocabulary === ''
+        ? this.settings.vocabulary
+        : normalizedInput.vocabulary === MOCK_VOCABULARY
+          ? ''
+          : normalizedInput.vocabulary;
     const learnedVocabulary =
-      settings.learnedVocabulary === '' ? this.settings.learnedVocabulary : settings.learnedVocabulary === DEFAULT_LEARNED_VOCABULARY ? '' : settings.learnedVocabulary;
+      normalizedInput.learnedVocabulary === ''
+        ? this.settings.learnedVocabulary
+        : normalizedInput.learnedVocabulary === DEFAULT_LEARNED_VOCABULARY
+          ? ''
+          : normalizedInput.learnedVocabulary;
     const modelFolder =
-      settings.modelFolder === '' ? this.settings.modelFolder : settings.modelFolder === DEFAULT_MODEL_FOLDER ? '' : settings.modelFolder;
+      normalizedInput.modelFolder === ''
+        ? this.settings.modelFolder
+        : normalizedInput.modelFolder === DEFAULT_MODEL_FOLDER
+          ? ''
+          : normalizedInput.modelFolder;
     const nextRequested = parseSpeechModel(settings.speechModel);
     const prevRequested = this.requestedModel;
     const prevEffective = this.effectiveModel();
@@ -1043,15 +1068,16 @@ export class Mock {
     if (nextRequested !== prevRequested && this.isBusy()) throw new Error(MODEL_BUSY);
     this.requestedModel = nextRequested;
     this.settings = {
-      ...settings,
+      ...normalizedInput,
       vocabulary,
       learnedVocabulary,
       modelFolder,
-      summaryModel: stored(settings.summaryModel, this.settings.summaryModel),
-      cleanupModel: stored(settings.cleanupModel, this.settings.cleanupModel),
+      summaryModel: stored(normalizedInput.summaryModel, this.settings.summaryModel),
+      cleanupModel: stored(normalizedInput.cleanupModel, this.settings.cleanupModel),
       // settings.json owns the hidden key: a change made in the app never touches it.
       keepSegments: this.settings.keepSegments,
       speechModel: nextRequested ?? '',
+      autoCheckUpdates,
     };
     const answered = this.resolved();
     if (answered.modelFolder !== prevFolder && this.folderModels.has(answered.modelFolder)) {

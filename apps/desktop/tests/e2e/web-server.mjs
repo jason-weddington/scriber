@@ -260,6 +260,7 @@ export function makeDefaultSettings() {
     pauseShortcut: 'Opt+Cmd+P',
     copySound: true,
     speechModel: '',
+    autoCheckUpdates: false,
   };
 }
 
@@ -789,7 +790,13 @@ export async function startStandInServer(options) {
               replyErr('Invalid settings payload.');
               return;
             }
+            const rawAutoCheck = args.settings.autoCheckUpdates;
+            if (rawAutoCheck !== undefined && typeof rawAutoCheck !== 'boolean') {
+              replyErr('Invalid arguments for settings_set.');
+              return;
+            }
             const nextSettings = /** @type {Settings} */ (/** @type {unknown} */ (structuredClone(args.settings)));
+            nextSettings.autoCheckUpdates = rawAutoCheck ?? false;
             const nextRequested = parseSpeechModel(nextSettings.speechModel);
             nextSettings.speechModel = nextRequested ?? '';
             const changed = nextRequested !== snapshot.requestedModel;

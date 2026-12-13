@@ -3429,6 +3429,7 @@ async fn websocket_speech_model_shapes_omission_and_ordered_fanout() {
         "settings_get matches bridge-shapes.json keys"
     );
     assert_eq!(get_rep["ok"]["speechModel"], json!(""));
+    assert_eq!(get_rep["ok"]["autoCheckUpdates"], json!(false));
 
     // Client 2 changes speechModel -> Client 1 receives ordered dictation-changed event.
     let mut updated = get_rep["ok"].clone();
@@ -3503,6 +3504,97 @@ async fn websocket_speech_model_shapes_omission_and_ordered_fanout() {
 
     drop(c1);
     drop(c2);
+    let _rep = srv.stop("signal").await;
+}
+
+#[tokio::test]
+async fn websocket_auto_check_updates_round_trip_omission_and_wrong_type_refusal() {
+    let dir = TempDir::new().unwrap();
+    let cfg = base_config(
+        &dir,
+        dir.path().join("web"),
+        AuthMode::Token(TEST_TOKEN.into()),
+    );
+    let mut srv = TestServer::start(cfg, FakeEngineBundle::default(), Arc::new(NoopHooks)).await;
+
+    let mut client = TestWsClient::connect(srv.addr).await;
+    let (_hello, _boot) = client.hello(TEST_TOKEN).await;
+
+    let (get_rep, _) = client.call(1, "settings_get", json!({})).await;
+    assert_eq!(
+        get_rep["ok"]["autoCheckUpdates"],
+        json!(false),
+        "autoCheckUpdates defaults to false over WebSocket"
+    );
+
+    // Explicit true round-trips through settings_set and settings_get.
+    let mut enable_updates = get_rep["ok"].clone();
+    enable_updates["autoCheckUpdates"] = json!(true);
+    let (enable_rep, _) = client
+        .call(2, "settings_set", json!({ "settings": enable_updates }))
+        .await;
+    assert_eq!(
+        enable_rep["ok"]["autoCheckUpdates"],
+        json!(true),
+        "explicit autoCheckUpdates: true round-trips"
+    );
+    let (readback_rep, _) = client.call(3, "settings_get", json!({})).await;
+    assert_eq!(
+        readback_rep["ok"]["autoCheckUpdates"],
+        json!(true),
+        "settings_get reads back autoCheckUpdates: true"
+    );
+
+    // Wrong wire types are refused without mutating the saved preference.
+    for (idx, bad_val) in [json!("true"), json!(1), json!(null), json!([]), json!({})]
+        .into_iter()
+        .enumerate()
+    {
+        let mut wrong_type = readback_rep["ok"].clone();
+        wrong_type["autoCheckUpdates"] = bad_val.clone();
+        let req_id = u32::try_from(10 + idx).unwrap();
+        let (wrong_rep, _) = client
+            .call(req_id, "settings_set", json!({ "settings": wrong_type }))
+            .await;
+        assert!(
+            wrong_rep.get("err").is_some(),
+            "autoCheckUpdates wrong type {bad_val} refused: {wrong_rep}"
+        );
+    }
+    let (after_bad_rep, _) = client.call(20, "settings_get", json!({})).await;
+    assert_eq!(
+        after_bad_rep["ok"]["autoCheckUpdates"],
+        json!(true),
+        "wrong-type refusal preserves saved autoCheckUpdates: true"
+    );
+
+    // Omitting autoCheckUpdates on settings_set defaults to false and emits a boolean.
+    let mut omitted = readback_rep["ok"].clone();
+    let _removed = omitted.as_object_mut().unwrap().remove("autoCheckUpdates");
+    let (omitted_rep, _) = client
+        .call(21, "settings_set", json!({ "settings": omitted }))
+        .await;
+    assert_eq!(
+        omitted_rep["ok"]["autoCheckUpdates"],
+        json!(false),
+        "omitted autoCheckUpdates defaults to false"
+    );
+
+    // Omitting autoCheckUpdates still refuses unrelated unknown fields.
+    let mut omitted_extra = omitted;
+    let _ins = omitted_extra
+        .as_object_mut()
+        .unwrap()
+        .insert("extraUnknown".to_string(), json!(1));
+    let (omitted_bad_rep, _) = client
+        .call(22, "settings_set", json!({ "settings": omitted_extra }))
+        .await;
+    assert!(
+        omitted_bad_rep.get("err").is_some(),
+        "omitting autoCheckUpdates still refuses unrelated unknown fields: {omitted_bad_rep}"
+    );
+
+    drop(client);
     let _rep = srv.stop("signal").await;
 }
 

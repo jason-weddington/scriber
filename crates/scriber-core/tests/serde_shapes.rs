@@ -16,6 +16,10 @@ mod tests {
         Action, Download, InputDevices, LibraryEntry, Phase, Settings, Snapshot,
     };
     use scriber_core::speech::{SpeechModel, SpeechModelsInfo};
+    use scriber_core::updater::{
+        MAX_SAFE_JS_INTEGER, UpdateBlocker, UpdateChannel, UpdateConfig, UpdateErrorKind,
+        UpdateStatus,
+    };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
 
@@ -205,6 +209,7 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+                auto_check_updates: false,
             },
         );
         let settings = Settings {
@@ -224,11 +229,12 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+            auto_check_updates: true,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3"}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3","autoCheckUpdates":true}"#),
             "camelCase, last key"
         );
     }
@@ -410,6 +416,41 @@ mod tests {
             assert!(
                 serde_json::from_value::<Settings>(settings).is_err(),
                 "settings: libraryWidth {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_auto_check_updates_defaults_on_omission_and_refuses_wrong_types() {
+        let (_, no_auto_check) = altered("settings", "autoCheckUpdates");
+        assert!(
+            !serde_json::from_value::<Settings>(no_auto_check)
+                .unwrap()
+                .auto_check_updates,
+            "settings: omitted autoCheckUpdates defaults to false"
+        );
+        let mut no_auto_check_with_extra = fixture("settings");
+        let _: Option<Value> = no_auto_check_with_extra
+            .as_object_mut()
+            .unwrap()
+            .remove("autoCheckUpdates");
+        let _: Option<Value> = no_auto_check_with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknownField".to_string(), json!("x"));
+        assert!(
+            serde_json::from_value::<Settings>(no_auto_check_with_extra).is_err(),
+            "settings: omitting autoCheckUpdates still refuses unrelated unknown fields"
+        );
+        for bad in [json!("true"), json!(1), json!(null), json!([]), json!({})] {
+            let mut settings = fixture("settings");
+            let _: Option<Value> = settings
+                .as_object_mut()
+                .unwrap()
+                .insert("autoCheckUpdates".to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<Settings>(settings).is_err(),
+                "settings: autoCheckUpdates wrong type {bad}"
             );
         }
     }
@@ -665,5 +706,432 @@ mod tests {
             serde_json::from_value::<SpeechModel>(json!("unknown-model")).is_err(),
             "unknown speech model id is refused"
         );
+    }
+
+    fn stable_config() -> UpdateConfig {
+        UpdateConfig {
+            channel: UpdateChannel::Stable,
+            installed_version: "0.21.0".to_string(),
+            installed_build: "30".to_string(),
+        }
+    }
+
+    fn preview_config() -> UpdateConfig {
+        UpdateConfig {
+            channel: UpdateChannel::Preview,
+            installed_version: "0.22.0-preview.1".to_string(),
+            installed_build: "80".to_string(),
+        }
+    }
+
+    #[test]
+    fn updater_wire_shapes_round_trip_literal_fixtures() {
+        round_trip("updateConfig", &stable_config());
+        round_trip("updateConfigPreview", &preview_config());
+        round_trip("updateStatusUnconfigured", &UpdateStatus::Unconfigured);
+        round_trip(
+            "updateStatusIdle",
+            &UpdateStatus::Idle {
+                config: stable_config(),
+                last_successful_check: None,
+            },
+        );
+        round_trip(
+            "updateStatusChecking",
+            &UpdateStatus::Checking {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+            },
+        );
+        round_trip(
+            "updateStatusUpToDate",
+            &UpdateStatus::UpToDate {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+            },
+        );
+        round_trip(
+            "updateStatusAvailable",
+            &UpdateStatus::Available {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                version: "0.21.1".to_string(),
+                build: "31".to_string(),
+                release_notes: Some("Fixes microphone fallback after sleep.".to_string()),
+            },
+        );
+        round_trip(
+            "updateStatusAvailableNoNotes",
+            &UpdateStatus::Available {
+                config: preview_config(),
+                last_successful_check: Some(1_776_000_000),
+                version: "0.22.0-preview.2".to_string(),
+                build: "81".to_string(),
+                release_notes: None,
+            },
+        );
+        round_trip(
+            "updateStatusDownloading",
+            &UpdateStatus::Downloading {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                bytes_downloaded: 12_582_912,
+                bytes_total: Some(52_428_800),
+            },
+        );
+        round_trip(
+            "updateStatusDownloadingUnknownTotal",
+            &UpdateStatus::Downloading {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                bytes_downloaded: 12_582_912,
+                bytes_total: None,
+            },
+        );
+    }
+
+    #[test]
+    fn updater_terminal_and_error_shapes_round_trip_literal_fixtures() {
+        round_trip(
+            "updateStatusVerifying",
+            &UpdateStatus::Verifying {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+            },
+        );
+        round_trip(
+            "updateStatusReadyToRestart",
+            &UpdateStatus::ReadyToRestart {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+            },
+        );
+        round_trip(
+            "updateStatusBlocked",
+            &UpdateStatus::Blocked {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                blockers: vec![
+                    UpdateBlocker::ActiveRecording,
+                    UpdateBlocker::PausedSession,
+                    UpdateBlocker::Transcription,
+                    UpdateBlocker::SpeechModelDownload,
+                    UpdateBlocker::LibraryAudioEncode,
+                    UpdateBlocker::LibraryTitleSummary,
+                    UpdateBlocker::SpeechModelLifecycle,
+                    UpdateBlocker::FlushFailed,
+                ],
+            },
+        );
+        round_trip(
+            "updateStatusInstalling",
+            &UpdateStatus::Installing {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+            },
+        );
+        round_trip(
+            "updateStatusErrorCheckHint",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                kind: UpdateErrorKind::Check,
+                local_network_hint_eligible: true,
+            },
+        );
+        round_trip(
+            "updateStatusErrorCheckNoHint",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: None,
+                kind: UpdateErrorKind::Check,
+                local_network_hint_eligible: false,
+            },
+        );
+        round_trip(
+            "updateStatusErrorDownload",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                kind: UpdateErrorKind::Download,
+                local_network_hint_eligible: false,
+            },
+        );
+        round_trip(
+            "updateStatusErrorVerify",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                kind: UpdateErrorKind::Verify,
+                local_network_hint_eligible: false,
+            },
+        );
+        round_trip(
+            "updateStatusErrorSwap",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                kind: UpdateErrorKind::Swap,
+                local_network_hint_eligible: false,
+            },
+        );
+        round_trip(
+            "updateStatusErrorRelaunch",
+            &UpdateStatus::Error {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                kind: UpdateErrorKind::Relaunch,
+                local_network_hint_eligible: false,
+            },
+        );
+    }
+
+    #[test]
+    fn updater_enums_wire_strings_are_exact() {
+        for (channel, wire) in [
+            (UpdateChannel::Stable, "stable"),
+            (UpdateChannel::Preview, "preview"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(channel).unwrap(),
+                json!(wire),
+                "{wire}"
+            );
+            assert_eq!(
+                serde_json::from_value::<UpdateChannel>(json!(wire)).unwrap(),
+                channel,
+                "{wire} reads back"
+            );
+        }
+        assert!(
+            serde_json::from_value::<UpdateChannel>(json!("Stable")).is_err(),
+            "channel wire strings are exact"
+        );
+
+        for (kind, wire) in [
+            (UpdateErrorKind::Check, "check"),
+            (UpdateErrorKind::Download, "download"),
+            (UpdateErrorKind::Verify, "verify"),
+            (UpdateErrorKind::Swap, "swap"),
+            (UpdateErrorKind::Relaunch, "relaunch"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire), "{wire}");
+            assert_eq!(
+                serde_json::from_value::<UpdateErrorKind>(json!(wire)).unwrap(),
+                kind,
+                "{wire} reads back"
+            );
+        }
+        assert!(
+            serde_json::from_value::<UpdateErrorKind>(json!("network")).is_err(),
+            "unknown error kind is refused"
+        );
+
+        for (blocker, wire) in [
+            (UpdateBlocker::ActiveRecording, "activeRecording"),
+            (UpdateBlocker::PausedSession, "pausedSession"),
+            (UpdateBlocker::Transcription, "transcription"),
+            (UpdateBlocker::SpeechModelDownload, "speechModelDownload"),
+            (UpdateBlocker::LibraryAudioEncode, "libraryAudioEncode"),
+            (UpdateBlocker::LibraryTitleSummary, "libraryTitleSummary"),
+            (UpdateBlocker::SpeechModelLifecycle, "speechModelLifecycle"),
+            (UpdateBlocker::FlushFailed, "flushFailed"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(blocker).unwrap(),
+                json!(wire),
+                "{wire}"
+            );
+            assert_eq!(
+                serde_json::from_value::<UpdateBlocker>(json!(wire)).unwrap(),
+                blocker,
+                "{wire} reads back"
+            );
+        }
+        assert!(
+            serde_json::from_value::<UpdateBlocker>(json!("unknownBlocker")).is_err(),
+            "unknown blocker is refused"
+        );
+    }
+
+    #[test]
+    fn updater_omitted_nullables_and_safe_integer_boundaries() {
+        let (_, idle_no_ts) = altered("updateStatusIdle", "lastSuccessfulCheck");
+        let parsed_idle: UpdateStatus = serde_json::from_value(idle_no_ts).unwrap();
+        assert_eq!(
+            parsed_idle,
+            UpdateStatus::Idle {
+                config: stable_config(),
+                last_successful_check: None,
+            },
+            "omitted lastSuccessfulCheck reads as None"
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed_idle)
+                .unwrap()
+                .get("lastSuccessfulCheck"),
+            Some(&Value::Null),
+            "absent lastSuccessfulCheck emits null"
+        );
+
+        let (_, avail_no_notes) = altered("updateStatusAvailableNoNotes", "releaseNotes");
+        let parsed_avail: UpdateStatus = serde_json::from_value(avail_no_notes).unwrap();
+        assert_eq!(
+            parsed_avail,
+            UpdateStatus::Available {
+                config: preview_config(),
+                last_successful_check: Some(1_776_000_000),
+                version: "0.22.0-preview.2".to_string(),
+                build: "81".to_string(),
+                release_notes: None,
+            },
+            "omitted releaseNotes reads as None"
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed_avail)
+                .unwrap()
+                .get("releaseNotes"),
+            Some(&Value::Null),
+            "absent releaseNotes emits null"
+        );
+
+        let (_, dl_no_total) = altered("updateStatusDownloadingUnknownTotal", "bytesTotal");
+        let parsed_dl: UpdateStatus = serde_json::from_value(dl_no_total).unwrap();
+        assert_eq!(
+            parsed_dl,
+            UpdateStatus::Downloading {
+                config: stable_config(),
+                last_successful_check: Some(1_776_000_000),
+                bytes_downloaded: 12_582_912,
+                bytes_total: None,
+            },
+            "omitted bytesTotal reads as None"
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed_dl).unwrap().get("bytesTotal"),
+            Some(&Value::Null),
+            "absent bytesTotal emits null"
+        );
+
+        assert_eq!(
+            MAX_SAFE_JS_INTEGER,
+            (1_u64 << 53) - 1,
+            "MAX_SAFE_JS_INTEGER"
+        );
+        let max_safe = MAX_SAFE_JS_INTEGER;
+        let big = UpdateStatus::Downloading {
+            config: stable_config(),
+            last_successful_check: Some(max_safe),
+            bytes_downloaded: max_safe,
+            bytes_total: Some(max_safe),
+        };
+        let encoded = serde_json::to_value(&big).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UpdateStatus>(encoded).unwrap(),
+            big,
+            "JS MAX_SAFE_INTEGER round-trips losslessly"
+        );
+        for field in ["lastSuccessfulCheck", "bytesDownloaded", "bytesTotal"] {
+            let mut too_big = fixture("updateStatusDownloading");
+            let _: Option<Value> = too_big
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), json!(max_safe + 1));
+            assert!(
+                serde_json::from_value::<UpdateStatus>(too_big).is_err(),
+                "downloading.{field} refuses integer above JS MAX_SAFE_INTEGER"
+            );
+        }
+    }
+
+    #[test]
+    fn updater_strict_unknown_missing_and_wrong_type_rejections() {
+        for drop in ["channel", "installedVersion", "installedBuild"] {
+            let (extra, missing) = altered("updateConfig", drop);
+            assert!(
+                serde_json::from_value::<UpdateConfig>(extra).is_err(),
+                "updateConfig refuses unknown field"
+            );
+            assert!(
+                serde_json::from_value::<UpdateConfig>(missing).is_err(),
+                "updateConfig refuses missing {drop}"
+            );
+        }
+        let (unconf_extra, _) = altered("updateStatusUnconfigured", "status");
+        assert!(
+            serde_json::from_value::<UpdateStatus>(unconf_extra).is_err(),
+            "unconfigured refuses unknown fields"
+        );
+        for (key, required) in [
+            ("updateStatusIdle", "config"),
+            ("updateStatusChecking", "config"),
+            ("updateStatusUpToDate", "config"),
+            ("updateStatusAvailable", "version"),
+            ("updateStatusAvailable", "build"),
+            ("updateStatusDownloading", "bytesDownloaded"),
+            ("updateStatusVerifying", "config"),
+            ("updateStatusReadyToRestart", "config"),
+            ("updateStatusBlocked", "blockers"),
+            ("updateStatusInstalling", "config"),
+            ("updateStatusErrorCheckHint", "kind"),
+            ("updateStatusErrorCheckHint", "localNetworkHintEligible"),
+        ] {
+            let (extra, missing) = altered(key, required);
+            assert!(
+                serde_json::from_value::<UpdateStatus>(extra).is_err(),
+                "{key} refuses unknown field"
+            );
+            assert!(
+                serde_json::from_value::<UpdateStatus>(missing).is_err(),
+                "{key} refuses missing {required}"
+            );
+        }
+
+        for (key, field, bad) in [
+            ("updateStatusChecking", "lastSuccessfulCheck", json!(-1)),
+            ("updateStatusChecking", "lastSuccessfulCheck", json!(1.5)),
+            (
+                "updateStatusChecking",
+                "lastSuccessfulCheck",
+                json!("1776000000"),
+            ),
+            ("updateStatusDownloading", "bytesDownloaded", json!(-1)),
+            ("updateStatusDownloading", "bytesDownloaded", json!(12.5)),
+            ("updateStatusDownloading", "bytesTotal", json!(-5)),
+            ("updateStatusDownloading", "bytesTotal", json!("52428800")),
+            ("updateStatusAvailable", "build", json!(31)),
+            ("updateStatusAvailable", "build", json!("")),
+            ("updateStatusAvailable", "build", json!("0")),
+            ("updateStatusAvailable", "build", json!("01")),
+            ("updateStatusAvailable", "build", json!("31a")),
+            ("updateStatusAvailable", "releaseNotes", json!(42)),
+            (
+                "updateStatusErrorCheckHint",
+                "localNetworkHintEligible",
+                json!("true"),
+            ),
+            ("updateStatusBlocked", "blockers", json!("activeRecording")),
+        ] {
+            let mut value = fixture(key);
+            let _: Option<Value> = value
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<UpdateStatus>(value).is_err(),
+                "{key}.{field} refuses {bad}"
+            );
+        }
+        for bad in [json!(30), json!(""), json!("0"), json!("01"), json!("30a")] {
+            let mut bad_cfg_build = fixture("updateConfig");
+            let _: Option<Value> = bad_cfg_build
+                .as_object_mut()
+                .unwrap()
+                .insert("installedBuild".to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<UpdateConfig>(bad_cfg_build).is_err(),
+                "updateConfig.installedBuild refuses {bad}"
+            );
+        }
     }
 }

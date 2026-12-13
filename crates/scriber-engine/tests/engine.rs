@@ -2162,6 +2162,7 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: String::new(),
+            auto_check_updates: false,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2172,7 +2173,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2200,7 +2201,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2217,7 +2218,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":""}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2233,7 +2234,9 @@ mod tests {
         let _saved = engine.set_settings(off).unwrap();
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
-            saved(&dir).ends_with(",\"copy_sound\":false,\"speech_model\":\"\"}"),
+            saved(&dir).ends_with(
+                ",\"copy_sound\":false,\"speech_model\":\"\",\"auto_check_updates\":false}"
+            ),
             "stored false: {}",
             saved(&dir)
         );
@@ -2302,6 +2305,7 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+            auto_check_updates: false,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2350,6 +2354,7 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: String::new(),
+            auto_check_updates: false,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2378,6 +2383,7 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: String::new(),
+            auto_check_updates: false,
         };
         let kept = Settings {
             summaries: false,
@@ -2410,6 +2416,7 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 speech_model: String::new(),
+                auto_check_updates: false,
             })
             .unwrap();
         let back = engine
@@ -2430,6 +2437,7 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 speech_model: String::new(),
+                auto_check_updates: false,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2470,6 +2478,7 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 speech_model: String::new(),
+                auto_check_updates: false,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -2873,6 +2882,7 @@ mod tests {
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
                 speech_model: String::new(),
+                auto_check_updates: false,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3007,6 +3017,7 @@ mod tests {
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
             speech_model: String::new(),
+            auto_check_updates: false,
         }
     }
 
