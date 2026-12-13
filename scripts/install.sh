@@ -111,12 +111,15 @@ scriber_cleanup() {
 }
 trap scriber_cleanup EXIT
 
-# Source only the trusted repository helper.
+# Source only the trusted repository helpers.
 # shellcheck source=scripts/sign-mac.sh
 . "$repo_root/scripts/sign-mac.sh"
+# shellcheck source=scripts/sparkle.sh
+. "$repo_root/scripts/sparkle.sh"
 
 entitlements="apps/desktop/src-tauri/Entitlements.plist"
 scriber_sign_preflight "$notarize" "$entitlements" "$caller_pwd"
+scriber_sparkle_preflight "$caller_pwd"
 
 title=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').productName")
 target="/Applications/$title.app"
@@ -135,6 +138,7 @@ fi
 built="apps/desktop/target/release/bundle/macos/$title.app"
 [ -d "$built" ] || { echo "error: the build did not produce $built" >&2; exit 1; }
 
+scriber_sparkle_package_app "$built"
 scriber_sign_app "$built" "$entitlements"
 
 if [ "$notarize" -eq 1 ]; then

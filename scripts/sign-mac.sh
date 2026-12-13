@@ -11,6 +11,13 @@ _scriber_sign_keychain_password=""
 _scriber_notary_keychain=""
 _scriber_notary_profile=""
 _scriber_effective_sign_mode="adhoc"
+_scriber_update_channel=""
+_scriber_update_build_number=""
+_scriber_update_feed_url=""
+_scriber_update_public_ed_key=""
+_scriber_sparkle_archive=""
+_scriber_updater_requested=0
+_scriber_sparkle_archive_set=0
 
 _scriber_sign_is_valid_key() {
   case "$1" in
@@ -85,6 +92,13 @@ scriber_sign_preflight() {
   _scriber_notary_keychain=""
   _scriber_notary_profile=""
   _scriber_effective_sign_mode="adhoc"
+  _scriber_update_channel=""
+  _scriber_update_build_number=""
+  _scriber_update_feed_url=""
+  _scriber_update_public_ed_key=""
+  _scriber_sparkle_archive=""
+  _scriber_updater_requested=0
+  _scriber_sparkle_archive_set=0
 
   # Snapshot process environment presence (including explicitly empty values).
   local env_mode_set=0 env_mode_val=""
@@ -94,6 +108,11 @@ scriber_sign_preflight() {
   local env_password_set=0 env_password_val=""
   local env_notary_keychain_set=0 env_notary_keychain_val=""
   local env_notary_profile_set=0 env_notary_profile_val=""
+  local env_update_channel_set=0 env_update_channel_val=""
+  local env_update_build_number_set=0 env_update_build_number_val=""
+  local env_update_feed_url_set=0 env_update_feed_url_val=""
+  local env_update_public_ed_key_set=0 env_update_public_ed_key_val=""
+  local env_sparkle_archive_set=0 env_sparkle_archive_val=""
 
   if [ -n "${SCRIBER_SIGN_MODE+x}" ]; then
     env_mode_set=1
@@ -122,6 +141,26 @@ scriber_sign_preflight() {
   if [ -n "${SCRIBER_NOTARY_KEYCHAIN_PROFILE+x}" ]; then
     env_notary_profile_set=1
     env_notary_profile_val=$SCRIBER_NOTARY_KEYCHAIN_PROFILE
+  fi
+  if [ -n "${SCRIBER_UPDATE_CHANNEL+x}" ]; then
+    env_update_channel_set=1
+    env_update_channel_val=$SCRIBER_UPDATE_CHANNEL
+  fi
+  if [ -n "${SCRIBER_UPDATE_BUILD_NUMBER+x}" ]; then
+    env_update_build_number_set=1
+    env_update_build_number_val=$SCRIBER_UPDATE_BUILD_NUMBER
+  fi
+  if [ -n "${SCRIBER_UPDATE_FEED_URL+x}" ]; then
+    env_update_feed_url_set=1
+    env_update_feed_url_val=$SCRIBER_UPDATE_FEED_URL
+  fi
+  if [ -n "${SCRIBER_UPDATE_PUBLIC_ED_KEY+x}" ]; then
+    env_update_public_ed_key_set=1
+    env_update_public_ed_key_val=$SCRIBER_UPDATE_PUBLIC_ED_KEY
+  fi
+  if [ -n "${SCRIBER_SPARKLE_ARCHIVE+x}" ]; then
+    env_sparkle_archive_set=1
+    env_sparkle_archive_val=$SCRIBER_SPARKLE_ARCHIVE
   fi
 
   # Remove password from the exported process environment so no unrelated child
@@ -167,6 +206,11 @@ scriber_sign_preflight() {
   local file_password_val=""
   local file_notary_keychain_val=""
   local file_notary_profile_val=""
+  local file_update_channel_set=0 file_update_channel_val=""
+  local file_update_build_number_set=0 file_update_build_number_val=""
+  local file_update_feed_url_set=0 file_update_feed_url_val=""
+  local file_update_public_ed_key_set=0 file_update_public_ed_key_val=""
+  local file_sparkle_archive_set=0 file_sparkle_archive_val=""
 
   if [ -n "$sign_env_file" ]; then
     local line_no=0
@@ -218,6 +262,26 @@ scriber_sign_preflight() {
         SCRIBER_NOTARY_KEYCHAIN_PROFILE)
           file_notary_profile_val=$val
           ;;
+        SCRIBER_UPDATE_CHANNEL)
+          file_update_channel_set=1
+          file_update_channel_val=$val
+          ;;
+        SCRIBER_UPDATE_BUILD_NUMBER)
+          file_update_build_number_set=1
+          file_update_build_number_val=$val
+          ;;
+        SCRIBER_UPDATE_FEED_URL)
+          file_update_feed_url_set=1
+          file_update_feed_url_val=$val
+          ;;
+        SCRIBER_UPDATE_PUBLIC_ED_KEY)
+          file_update_public_ed_key_set=1
+          file_update_public_ed_key_val=$val
+          ;;
+        SCRIBER_SPARKLE_ARCHIVE)
+          file_sparkle_archive_set=1
+          file_sparkle_archive_val=$val
+          ;;
         *)
           # Ignore unknown well-formed keys (including SCRIBER_SIGN_ENV).
           ;;
@@ -268,7 +332,49 @@ scriber_sign_preflight() {
     _scriber_notary_profile=$file_notary_profile_val
   fi
 
-  # Expand only leading ~/ on configured keychain paths.
+  if [ "$env_update_channel_set" -eq 1 ]; then
+    _scriber_update_channel=$env_update_channel_val
+  else
+    _scriber_update_channel=$file_update_channel_val
+  fi
+
+  if [ "$env_update_build_number_set" -eq 1 ]; then
+    _scriber_update_build_number=$env_update_build_number_val
+  else
+    _scriber_update_build_number=$file_update_build_number_val
+  fi
+
+  if [ "$env_update_feed_url_set" -eq 1 ]; then
+    _scriber_update_feed_url=$env_update_feed_url_val
+  else
+    _scriber_update_feed_url=$file_update_feed_url_val
+  fi
+
+  if [ "$env_update_public_ed_key_set" -eq 1 ]; then
+    _scriber_update_public_ed_key=$env_update_public_ed_key_val
+  else
+    _scriber_update_public_ed_key=$file_update_public_ed_key_val
+  fi
+
+  if [ "$env_sparkle_archive_set" -eq 1 ]; then
+    _scriber_sparkle_archive=$env_sparkle_archive_val
+  else
+    _scriber_sparkle_archive=$file_sparkle_archive_val
+  fi
+
+  if [ "$env_sparkle_archive_set" -eq 1 ] || [ "$file_sparkle_archive_set" -eq 1 ]; then
+    _scriber_sparkle_archive_set=1
+  fi
+
+  if [ "$env_update_channel_set" -eq 1 ] || [ "$file_update_channel_set" -eq 1 ] || \
+     [ "$env_update_build_number_set" -eq 1 ] || [ "$file_update_build_number_set" -eq 1 ] || \
+     [ "$env_update_feed_url_set" -eq 1 ] || [ "$file_update_feed_url_set" -eq 1 ] || \
+     [ "$env_update_public_ed_key_set" -eq 1 ] || [ "$file_update_public_ed_key_set" -eq 1 ] || \
+     [ "$_scriber_sparkle_archive_set" -eq 1 ]; then
+    _scriber_updater_requested=1
+  fi
+
+  # Expand only leading ~/ on configured keychain and local Sparkle archive paths.
   if [ -n "$_scriber_sign_keychain" ]; then
     _scriber_sign_expand_keychain_path "$_scriber_sign_keychain" || return 1
     _scriber_sign_keychain=$_scriber_expanded
@@ -276,6 +382,10 @@ scriber_sign_preflight() {
   if [ -n "$_scriber_notary_keychain" ]; then
     _scriber_sign_expand_keychain_path "$_scriber_notary_keychain" || return 1
     _scriber_notary_keychain=$_scriber_expanded
+  fi
+  if [ -n "$_scriber_sparkle_archive" ]; then
+    _scriber_sign_expand_keychain_path "$_scriber_sparkle_archive" || return 1
+    _scriber_sparkle_archive=$_scriber_expanded
   fi
 
   # Validate SCRIBER_SIGN_MODE.
@@ -309,13 +419,14 @@ scriber_sign_preflight() {
      [ "$env_identity_set" -eq 1 ] || \
      [ "$file_identity_set" -eq 1 ] || \
      [ "$env_file_explicit" -eq 1 ] || \
-     [ "$default_file_exists" -eq 1 ]; then
+     [ "$default_file_exists" -eq 1 ] || \
+     [ "$_scriber_updater_requested" -eq 1 ]; then
     require_dev_id=1
   fi
 
   if [ "$require_dev_id" -eq 1 ]; then
     if [ "$_scriber_sign_mode" = "adhoc" ]; then
-      echo "error: SCRIBER_SIGN_MODE=adhoc conflicts with Developer ID signing configuration or --notarize" >&2
+      echo "error: SCRIBER_SIGN_MODE=adhoc conflicts with Developer ID signing configuration, updater packaging, or --notarize" >&2
       return 1
     fi
     _scriber_effective_sign_mode="distribution"
@@ -348,6 +459,27 @@ scriber_sign_preflight() {
   return 0
 }
 
+_scriber_codesign_target() {
+  local fp=$1
+  local target=$2
+  local extra_flag=${3:-}
+  local extra_val=${4:-}
+
+  local args=(--sign "$fp" --force --options runtime --timestamp)
+  if [ -n "$extra_flag" ]; then
+    args[${#args[@]}]=$extra_flag
+    if [ -n "$extra_val" ]; then
+      args[${#args[@]}]=$extra_val
+    fi
+  fi
+  if [ -n "$_scriber_sign_keychain" ]; then
+    args[${#args[@]}]="--keychain"
+    args[${#args[@]}]=$_scriber_sign_keychain
+  fi
+  args[${#args[@]}]=$target
+  codesign "${args[@]}"
+}
+
 # Verify ad-hoc signature or sign and verify with Developer ID.
 # Usage: scriber_sign_app <app_path> <entitlements_path>
 scriber_sign_app() {
@@ -358,6 +490,38 @@ scriber_sign_app() {
   if [ "$_scriber_effective_sign_mode" = "adhoc" ]; then
     codesign --verify --deep --strict "$app_path"
     return $?
+  fi
+
+  local has_sparkle=0
+  local sparkle_fw="$app_path/Contents/Frameworks/Sparkle.framework"
+  local sparkle_ver="$sparkle_fw/Versions/B"
+  local installer_xpc="$sparkle_ver/XPCServices/Installer.xpc"
+  local downloader_xpc="$sparkle_ver/XPCServices/Downloader.xpc"
+  local autoupdate_bin="$sparkle_ver/Autoupdate"
+  local updater_app="$sparkle_ver/Updater.app"
+
+  if [ "${_scriber_updater_enabled:-0}" -eq 1 ] || [ -d "$sparkle_fw" ] || [ -L "$sparkle_fw" ]; then
+    has_sparkle=1
+    if [ ! -d "$sparkle_fw" ] || [ -L "$sparkle_fw" ]; then
+      echo "error: Sparkle.framework is missing from app bundle: $sparkle_fw" >&2
+      return 1
+    fi
+    if [ ! -d "$installer_xpc" ] || [ -L "$installer_xpc" ]; then
+      echo "error: Sparkle nested target missing: $installer_xpc" >&2
+      return 1
+    fi
+    if [ ! -d "$downloader_xpc" ] || [ -L "$downloader_xpc" ]; then
+      echo "error: Sparkle nested target missing: $downloader_xpc" >&2
+      return 1
+    fi
+    if [ ! -f "$autoupdate_bin" ] || [ -L "$autoupdate_bin" ]; then
+      echo "error: Sparkle nested target missing: $autoupdate_bin" >&2
+      return 1
+    fi
+    if [ ! -d "$updater_app" ] || [ -L "$updater_app" ]; then
+      echo "error: Sparkle nested target missing: $updater_app" >&2
+      return 1
+    fi
   fi
 
   # Unlock signing keychain if a password was provided; never disclose password.
@@ -436,22 +600,25 @@ scriber_sign_app() {
     return 1
   fi
 
-  # Sign the app bundle using the unique matched fingerprint.
-  if [ -n "$_scriber_sign_keychain" ]; then
-    codesign --sign "$matched_fp" \
-      --force \
-      --options runtime \
-      --timestamp \
-      --entitlements "$entitlements_path" \
-      --keychain "$_scriber_sign_keychain" \
-      "$app_path"
-  else
-    codesign --sign "$matched_fp" \
-      --force \
-      --options runtime \
-      --timestamp \
-      --entitlements "$entitlements_path" \
-      "$app_path"
+  # Sign nested Sparkle 2 targets inside-out (without --deep), then outer app.
+  if [ "$has_sparkle" -eq 1 ]; then
+    _scriber_codesign_target "$matched_fp" "$installer_xpc"
+    _scriber_codesign_target "$matched_fp" "$downloader_xpc" "--preserve-metadata=entitlements"
+    _scriber_codesign_target "$matched_fp" "$autoupdate_bin"
+    _scriber_codesign_target "$matched_fp" "$updater_app"
+    _scriber_codesign_target "$matched_fp" "$sparkle_fw"
+  fi
+
+  # Sign the outer app bundle using the unique matched fingerprint and Scriber entitlements only.
+  _scriber_codesign_target "$matched_fp" "$app_path" "--entitlements" "$entitlements_path"
+
+  # Strictly verify each nested Sparkle target individually before outer deep verification.
+  if [ "$has_sparkle" -eq 1 ]; then
+    codesign --verify --strict --verbose=4 "$installer_xpc"
+    codesign --verify --strict --verbose=4 "$downloader_xpc"
+    codesign --verify --strict --verbose=4 "$autoupdate_bin"
+    codesign --verify --strict --verbose=4 "$updater_app"
+    codesign --verify --strict --verbose=4 "$sparkle_fw"
   fi
 
   # Deep strict verification.
