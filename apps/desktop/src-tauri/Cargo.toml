@@ -23,10 +23,12 @@ name = "scriber_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-# The core (for About credits) and engine (the logic and every real adapter but
-# the clipboard). A group of their own, so `cargo sort --grouped` keeps this order.
+# The core (for About credits), engine (the logic and every real adapter but
+# the clipboard), and isolated macOS Sparkle 2 updater crate. A group of their
+# own, so `cargo sort --grouped` keeps this order.
 scriber-core = { path = "../../../crates/scriber-core" }
 scriber-engine = { path = "../../../crates/scriber-engine" }
+scriber-updater = { path = "../scriber-updater" }
 
 # Exact pins: `tauri build` refuses a crate whose major.minor differs from
 # @tauri-apps/api in package.json, and the plugins move with Tauri's minor.

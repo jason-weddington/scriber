@@ -1,0 +1,59 @@
+# Isolated macOS Sparkle 2 updater crate for Scriber desktop.
+#
+# Member of apps/desktop/Cargo.toml and depended on ONLY by
+# apps/desktop/src-tauri, leaving scriber-core, scriber-engine, and
+# scriber-server platform-neutral and Sparkle-free.
+[package]
+name = "scriber-updater"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+description = "Isolated macOS Sparkle 2 updater controller and native runtime bridge for Scriber."
+publish = false
+
+[dependencies]
+scriber-core = { path = "../../../crates/scriber-core" }
+scriber-engine = { path = "../../../crates/scriber-engine" }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.9"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+unreachable_pub = "deny"
+unused_must_use = "deny"
+unused_results = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+shadow_unrelated = "deny"
+missing_assert_message = "deny"
+exit = "deny"
+tests_outside_test_module = "deny"

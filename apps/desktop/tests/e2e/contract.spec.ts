@@ -18,8 +18,18 @@ const SHAPES = JSON.parse(readFileSync(FIXTURE, 'utf8')) as {
   settings: Record<string, unknown>;
   settingsUnset: Record<string, unknown>;
   speechModelsInfo: unknown;
+  updaterSnapshotIdle: unknown;
+  updaterSnapshotAvailable: unknown;
+  updaterSnapshotDownloading: unknown;
+  updaterSnapshotReadyToRestart: unknown;
 };
 const SPEECH_MODELS_INFO = SHAPES.speechModelsInfo;
+const UPDATER_FIXTURES = {
+  idle: SHAPES.updaterSnapshotIdle,
+  available: SHAPES.updaterSnapshotAvailable,
+  downloading: SHAPES.updaterSnapshotDownloading,
+  readyToRestart: SHAPES.updaterSnapshotReadyToRestart,
+};
 
 function camel(snake: string): string {
   return snake.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -203,6 +213,45 @@ function assertNativeAboutMenu(src: string): void {
   }
 }
 
+/**
+ * Source-level tripwire pinning both ordinary Quit paths (tray Quit in
+ * `on_menu_event` and native Cmd-Q via `PredefinedMenuItem::quit` + AppKit
+ * hook in `Updater::start`), committed `settings_set` notification, and
+ * terminal `engine.shutdown()` in `RunEvent::Exit`.
+ */
+function assertUpdaterQuitWiring(src: string): void {
+  const code = stripRustComments(src);
+  const menuEventBody = extractFnBody(code, /\bfn\s+on_menu_event\s*\([^)]*\)\s*\{/);
+  if (/\bapp\.exit\s*\(/.test(menuEventBody)) {
+    throw new Error('on_menu_event calls app.exit(...) directly instead of forwarding to the updater quit flow');
+  }
+  if (!/if\s+id\s*==\s*"quit"\s*\{[^}]*request_ordinary_quit\s*\(\s*app\s*\)/.test(menuEventBody)) {
+    throw new Error('on_menu_event does not forward tray quit to request_ordinary_quit(app)');
+  }
+  const quitHelperBody = extractFnBody(code, /\bfn\s+request_ordinary_quit\s*\([^)]*\)\s*\{/);
+  if (!quitHelperBody.includes('try_state::<Updater>()') || !quitHelperBody.includes('updater.request_ordinary_quit()')) {
+    throw new Error('request_ordinary_quit does not delegate to Updater::request_ordinary_quit()');
+  }
+  const appMenuBody = extractFnBody(code, /\bfn\s+app_menu\s*\([^)]*\)\s*->\s*tauri::Result<Menu<[^>]+>>\s*\{/);
+  if (!appMenuBody.includes('PredefinedMenuItem::quit')) {
+    throw new Error('app_menu is missing PredefinedMenuItem::quit for the native Cmd-Q AppKit path');
+  }
+  const settingsSetBody = extractFnBody(code, /\bpub\(crate\)\s+async\s+fn\s+settings_set\s*\([^)]*\)\s*->[^{]*\{/);
+  const saveIdx = settingsSetBody.indexOf('engine.set_settings(');
+  const notifyIdx = settingsSetBody.indexOf('updater.on_settings_saved()');
+  if (saveIdx === -1 || notifyIdx === -1 || notifyIdx < saveIdx) {
+    throw new Error('settings_set does not notify updater.on_settings_saved() after engine.set_settings succeeds');
+  }
+  const runBody = extractFnBody(code, /\bpub\s+fn\s+run\s*\([^)]*\)\s*->[^{]*\{/);
+  if (!runBody.includes('Updater::start(') || !runBody.includes('UPDATER_EVENT') || !runBody.includes('.exit(0)')) {
+    throw new Error('run() setup does not start Updater with UPDATER_EVENT and safe-exit exit(0) callback');
+  }
+  const exitBody = extractFnBody(runBody, /tauri::RunEvent::Exit\s*=>\s*\{/);
+  if (!exitBody.includes('engine.shutdown()')) {
+    throw new Error('RunEvent::Exit does not preserve engine.shutdown()');
+  }
+}
+
 interface Call {
   fn: string;
   args: unknown[];
@@ -239,6 +288,10 @@ const CALLS: Call[] = [
   { fn: 'speechModels', args: [], command: 'speech_models', sent: {} },
   { fn: 'ollamaModels', args: [], command: 'ollama_models', sent: {} },
   { fn: 'inputDevices', args: [], command: 'input_devices', sent: {} },
+  { fn: 'updaterState', args: [], command: 'updater_state', sent: {} },
+  { fn: 'updaterAct', args: ['check'], command: 'updater_act', sent: { action: 'check' } },
+  { fn: 'updaterAct', args: ['download'], command: 'updater_act', sent: { action: 'download' } },
+  { fn: 'updaterAct', args: ['install'], command: 'updater_act', sent: { action: 'install' } },
 ];
 
 const SNAPSHOT = {
@@ -292,9 +345,30 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     }).toThrow(/does not return Menu::with_items including &app_sub/);
   });
 
+  test('tray Quit and native Cmd-Q route through the updater quit flow while preserving Engine::shutdown in RunEvent::Exit', () => {
+    assertUpdaterQuitWiring(src);
+
+    // Self-checks: breaking any link in the quit or shutdown chain trips the contract check.
+    expect(() => {
+      assertUpdaterQuitWiring(src.replace('request_ordinary_quit(app);', 'app.exit(0);'));
+    }).toThrow(/app\.exit/);
+    expect(() => {
+      assertUpdaterQuitWiring(src.replace('updater.request_ordinary_quit()', 'app.exit(0)'));
+    }).toThrow(/Updater::request_ordinary_quit/);
+    expect(() => {
+      assertUpdaterQuitWiring(src.replace('&PredefinedMenuItem::quit(app, None)?,', ''));
+    }).toThrow(/PredefinedMenuItem::quit/);
+    expect(() => {
+      assertUpdaterQuitWiring(src.replace('updater.on_settings_saved();', ''));
+    }).toThrow(/updater\.on_settings_saved/);
+    expect(() => {
+      assertUpdaterQuitWiring(src.replace('let _report = engine.shutdown();', ''));
+    }).toThrow(/engine\.shutdown/);
+  });
+
   test('every bridge function sends the right command with exactly the Rust argument keys', async ({ page }) => {
     await open(page);
-    const { log: sent, speechModelsResult } = await page.evaluate(async ([calls, snapshot, speechModelsFixture]) => {
+    const { log: sent, speechModelsResult, updaterResults } = await page.evaluate(async ([calls, snapshot, speechModelsFixture, updaterFixtures]) => {
       const url = '/src/lib/bridge.ts';
       const bridge = (await import(/* @vite-ignore */ url)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       const log: { command: string; args: Record<string, unknown> | undefined }[] = [];
@@ -303,6 +377,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       let picked: string | null = '/picked/terms.txt';
       let fullscreen: boolean | 'reject' | Promise<boolean> = true;
       let speechModelsResult: unknown = null;
+      const updaterResults: unknown[] = [];
       const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
       w.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
@@ -311,6 +386,12 @@ test.describe('bridge.ts against the Rust command signatures', () => {
           if (command === 'plugin:window|is_fullscreen') return fullscreen === 'reject' ? Promise.reject(new Error('gone')) : Promise.resolve(fullscreen);
           if (command === 'plugin:dialog|open') return Promise.resolve(picked);
           if (command === 'speech_models') return Promise.resolve(speechModelsFixture);
+          if (command === 'updater_state') return Promise.resolve(updaterFixtures.idle);
+          if (command === 'updater_act') {
+            if (args?.action === 'check') return Promise.resolve(updaterFixtures.available);
+            if (args?.action === 'download') return Promise.resolve(updaterFixtures.downloading);
+            return Promise.resolve(updaterFixtures.readyToRestart);
+          }
           return Promise.resolve(command === 'plugin:app|version' ? '9.9.9' : null);
         },
         transformCallback: (cb: (e: unknown) => void) => {
@@ -322,6 +403,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
         for (const c of calls) {
           const result = await bridge[c.fn]?.(...c.args);
           if (c.command === 'speech_models') speechModelsResult = result;
+          if (c.command === 'updater_state' || c.command === 'updater_act') updaterResults.push(result);
         }
         const chosen = await bridge.pickVocabularyFile?.('/data/vocabulary.txt');
         picked = null;
@@ -335,30 +417,32 @@ test.describe('bridge.ts against the Rust command signatures', () => {
         const received: unknown[] = [];
         await bridge.onDictationChanged?.((p: unknown) => received.push(p));
         await bridge.onLevel?.((p: unknown) => received.push(p));
+        await bridge.onUpdaterChanged?.((p: unknown) => received.push(p));
         // Tauri delivers an event as { event, id, payload }; the bridge hands on the payload.
         callbacks[0]?.({ event: 'dictation-changed', id: 1, payload: snapshot });
         callbacks[1]?.({ event: 'dictation-level', id: 2, payload: 0.5 });
+        callbacks[2]?.({ event: 'updater-changed', id: 3, payload: updaterFixtures.available });
         log.push({ command: 'received', args: { received } });
         const read = await bridge.windowFullscreen?.();
         const resized: unknown[] = [];
         await bridge.onFullscreenChanged?.((on: unknown) => resized.push(on));
         const tick = () => new Promise((r) => setTimeout(r));
-        const resize = { event: 'tauri://resize', id: 3, payload: { width: 800, height: 600 } };
-        callbacks[2]?.(resize);
+        const resize = { event: 'tauri://resize', id: 4, payload: { width: 800, height: 600 } };
+        callbacks[3]?.(resize);
         await tick();
         fullscreen = false;
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         fullscreen = 'reject';
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         let answerFirst: (on: boolean) => void = () => undefined;
         fullscreen = new Promise<boolean>((r) => {
           answerFirst = r;
         });
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         fullscreen = true;
-        callbacks[2]?.(resize);
+        callbacks[3]?.(resize);
         await tick();
         answerFirst(false);
         await tick();
@@ -368,8 +452,8 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       } finally {
         delete w.__TAURI_INTERNALS__;
       }
-      return { log, speechModelsResult };
-    }, [CALLS, SNAPSHOT, SPEECH_MODELS_INFO] as const);
+      return { log, speechModelsResult, updaterResults };
+    }, [CALLS, SNAPSHOT, SPEECH_MODELS_INFO, UPDATER_FIXTURES] as const);
 
     const commandCalls = sent.filter((c) => !c.command.startsWith('plugin:') && !['version', 'received', 'picked', 'foldered', 'fullscreen'].includes(c.command));
     expect(commandCalls.map((c) => c.command)).toEqual(CALLS.map((c) => c.command));
@@ -382,6 +466,12 @@ test.describe('bridge.ts against the Rust command signatures', () => {
       expect(args, `${call.command}: argument values`).toEqual(call.sent);
     }
     expect(speechModelsResult).toEqual(SPEECH_MODELS_INFO);
+    expect(updaterResults).toEqual([
+      UPDATER_FIXTURES.idle,
+      UPDATER_FIXTURES.available,
+      UPDATER_FIXTURES.downloading,
+      UPDATER_FIXTURES.readyToRestart,
+    ]);
 
     // Nothing in Rust is left without a bridge function.
     expect([...rust.keys()].sort()).toEqual([...new Set(CALLS.map((c) => c.command))].sort());
@@ -390,7 +480,12 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     const listened = sent
       .filter((c) => c.command === 'plugin:event|listen')
       .map((c) => (c.args as { event: string }).event);
-    expect(listened).toEqual([constant(src, 'DICTATION_EVENT'), constant(src, 'LEVEL_EVENT'), 'tauri://resize']);
+    expect(listened).toEqual([
+      constant(src, 'DICTATION_EVENT'),
+      constant(src, 'LEVEL_EVENT'),
+      constant(src, 'UPDATER_EVENT'),
+      'tauri://resize',
+    ]);
 
     // Full screen is read through Tauri's window API, re-read on each resize; the latest answer wins and a failed read delivers nothing.
     expect(sent.find((c) => c.command === 'fullscreen')?.args).toEqual({ read: true, resized: [true, false, true] });
@@ -398,7 +493,9 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     expect(reads).toHaveLength(6);
     for (const r of reads) expect(r.args).toEqual({ label: 'main' });
 
-    expect(sent.find((c) => c.command === 'received')?.args).toEqual({ received: [SNAPSHOT, 0.5] });
+    expect(sent.find((c) => c.command === 'received')?.args).toEqual({
+      received: [SNAPSHOT, 0.5, UPDATER_FIXTURES.available],
+    });
 
     // The vocabulary file's open panel goes through the dialog plugin, a file or null back.
     const panels = sent.filter((c) => c.command === 'plugin:dialog|open');
@@ -447,5 +544,35 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     });
     expect(outcome.ordinaryLearned).toEqual([]);
     expect(outcome.intentionalLearned).toEqual(['Dictation']);
+  });
+
+  test('the browser mock routes updaterState, updaterAct and onUpdaterChanged through bridge.ts', async ({ page }) => {
+    await open(page, { updater: 'stable' });
+    await expect(page.locator('html')).toHaveAttribute('data-bridge', 'mock');
+    const result = await page.evaluate(async () => {
+      const url = '/src/lib/bridge.ts';
+      const bridge = (await import(/* @vite-ignore */ url)) as {
+        updaterState: () => Promise<{ status: { status: string }; offer: unknown }>;
+        updaterAct: (action: string) => Promise<{ status: { status: string }; offer: unknown }>;
+        onUpdaterChanged: (cb: (snap: { status: { status: string }; offer: unknown }) => void) => Promise<() => void>;
+      };
+      const seen: string[] = [];
+      const unlisten = await bridge.onUpdaterChanged((snap) => seen.push(snap.status.status));
+      const initial = await bridge.updaterState();
+      const checking = await bridge.updaterAct('check');
+      await new Promise((r) => setTimeout(r, 10));
+      const settled = await bridge.updaterState();
+      unlisten();
+      return {
+        initialStatus: initial.status.status,
+        checkingStatus: checking.status.status,
+        settledStatus: settled.status.status,
+        seen,
+      };
+    });
+    expect(result.initialStatus).toBe('idle');
+    expect(result.checkingStatus).toBe('checking');
+    expect(result.settledStatus).toBe('upToDate');
+    expect(result.seen).toEqual(['checking', 'upToDate']);
   });
 });

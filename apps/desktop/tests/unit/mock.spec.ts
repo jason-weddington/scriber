@@ -54,10 +54,13 @@ import {
   rememberTerms,
   syntheticLevel,
   title,
+  UPDATER_AUTO_CHECK_INTERVAL_SECS,
+  UPDATER_INITIAL_RETRY_SECS,
   wordList,
 } from '../../src/lib/mock';
 import type {
   Action,
+  OfferedUpdate,
   Phase,
   Settings,
   SettingsInput,
@@ -67,6 +70,8 @@ import type {
   UpdateConfig,
   UpdateErrorKind,
   UpdateStatus,
+  UpdaterAction,
+  UpdaterSnapshot,
 } from '../../src/lib/types';
 
 // The mock must answer the way scriber-core does (docs/design.md), or the UI
@@ -1718,4 +1723,196 @@ test('speechModels matches the canonical speechModelsInfo fixture, filters verif
   await expect(retrying.settingsSet({ ...(await retrying.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3' })).rejects.toThrow(MODEL_BUSY);
   await expect(retrying.act('downloadModel', '')).rejects.toThrow(MODEL_BUSY);
   retrying.handle.setSpeechBusy(false);
+});
+
+test('updater snapshot and action fixtures match the shared TypeScript and mock contracts', async () => {
+  const ACTIONS: readonly UpdaterAction[] = ['check', 'download', 'install'];
+  expect(shapes.updaterActions).toEqual(ACTIONS);
+
+  for (const [key, expectedStatus, expectOffer] of [
+    ['updaterSnapshotUnconfigured', 'unconfigured', false],
+    ['updaterSnapshotIdle', 'idle', false],
+    ['updaterSnapshotAvailable', 'available', true],
+    ['updaterSnapshotAvailableNoNotes', 'available', true],
+    ['updaterSnapshotDownloading', 'downloading', true],
+    ['updaterSnapshotReadyToRestart', 'readyToRestart', true],
+    ['updaterSnapshotErrorRelaunch', 'error', true],
+  ] as const) {
+    const raw = shapes[key] as unknown as UpdaterSnapshot;
+    expect(Object.keys(raw).sort(), `${key} keys`).toEqual(['offer', 'status']);
+    expect(raw.status.status, `${key}.status`).toBe(expectedStatus);
+    if (expectOffer) {
+      expect(raw.offer, `${key}.offer non-null`).not.toBeNull();
+      expect(Object.keys(raw.offer ?? {}).sort(), `${key}.offer keys`).toEqual(['build', 'releaseNotes', 'version']);
+    } else {
+      expect(raw.offer, `${key}.offer null`).toBeNull();
+    }
+  }
+
+  // Default mock matches updaterSnapshotUnconfigured; ?updater=stable matches updaterSnapshotIdle.
+  expect(await new Mock('').updaterState()).toEqual(shapes.updaterSnapshotUnconfigured);
+  expect(await new Mock('?updater=stable').updaterState()).toEqual(shapes.updaterSnapshotIdle);
+
+  // Drive mock through Available, Downloading, ReadyToRestart, and Error(Relaunch) matching shared fixtures verbatim.
+  const stableOffer: OfferedUpdate = {
+    version: '0.21.1',
+    build: '31',
+    releaseNotes: 'Fixes microphone fallback after sleep.',
+  };
+  const mock = new Mock('?updater=stable');
+  mock.handle.updaterSetNow(1_776_000_000);
+  mock.handle.updaterSetCheckOutcome({ kind: 'available', offer: stableOffer });
+  mock.handle.updaterSetDownloadOutcome({ kind: 'ready', bytesTotal: 52_428_800, chunks: [12_582_912] });
+  mock.handle.updaterSetInstallOutcome({ kind: 'error', phase: 'relaunch' });
+
+  await mock.updaterAct('check');
+  await settled();
+  expect(await mock.updaterState()).toEqual(shapes.updaterSnapshotAvailable);
+
+  mock.handle.hold('updater_verify');
+  await mock.updaterAct('download');
+  await settled();
+  // Hold at verifying; check downloading progress via listener.
+  const dlEvents: UpdaterSnapshot[] = [];
+  const unsub = mock.onUpdaterChanged((snap) => dlEvents.push(snap));
+  mock.handle.release('updater_verify');
+  await settled();
+  expect(await mock.updaterState()).toEqual(shapes.updaterSnapshotReadyToRestart);
+  expect(dlEvents.at(-1)).toEqual(shapes.updaterSnapshotReadyToRestart);
+
+  // Retained offer survives unsubscribe and fresh updaterState() read.
+  unsub();
+  await mock.updaterAct('install');
+  await settled();
+  expect(await mock.updaterState()).toEqual(shapes.updaterSnapshotErrorRelaunch);
+  expect(dlEvents).toHaveLength(1);
+});
+
+test('mock updater enforces action matrix, due triggers, saved opt-in sync, blockers, retry identity and change-only events', async () => {
+  const mock = new Mock('?updater=stable');
+  mock.handle.updaterSetNow(10_000);
+  const seen: UpdaterSnapshot[] = [];
+  const unsub = mock.onUpdaterChanged((snap) => seen.push(snap));
+
+  // Idle: download and install are no-ops emitting zero events.
+  expect((await mock.updaterAct('download')).status.status).toBe('idle');
+  expect((await mock.updaterAct('install')).status.status).toBe('idle');
+  expect(seen).toEqual([]);
+
+  // Triggers while autoCheckUpdates=false are deferred with zero events/effects.
+  expect(mock.handle.updaterTrigger('launch', 10_000).status.status).toBe('idle');
+  expect(mock.handle.updaterTrigger('wake', 10_000).status.status).toBe('idle');
+  expect(mock.handle.updaterTrigger('foreground', 10_000).status.status).toBe('idle');
+  expect(mock.handle.updaterTrigger('timer', 10_000).status.status).toBe('idle');
+  expect(seen).toEqual([]);
+  expect(mock.handle.updaterEffects).toEqual([]);
+
+  // Failed settingsSet does NOT enable updater opt-in.
+  mock.handle.setFail('settings_set');
+  await expect(mock.settingsSet({ ...(await mock.settingsGet()), autoCheckUpdates: true })).rejects.toThrow('Mock failure: settings_set');
+  mock.handle.setFail(null);
+  expect(mock.handle.updaterTrigger('wake', 10_000).status.status).toBe('idle');
+
+  // Committed settingsSet(autoCheckUpdates=true) triggers due check immediately; concurrent triggers coalesce.
+  mock.handle.hold('updater_check');
+  mock.handle.updaterSetCheckOutcome({ kind: 'error', localNetworkHintEligible: true });
+  await mock.settingsSet({ ...(await mock.settingsGet()), autoCheckUpdates: true });
+  expect((await mock.updaterState()).status.status).toBe('checking');
+  expect(seen.map((s) => s.status.status)).toEqual(['checking']);
+  // Coalesced Check and due triggers emit ZERO duplicate events or check effects!
+  await mock.updaterAct('check');
+  mock.handle.updaterTrigger('wake', 10_000);
+  mock.handle.updaterTrigger('foreground', 10_000);
+  expect(seen.map((s) => s.status.status)).toEqual(['checking']);
+  expect(mock.handle.updaterEffects.filter((e) => e.startsWith('check:'))).toHaveLength(1);
+
+  // Release failed check -> Error(Check) with private hint and 300s retry backoff.
+  mock.handle.release('updater_check');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'error', kind: 'check', localNetworkHintEligible: true, lastSuccessfulCheck: null },
+    offer: null,
+  });
+  // Before retry deadline -> deferred; at retry deadline -> runs check.
+  expect(mock.handle.updaterTrigger('wake', 10_000 + UPDATER_INITIAL_RETRY_SECS - 1).status.status).toBe('error');
+  mock.handle.updaterSetCheckOutcome({ kind: 'upToDate' });
+  mock.handle.updaterTrigger('wake', 10_000 + UPDATER_INITIAL_RETRY_SECS);
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'upToDate', lastSuccessfulCheck: 10_000 + UPDATER_INITIAL_RETRY_SECS },
+    offer: null,
+  });
+  // Before 24h daily deadline -> deferred.
+  const okAt = 10_000 + UPDATER_INITIAL_RETRY_SECS;
+  expect(mock.handle.updaterTrigger('foreground', okAt + UPDATER_AUTO_CHECK_INTERVAL_SECS - 1).status.status).toBe('upToDate');
+
+  // Malformed offered build fails closed as Error(Check) and preserves prior lastSuccessfulCheck.
+  mock.handle.updaterSetNow(okAt + 60);
+  mock.handle.updaterSetCheckOutcome({ kind: 'available', offer: { version: '0.21.1', build: '0', releaseNotes: null } });
+  await mock.updaterAct('check');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'error', kind: 'check', localNetworkHintEligible: false, lastSuccessfulCheck: okAt },
+    offer: null,
+  });
+
+  // Offer 0.21.1 b31 -> download error -> retry with SAME identity downloads; retry with CHANGED identity stops at Available!
+  const offer31: OfferedUpdate = { version: '0.21.1', build: '31', releaseNotes: 'Notes 31.' };
+  const offer32: OfferedUpdate = { version: '0.21.2', build: '32', releaseNotes: 'Notes 32.' };
+  mock.handle.updaterSetCheckOutcome({ kind: 'available', offer: offer31 });
+  mock.handle.updaterSetDownloadOutcome({ kind: 'error', phase: 'download' });
+  await mock.updaterAct('check');
+  await settled();
+  await mock.updaterAct('download');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'error', kind: 'download', localNetworkHintEligible: false },
+    offer: offer31,
+  });
+
+  // Same identity retry succeeds to ReadyToRestart.
+  mock.handle.updaterSetDownloadOutcome({ kind: 'ready', bytesTotal: null, chunks: [2048] });
+  await mock.updaterAct('download');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'readyToRestart' },
+    offer: offer31,
+  });
+
+  // Active recording + extra blocker blocks install in canonical order; clearing allows install.
+  await mock.act('new', '');
+  await mock.act('record', '');
+  mock.handle.updaterSetExtraBlockers(['flushFailed', 'libraryAudioEncode']);
+  const blocked = await mock.updaterAct('install');
+  expect(blocked).toMatchObject({
+    status: {
+      status: 'blocked',
+      blockers: ['activeRecording', 'libraryAudioEncode', 'flushFailed'],
+    },
+    offer: offer31,
+  });
+  // Unchanging no-op action while blocked (download) emits zero events.
+  const countBeforeNoop = seen.length;
+  await mock.updaterAct('download');
+  expect(seen.length).toBe(countBeforeNoop);
+
+  // Clear blockers, trigger swap error, then retry Install when feed moved to offer32 -> stops at Available(offer32)!
+  await mock.act('discard', '');
+  mock.handle.updaterSetExtraBlockers([]);
+  mock.handle.updaterSetInstallOutcome({ kind: 'error', phase: 'swap' });
+  await mock.updaterAct('install');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'error', kind: 'swap', localNetworkHintEligible: false },
+    offer: offer31,
+  });
+  mock.handle.updaterSetCheckOutcome({ kind: 'available', offer: offer32 });
+  await mock.updaterAct('install');
+  await settled();
+  expect(await mock.updaterState()).toMatchObject({
+    status: { status: 'available', version: '0.21.2', build: '32', releaseNotes: 'Notes 32.' },
+    offer: offer32,
+  });
+
+  unsub();
 });

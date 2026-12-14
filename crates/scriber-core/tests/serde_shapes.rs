@@ -17,8 +17,8 @@ mod tests {
     };
     use scriber_core::speech::{SpeechModel, SpeechModelsInfo};
     use scriber_core::updater::{
-        MAX_SAFE_JS_INTEGER, UpdateBlocker, UpdateChannel, UpdateConfig, UpdateErrorKind,
-        UpdateStatus,
+        MAX_SAFE_JS_INTEGER, OfferedUpdate, UpdateBlocker, UpdateChannel, UpdateConfig,
+        UpdateErrorKind, UpdateStatus, UpdaterAction, UpdaterSnapshot,
     };
 
     const FIXTURE: &str = include_str!("fixtures/bridge-shapes.json");
@@ -1153,6 +1153,247 @@ mod tests {
             assert!(
                 serde_json::from_value::<UpdateConfig>(bad_cfg_build).is_err(),
                 "updateConfig.installedBuild refuses {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn updater_snapshot_and_action_fixtures_round_trip() {
+        let stable_offer = OfferedUpdate {
+            version: "0.21.1".to_string(),
+            build: "31".to_string(),
+            release_notes: Some("Fixes microphone fallback after sleep.".to_string()),
+        };
+        let preview_offer = OfferedUpdate {
+            version: "0.22.0-preview.2".to_string(),
+            build: "81".to_string(),
+            release_notes: None,
+        };
+
+        round_trip(
+            "updaterSnapshotUnconfigured",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Unconfigured,
+                offer: None,
+            },
+        );
+        round_trip(
+            "updaterSnapshotIdle",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Idle {
+                    config: stable_config(),
+                    last_successful_check: None,
+                },
+                offer: None,
+            },
+        );
+        round_trip(
+            "updaterSnapshotAvailable",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Available {
+                    config: stable_config(),
+                    last_successful_check: Some(1_776_000_000),
+                    version: stable_offer.version.clone(),
+                    build: stable_offer.build.clone(),
+                    release_notes: stable_offer.release_notes.clone(),
+                },
+                offer: Some(stable_offer.clone()),
+            },
+        );
+        round_trip(
+            "updaterSnapshotAvailableNoNotes",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Available {
+                    config: preview_config(),
+                    last_successful_check: Some(1_776_000_000),
+                    version: preview_offer.version.clone(),
+                    build: preview_offer.build.clone(),
+                    release_notes: None,
+                },
+                offer: Some(preview_offer),
+            },
+        );
+        round_trip(
+            "updaterSnapshotDownloading",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Downloading {
+                    config: stable_config(),
+                    last_successful_check: Some(1_776_000_000),
+                    bytes_downloaded: 12_582_912,
+                    bytes_total: Some(52_428_800),
+                },
+                offer: Some(stable_offer.clone()),
+            },
+        );
+        round_trip(
+            "updaterSnapshotReadyToRestart",
+            &UpdaterSnapshot {
+                status: UpdateStatus::ReadyToRestart {
+                    config: stable_config(),
+                    last_successful_check: Some(1_776_000_000),
+                },
+                offer: Some(stable_offer.clone()),
+            },
+        );
+        round_trip(
+            "updaterSnapshotErrorRelaunch",
+            &UpdaterSnapshot {
+                status: UpdateStatus::Error {
+                    config: stable_config(),
+                    last_successful_check: Some(1_776_000_000),
+                    kind: UpdateErrorKind::Relaunch,
+                    local_network_hint_eligible: false,
+                },
+                offer: Some(stable_offer),
+            },
+        );
+        round_trip(
+            "updaterActions",
+            &vec![
+                UpdaterAction::Check,
+                UpdaterAction::Download,
+                UpdaterAction::Install,
+            ],
+        );
+    }
+
+    #[test]
+    fn updater_action_wire_strings_and_rejections() {
+        for (action, wire) in [
+            (UpdaterAction::Check, "check"),
+            (UpdaterAction::Download, "download"),
+            (UpdaterAction::Install, "install"),
+        ] {
+            assert_eq!(serde_json::to_value(action).unwrap(), json!(wire), "{wire}");
+            assert_eq!(
+                serde_json::from_value::<UpdaterAction>(json!(wire)).unwrap(),
+                action,
+                "{wire} reads back"
+            );
+        }
+        for bad in [
+            json!("Check"),
+            json!("checkNow"),
+            json!("restart"),
+            json!("cancel"),
+            json!(""),
+            json!(null),
+            json!(1),
+            json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<UpdaterAction>(bad.clone()).is_err(),
+                "UpdaterAction refuses {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn updater_snapshot_strict_rejections() {
+        // Required explicit nulls and unknown/missing fields on UpdaterSnapshot.
+        for key in ["updaterSnapshotUnconfigured", "updaterSnapshotAvailable"] {
+            let (extra, no_status) = altered(key, "status");
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(extra).is_err(),
+                "{key} refuses unknown envelope field"
+            );
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(no_status).is_err(),
+                "{key} refuses missing status"
+            );
+            let (_, no_offer) = altered(key, "offer");
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(no_offer).is_err(),
+                "{key} refuses omitted offer (explicit null required)"
+            );
+        }
+
+        // Required explicit null releaseNotes and unknown/missing fields on OfferedUpdate.
+        for key in [
+            "updaterSnapshotAvailable",
+            "updaterSnapshotAvailableNoNotes",
+        ] {
+            for drop in ["version", "build", "releaseNotes"] {
+                let mut missing = fixture(key);
+                let _: Option<Value> = missing
+                    .get_mut("offer")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(drop);
+                assert!(
+                    serde_json::from_value::<UpdaterSnapshot>(missing).is_err(),
+                    "{key}.offer refuses missing {drop}"
+                );
+            }
+            let mut extra = fixture(key);
+            let _: Option<Value> = extra
+                .get_mut("offer")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("extra".to_string(), json!(1));
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(extra).is_err(),
+                "{key}.offer refuses unknown field"
+            );
+        }
+
+        // Nested invalid build values inside offer.
+        for bad in [
+            json!(31),
+            json!(""),
+            json!("0"),
+            json!("01"),
+            json!("31a"),
+            json!(null),
+        ] {
+            let mut bad_offer = fixture("updaterSnapshotAvailable");
+            let _: Option<Value> = bad_offer
+                .get_mut("offer")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("build".to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(bad_offer).is_err(),
+                "offer.build refuses {bad}"
+            );
+        }
+
+        // Wrong wire types for envelope and offer fields.
+        for (field, bad) in [
+            ("status", json!("idle")),
+            ("status", json!(null)),
+            ("offer", json!("0.21.1")),
+            ("offer", json!([])),
+        ] {
+            let mut bad_env = fixture("updaterSnapshotAvailable");
+            let _: Option<Value> = bad_env
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(bad_env).is_err(),
+                "UpdaterSnapshot.{field} refuses {bad}"
+            );
+        }
+        for (field, bad) in [
+            ("version", json!(21)),
+            ("version", json!(null)),
+            ("releaseNotes", json!(42)),
+            ("releaseNotes", json!([])),
+        ] {
+            let mut bad_offer = fixture("updaterSnapshotAvailable");
+            let _: Option<Value> = bad_offer
+                .get_mut("offer")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), bad.clone());
+            assert!(
+                serde_json::from_value::<UpdaterSnapshot>(bad_offer).is_err(),
+                "OfferedUpdate.{field} refuses {bad}"
             );
         }
     }

@@ -78,6 +78,8 @@ step mac-updates-test scripts/test-mac-updates.sh
 # `deny.toml`'s `all-features = true`.
 step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 step clippy-app in_app cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+step no-allow-updater bash -c 'if hits=$(grep -rnE --include="*.rs" "#!?\\[allow\\(" apps/desktop/scriber-updater); then echo "use #[expect(lint, reason = \"...\")], not #[allow]:"$'\''\n'\''"$hits" >&2; exit 1; fi'
+step tests-updater in_app cargo test -p scriber-updater --locked
 # One instrumented build serves every Rust test step below, so the core is
 # compiled once, not once per step.
 step tests cargo llvm-cov nextest --workspace --locked --no-report

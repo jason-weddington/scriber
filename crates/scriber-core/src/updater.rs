@@ -66,6 +66,14 @@ where
     }
 }
 
+fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
 /// Release channel embedded into a configured Mac app build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,14 +288,46 @@ pub fn evaluate_blockers(facts: &InstallFacts) -> Vec<UpdateBlocker> {
 }
 
 /// Metadata for a newer compatible release offered by an update check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateOffer {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OfferedUpdate {
     /// Offered display version string.
     pub version: String,
     /// Offered positive decimal build string.
+    #[serde(deserialize_with = "deserialize_positive_decimal_build")]
     pub build: String,
-    /// Optional plain-text release notes.
+    /// Optional plain-text release notes (`null` on the wire when absent).
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub release_notes: Option<String>,
+}
+
+/// Alias preserving the [`UpdatePolicy::record_available`] offer parameter type.
+pub type UpdateOffer = OfferedUpdate;
+
+/// Bridge snapshot pairing the tagged [`UpdateStatus`] with retained
+/// [`OfferedUpdate`] metadata so version, build, and plain release notes stay
+/// available across download, verification, ready, blocked, installing, and
+/// post-offer error states even when Settings is closed and reopened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdaterSnapshot {
+    /// Current tagged updater status.
+    pub status: UpdateStatus,
+    /// Retained metadata for the offered release, or `null` when no offer applies.
+    #[serde(deserialize_with = "deserialize_required_option")]
+    pub offer: Option<OfferedUpdate>,
+}
+
+/// Explicit user actions accepted by `updater_act`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdaterAction {
+    /// Manually check the update feed (`Check for updates now`).
+    Check,
+    /// Download and verify the offered release (`Update now`).
+    Download,
+    /// Run the safe-to-quit gate and install the verified release (`Restart and update`).
+    Install,
 }
 
 /// Tagged updater status crossing the bridge (`status` discriminator).

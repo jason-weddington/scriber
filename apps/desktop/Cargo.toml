@@ -8,4 +8,4 @@
 # gets its own fmt, clippy and deny steps in scripts/gate.sh.
 [workspace]
 resolver = "3"
-members = ["src-tauri"]
+members = ["scriber-updater", "src-tauri"]

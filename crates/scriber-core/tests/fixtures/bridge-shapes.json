@@ -414,5 +414,114 @@
     "kind": "relaunch",
     "localNetworkHintEligible": false
   },
+  "updaterSnapshotUnconfigured": {
+    "status": {
+      "status": "unconfigured"
+    },
+    "offer": null
+  },
+  "updaterSnapshotIdle": {
+    "status": {
+      "status": "idle",
+      "config": {
+        "channel": "stable",
+        "installedVersion": "0.21.0",
+        "installedBuild": "30"
+      },
+      "lastSuccessfulCheck": null
+    },
+    "offer": null
+  },
+  "updaterSnapshotAvailable": {
+    "status": {
+      "status": "available",
+      "config": {
+        "channel": "stable",
+        "installedVersion": "0.21.0",
+        "installedBuild": "30"
+      },
+      "lastSuccessfulCheck": 1776000000,
+      "version": "0.21.1",
+      "build": "31",
+      "releaseNotes": "Fixes microphone fallback after sleep."
+    },
+    "offer": {
+      "version": "0.21.1",
+      "build": "31",
+      "releaseNotes": "Fixes microphone fallback after sleep."
+    }
+  },
+  "updaterSnapshotAvailableNoNotes": {
+    "status": {
+      "status": "available",
+      "config": {
+        "channel": "preview",
+        "installedVersion": "0.22.0-preview.1",
+        "installedBuild": "80"
+      },
+      "lastSuccessfulCheck": 1776000000,
+      "version": "0.22.0-preview.2",
+      "build": "81",
+      "releaseNotes": null
+    },
+    "offer": {
+      "version": "0.22.0-preview.2",
+      "build": "81",
+      "releaseNotes": null
+    }
+  },
+  "updaterSnapshotDownloading": {
+    "status": {
+      "status": "downloading",
+      "config": {
+        "channel": "stable",
+        "installedVersion": "0.21.0",
+        "installedBuild": "30"
+      },
+      "lastSuccessfulCheck": 1776000000,
+      "bytesDownloaded": 12582912,
+      "bytesTotal": 52428800
+    },
+    "offer": {
+      "version": "0.21.1",
+      "build": "31",
+      "releaseNotes": "Fixes microphone fallback after sleep."
+    }
+  },
+  "updaterSnapshotReadyToRestart": {
+    "status": {
+      "status": "readyToRestart",
+      "config": {
+        "channel": "stable",
+        "installedVersion": "0.21.0",
+        "installedBuild": "30"
+      },
+      "lastSuccessfulCheck": 1776000000
+    },
+    "offer": {
+      "version": "0.21.1",
+      "build": "31",
+      "releaseNotes": "Fixes microphone fallback after sleep."
+    }
+  },
+  "updaterSnapshotErrorRelaunch": {
+    "status": {
+      "status": "error",
+      "config": {
+        "channel": "stable",
+        "installedVersion": "0.21.0",
+        "installedBuild": "30"
+      },
+      "lastSuccessfulCheck": 1776000000,
+      "kind": "relaunch",
+      "localNetworkHintEligible": false
+    },
+    "offer": {
+      "version": "0.21.1",
+      "build": "31",
+      "releaseNotes": "Fixes microphone fallback after sleep."
+    }
+  },
+  "updaterActions": ["check", "download", "install"],
   "level": 0.5
 }

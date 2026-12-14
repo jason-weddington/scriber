@@ -212,3 +212,19 @@ export type UpdateStatus =
       kind: UpdateErrorKind;
       localNetworkHintEligible: boolean;
     });
+
+/** Metadata for a newer compatible release offered by an update check. */
+export interface OfferedUpdate {
+  version: string;
+  build: string;
+  releaseNotes: string | null;
+}
+
+/** Bridge envelope pairing tagged `UpdateStatus` with retained offer metadata. */
+export interface UpdaterSnapshot {
+  status: UpdateStatus;
+  offer: OfferedUpdate | null;
+}
+
+/** Explicit user actions sent over `updater_act`. */
+export type UpdaterAction = 'check' | 'download' | 'install';

@@ -3461,6 +3461,7 @@ version = "0.20.0"
 dependencies = [
  "scriber-core",
  "scriber-engine",
+ "scriber-updater",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -3493,6 +3494,15 @@ dependencies = [
  "thiserror 2.0.21",
  "transcribe-cpp",
  "ureq",
+]
+
+[[package]]
+name = "scriber-updater"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "scriber-core",
+ "scriber-engine",
 ]
 
 [[package]]

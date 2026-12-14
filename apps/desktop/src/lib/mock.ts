@@ -97,6 +97,7 @@ import type {
   Download,
   InputDevices,
   LibraryEntry,
+  OfferedUpdate,
   Phase,
   Settings,
   SettingsInput,
@@ -104,7 +105,60 @@ import type {
   SpeechModelId,
   SpeechModelSpec,
   SpeechModelsInfo,
+  UpdateBlocker,
+  UpdateConfig,
+  UpdateStatus,
+  UpdaterAction,
+  UpdaterSnapshot,
 } from './types';
+
+/** Core updater scheduling constants (crates/scriber-core/src/updater.rs). */
+export const UPDATER_AUTO_CHECK_INTERVAL_SECS = 86_400;
+export const UPDATER_INITIAL_RETRY_SECS = 300;
+export const UPDATER_MAX_RETRY_SECS = 3_600;
+
+/** Canonical UpdateBlocker order (crates/scriber-core/src/updater.rs). */
+const BLOCKER_ORDER: readonly UpdateBlocker[] = [
+  'activeRecording',
+  'pausedSession',
+  'transcription',
+  'speechModelDownload',
+  'libraryAudioEncode',
+  'libraryTitleSummary',
+  'speechModelLifecycle',
+  'flushFailed',
+];
+
+export type MockUpdaterTrigger = 'timer' | 'launch' | 'wake' | 'foreground';
+
+export type MockUpdaterCheckOutcome =
+  | { kind: 'upToDate' }
+  | { kind: 'available'; offer: OfferedUpdate }
+  | { kind: 'error'; localNetworkHintEligible: boolean };
+
+export type MockUpdaterDownloadOutcome =
+  | { kind: 'ready'; bytesTotal: number | null; chunks?: readonly number[] }
+  | { kind: 'error'; phase: 'download' | 'verify' };
+
+export type MockUpdaterInstallOutcome =
+  | { kind: 'installing' }
+  | { kind: 'authCancelled'; canRetryImmediately?: boolean }
+  | { kind: 'error'; phase: 'swap' | 'relaunch' };
+
+function isPositiveDecimalBuild(value: string): boolean {
+  return /^[1-9][0-9]*$/.test(value);
+}
+
+function comparePositiveDecimalBuilds(a: string, b: string): number {
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function updaterRetryDelaySecs(failures: number): number {
+  if (failures <= 0) return 0;
+  const exp = Math.min(failures - 1, 10);
+  return Math.min(UPDATER_INITIAL_RETRY_SECS * 2 ** exp, UPDATER_MAX_RETRY_SECS);
+}
 
 /** The catalog speech model IDs recognized by the core. */
 const SPEECH_MODELS: readonly SpeechModelId[] = ['parakeet-tdt-0.6b-v3', 'qwen3-asr-1.7b', 'whisper-large-v3-turbo'];
@@ -697,6 +751,22 @@ export interface MockHandle {
   setFullscreen(on: boolean): void;
   /** The fake microphone closes the running part at a silence. */
   split(): void;
+  /** Configures or clears embedded Mac updater metadata on the mock. */
+  updaterConfigure(config: UpdateConfig | null): void;
+  /** Sets the mock updater's deterministic Unix timestamp (whole seconds). */
+  updaterSetNow(nowSecs: number): void;
+  /** Sets the next feed check outcome. */
+  updaterSetCheckOutcome(outcome: MockUpdaterCheckOutcome): void;
+  /** Sets the next download/verify outcome. */
+  updaterSetDownloadOutcome(outcome: MockUpdaterDownloadOutcome): void;
+  /** Sets the next install handoff outcome. */
+  updaterSetInstallOutcome(outcome: MockUpdaterInstallOutcome): void;
+  /** Sets synthetic non-session blockers (e.g. libraryAudioEncode, libraryTitleSummary, flushFailed). */
+  updaterSetExtraBlockers(blockers: readonly UpdateBlocker[]): void;
+  /** Fires a native automatic check trigger (`timer`, `launch`, `wake`, `foreground`). */
+  updaterTrigger(trigger: MockUpdaterTrigger, nowSecs?: number): UpdaterSnapshot;
+  /** Ordered log of mock updater effects (checks, downloads, installs). */
+  readonly updaterEffects: string[];
 }
 
 declare global {
@@ -779,6 +849,26 @@ export class Mock {
   private levelCount = 0;
   private readonly lexicon: Lexicon | undefined;
 
+  // Deterministic Mac updater state.
+  private updaterConfig: UpdateConfig | null = null;
+  private updaterStatus: UpdateStatus = { status: 'unconfigured' };
+  private updaterOffer: OfferedUpdate | null = null;
+  private updaterLastEmittedJson = JSON.stringify({ status: { status: 'unconfigured' }, offer: null });
+  private readonly updaterListeners = new Set<(snapshot: UpdaterSnapshot) => void>();
+  private updaterNowSecs = 1_776_000_000;
+  private updaterLastSuccessfulCheck: number | null = null;
+  private updaterNextAutoCheckAt: number | null = null;
+  private updaterConsecutiveFailures = 0;
+  private updaterCheckInFlight = false;
+  private updaterHasLiveInstallToken = false;
+  private updaterSessionSeq = 0;
+  private updaterPendingRetry: { mode: 'download' | 'install' | 'installAfterDownload'; version: string; build: string } | null = null;
+  private updaterCheckOutcome: MockUpdaterCheckOutcome = { kind: 'upToDate' };
+  private updaterDownloadOutcome: MockUpdaterDownloadOutcome = { kind: 'ready', bytesTotal: 52_428_800, chunks: [12_582_912, 52_428_800] };
+  private updaterInstallOutcome: MockUpdaterInstallOutcome = { kind: 'installing' };
+  private updaterExtraBlockers: UpdateBlocker[] = [];
+  private readonly updaterEffectsLog: string[] = [];
+
   constructor(search: string, lexicon?: string | Lexicon) {
     this.lexicon = typeof lexicon === 'string' ? wordList(lexicon) : lexicon;
     const params = new URLSearchParams(search);
@@ -845,6 +935,12 @@ export class Mock {
     }
     // The core's launch: a missing model starts downloading at once.
     if (!this.isEffectiveInstalled()) void this.download();
+    const updaterChannel = params.get('updater');
+    if (updaterChannel === 'stable') {
+      this.updaterConfigureInternal({ channel: 'stable', installedVersion: '0.21.0', installedBuild: '30' });
+    } else if (updaterChannel === 'preview') {
+      this.updaterConfigureInternal({ channel: 'preview', installedVersion: '0.22.0-preview.1', installedBuild: '80' });
+    }
   }
 
   get handle(): MockHandle {
@@ -901,6 +997,30 @@ export class Mock {
       split: () => {
         this.split();
       },
+      updaterConfigure: (config) => {
+        this.updaterConfigureInternal(config);
+      },
+      updaterSetNow: (nowSecs) => {
+        this.updaterNowSecs = nowSecs;
+      },
+      updaterSetCheckOutcome: (outcome) => {
+        this.updaterCheckOutcome = outcome;
+      },
+      updaterSetDownloadOutcome: (outcome) => {
+        this.updaterDownloadOutcome = outcome;
+      },
+      updaterSetInstallOutcome: (outcome) => {
+        this.updaterInstallOutcome = outcome;
+      },
+      updaterSetExtraBlockers: (blockers) => {
+        this.updaterExtraBlockers = [...blockers];
+      },
+      updaterTrigger: (trigger, nowSecs) => {
+        if (nowSecs !== undefined) this.updaterNowSecs = nowSecs;
+        this.runUpdaterTrigger(trigger);
+        return this.cloneUpdaterSnapshot();
+      },
+      updaterEffects: this.updaterEffectsLog,
     };
   }
 
@@ -1098,6 +1218,7 @@ export class Mock {
       this.revision += 1;
       this.announce();
     }
+    this.reconcileUpdaterOptIn(answered.autoCheckUpdates);
     return answered;
   }
 
@@ -1187,6 +1308,337 @@ export class Mock {
   onLevel(cb: (level: number) => void): () => void {
     this.levelListeners.add(cb);
     return () => this.levelListeners.delete(cb);
+  }
+
+  async updaterState(): Promise<UpdaterSnapshot> {
+    await this.gate('updater_state');
+    this.check('updater_state');
+    return this.cloneUpdaterSnapshot();
+  }
+
+  async updaterAct(action: UpdaterAction): Promise<UpdaterSnapshot> {
+    await this.gate('updater_act');
+    this.check('updater_act');
+    if (this.updaterConfig === null) return this.cloneUpdaterSnapshot();
+    const st = this.updaterStatus.status;
+    if (action === 'check') {
+      if (st === 'idle' || st === 'upToDate' || st === 'available' || st === 'error') {
+        this.updaterPendingRetry = null;
+        this.updaterOffer = null;
+        this.updaterHasLiveInstallToken = false;
+        this.startUpdaterCheck('manual');
+      }
+      return this.cloneUpdaterSnapshot();
+    }
+    if (action === 'download') {
+      if (st === 'available' && this.updaterOffer !== null) {
+        this.updaterPendingRetry = null;
+        this.startUpdaterDownload();
+      } else if (st === 'error' && (this.updaterStatus.kind === 'download' || this.updaterStatus.kind === 'verify') && this.updaterOffer !== null) {
+        this.updaterPendingRetry = { mode: 'download', version: this.updaterOffer.version, build: this.updaterOffer.build };
+        this.startUpdaterCheck('manual');
+      }
+      return this.cloneUpdaterSnapshot();
+    }
+    if (st === 'readyToRestart' || st === 'blocked' || (st === 'error' && this.updaterStatus.kind === 'swap')) {
+      if (this.updaterHasLiveInstallToken) {
+        this.attemptUpdaterInstall();
+      } else if (this.updaterOffer !== null) {
+        this.updaterPendingRetry = { mode: 'install', version: this.updaterOffer.version, build: this.updaterOffer.build };
+        this.startUpdaterCheck('manual');
+      }
+    }
+    return this.cloneUpdaterSnapshot();
+  }
+
+  onUpdaterChanged(cb: (snapshot: UpdaterSnapshot) => void): () => void {
+    this.updaterListeners.add(cb);
+    return () => this.updaterListeners.delete(cb);
+  }
+
+  private cloneUpdaterSnapshot(): UpdaterSnapshot {
+    return JSON.parse(JSON.stringify({ status: this.updaterStatus, offer: this.updaterOffer })) as UpdaterSnapshot;
+  }
+
+  private announceUpdater(): void {
+    const snap = this.cloneUpdaterSnapshot();
+    const serialized = JSON.stringify(snap);
+    if (serialized === this.updaterLastEmittedJson) return;
+    this.updaterLastEmittedJson = serialized;
+    for (const cb of this.updaterListeners) cb(this.cloneUpdaterSnapshot());
+  }
+
+  private updaterConfigureInternal(config: UpdateConfig | null): void {
+    this.updaterSessionSeq += 1;
+    this.updaterConfig = config === null ? null : { ...config };
+    this.updaterOffer = null;
+    this.updaterLastSuccessfulCheck = null;
+    this.updaterNextAutoCheckAt = null;
+    this.updaterConsecutiveFailures = 0;
+    this.updaterCheckInFlight = false;
+    this.updaterHasLiveInstallToken = false;
+    this.updaterPendingRetry = null;
+    this.updaterStatus =
+      this.updaterConfig === null
+        ? { status: 'unconfigured' }
+        : { status: 'idle', config: { ...this.updaterConfig }, lastSuccessfulCheck: null };
+    this.announceUpdater();
+  }
+
+  private updaterBlocksBackgroundCheck(): boolean {
+    const st = this.updaterStatus.status;
+    return (
+      st === 'downloading' ||
+      st === 'verifying' ||
+      st === 'readyToRestart' ||
+      st === 'blocked' ||
+      st === 'installing' ||
+      (st === 'error' && this.updaterStatus.kind === 'relaunch')
+    );
+  }
+
+  private reconcileUpdaterOptIn(enabled: boolean): void {
+    if (this.updaterConfig === null) return;
+    this.updaterEffectsLog.push(enabled ? 'optIn:on' : 'optIn:off');
+    if (enabled) this.runUpdaterTrigger('timer');
+  }
+
+  private runUpdaterTrigger(trigger: MockUpdaterTrigger): void {
+    if (this.updaterConfig === null || !this.settings.autoCheckUpdates) return;
+    if (this.updaterBlocksBackgroundCheck() || this.updaterCheckInFlight) return;
+    if (this.updaterNextAutoCheckAt !== null && this.updaterNowSecs < this.updaterNextAutoCheckAt) return;
+    this.updaterPendingRetry = null;
+    this.updaterOffer = null;
+    this.updaterHasLiveInstallToken = false;
+    this.startUpdaterCheck(trigger);
+  }
+
+  private startUpdaterCheck(trigger: MockUpdaterTrigger | 'manual'): void {
+    if (this.updaterConfig === null || this.updaterCheckInFlight) return;
+    this.updaterCheckInFlight = true;
+    const session = ++this.updaterSessionSeq;
+    this.updaterEffectsLog.push(`check:${trigger}`);
+    this.updaterStatus = {
+      status: 'checking',
+      config: { ...this.updaterConfig },
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+    };
+    this.announceUpdater();
+    void this.finishUpdaterCheck(session);
+  }
+
+  private async finishUpdaterCheck(session: number): Promise<void> {
+    await Promise.resolve();
+    await this.gate('updater_check');
+    if (session !== this.updaterSessionSeq || this.updaterConfig === null) return;
+    this.updaterCheckInFlight = false;
+    const cfg = { ...this.updaterConfig };
+    const outcome = this.updaterCheckOutcome;
+    if (outcome.kind === 'error' || (outcome.kind === 'available' && !isPositiveDecimalBuild(outcome.offer.build))) {
+      this.updaterPendingRetry = null;
+      this.updaterOffer = null;
+      this.updaterConsecutiveFailures += 1;
+      this.updaterNextAutoCheckAt = this.updaterNowSecs + updaterRetryDelaySecs(this.updaterConsecutiveFailures);
+      this.updaterStatus = {
+        status: 'error',
+        config: cfg,
+        lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+        kind: 'check',
+        localNetworkHintEligible: outcome.kind === 'error' ? outcome.localNetworkHintEligible : false,
+      };
+      this.announceUpdater();
+      return;
+    }
+    this.updaterConsecutiveFailures = 0;
+    this.updaterLastSuccessfulCheck = this.updaterNowSecs;
+    this.updaterNextAutoCheckAt = this.updaterNowSecs + UPDATER_AUTO_CHECK_INTERVAL_SECS;
+    if (outcome.kind === 'upToDate') {
+      this.updaterPendingRetry = null;
+      this.updaterOffer = null;
+      this.updaterStatus = { status: 'upToDate', config: cfg, lastSuccessfulCheck: this.updaterLastSuccessfulCheck };
+      this.announceUpdater();
+      return;
+    }
+    const offered = outcome.offer;
+    if (comparePositiveDecimalBuilds(offered.build, cfg.installedBuild) <= 0) {
+      this.updaterPendingRetry = null;
+      this.updaterOffer = null;
+      this.updaterStatus = { status: 'upToDate', config: cfg, lastSuccessfulCheck: this.updaterLastSuccessfulCheck };
+      this.announceUpdater();
+      return;
+    }
+    this.updaterOffer = { version: offered.version, build: offered.build, releaseNotes: offered.releaseNotes };
+    this.updaterStatus = {
+      status: 'available',
+      config: cfg,
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+      version: offered.version,
+      build: offered.build,
+      releaseNotes: offered.releaseNotes,
+    };
+    const retry = this.updaterPendingRetry;
+    this.updaterPendingRetry = null;
+    if (retry !== null && retry.version === offered.version && retry.build === offered.build) {
+      if (retry.mode === 'install') {
+        this.updaterPendingRetry = { mode: 'installAfterDownload', version: offered.version, build: offered.build };
+      }
+      this.startUpdaterDownload();
+      return;
+    }
+    this.announceUpdater();
+  }
+
+  private startUpdaterDownload(): void {
+    if (this.updaterConfig === null || this.updaterOffer === null) return;
+    const session = ++this.updaterSessionSeq;
+    this.updaterEffectsLog.push(`download:${this.updaterOffer.version}@${this.updaterOffer.build}`);
+    this.updaterStatus = {
+      status: 'downloading',
+      config: { ...this.updaterConfig },
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+      bytesDownloaded: 0,
+      bytesTotal: null,
+    };
+    this.announceUpdater();
+    void this.finishUpdaterDownload(session);
+  }
+
+  private async finishUpdaterDownload(session: number): Promise<void> {
+    await Promise.resolve();
+    await this.gate('updater_download');
+    if (session !== this.updaterSessionSeq || this.updaterConfig === null) return;
+    const cfg = { ...this.updaterConfig };
+    const outcome = this.updaterDownloadOutcome;
+    if (outcome.kind === 'error' && outcome.phase === 'download') {
+      this.updaterPendingRetry = null;
+      this.updaterStatus = {
+        status: 'error',
+        config: cfg,
+        lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+        kind: 'download',
+        localNetworkHintEligible: false,
+      };
+      this.announceUpdater();
+      return;
+    }
+    const chunks = outcome.kind === 'ready' ? (outcome.chunks ?? [outcome.bytesTotal ?? 12_582_912]) : [12_582_912];
+    const total = outcome.kind === 'ready' ? outcome.bytesTotal : 52_428_800;
+    for (const downloaded of chunks) {
+      this.updaterStatus = {
+        status: 'downloading',
+        config: cfg,
+        lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+        bytesDownloaded: downloaded,
+        bytesTotal: total,
+      };
+      this.announceUpdater();
+    }
+    this.updaterStatus = {
+      status: 'verifying',
+      config: cfg,
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+    };
+    this.announceUpdater();
+    await Promise.resolve();
+    await this.gate('updater_verify');
+    if (session !== this.updaterSessionSeq) return;
+    if (outcome.kind === 'error') {
+      this.updaterPendingRetry = null;
+      this.updaterStatus = {
+        status: 'error',
+        config: cfg,
+        lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+        kind: 'verify',
+        localNetworkHintEligible: false,
+      };
+      this.announceUpdater();
+      return;
+    }
+    this.updaterHasLiveInstallToken = true;
+    this.updaterStatus = {
+      status: 'readyToRestart',
+      config: cfg,
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+    };
+    this.announceUpdater();
+    const retry = this.updaterPendingRetry;
+    this.updaterPendingRetry = null;
+    if (retry?.mode === 'installAfterDownload' && this.updaterOffer !== null && retry.version === this.updaterOffer.version && retry.build === this.updaterOffer.build) {
+      this.attemptUpdaterInstall();
+    }
+  }
+
+  private currentUpdaterBlockers(): UpdateBlocker[] {
+    const active = new Set<UpdateBlocker>(this.updaterExtraBlockers);
+    if (this.phase === 'recording') active.add('activeRecording');
+    if (this.phase === 'paused') active.add('pausedSession');
+    if (this.phase === 'transcribing' || this.slots.some((s) => s.state === 'pending') || this.cleaning) {
+      active.add('transcription');
+    }
+    if (this.received !== null) active.add('speechModelDownload');
+    if (this.speechBusy) active.add('speechModelLifecycle');
+    return BLOCKER_ORDER.filter((b) => active.has(b));
+  }
+
+  private attemptUpdaterInstall(): void {
+    if (this.updaterConfig === null || !this.updaterHasLiveInstallToken) return;
+    const cfg = { ...this.updaterConfig };
+    const blockers = this.currentUpdaterBlockers();
+    if (blockers.length > 0) {
+      this.updaterEffectsLog.push(`blocked:${blockers.join(',')}`);
+      this.updaterStatus = {
+        status: 'blocked',
+        config: cfg,
+        lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+        blockers,
+      };
+      this.announceUpdater();
+      return;
+    }
+    this.updaterHasLiveInstallToken = false;
+    const session = ++this.updaterSessionSeq;
+    this.updaterEffectsLog.push(`install:${this.updaterOffer?.version ?? ''}@${this.updaterOffer?.build ?? ''}`);
+    this.updaterStatus = {
+      status: 'installing',
+      config: cfg,
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+    };
+    this.announceUpdater();
+    void this.finishUpdaterInstall(session);
+  }
+
+  private async finishUpdaterInstall(session: number): Promise<void> {
+    await Promise.resolve();
+    await this.gate('updater_install');
+    if (session !== this.updaterSessionSeq || this.updaterConfig === null) return;
+    const cfg = { ...this.updaterConfig };
+    const outcome = this.updaterInstallOutcome;
+    if (outcome.kind === 'installing') return;
+    if (outcome.kind === 'authCancelled') {
+      if (outcome.canRetryImmediately === true) {
+        this.updaterHasLiveInstallToken = true;
+        this.updaterStatus = { status: 'readyToRestart', config: cfg, lastSuccessfulCheck: this.updaterLastSuccessfulCheck };
+      } else if (this.updaterOffer !== null) {
+        this.updaterStatus = {
+          status: 'available',
+          config: cfg,
+          lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+          version: this.updaterOffer.version,
+          build: this.updaterOffer.build,
+          releaseNotes: this.updaterOffer.releaseNotes,
+        };
+      }
+      this.announceUpdater();
+      return;
+    }
+    this.updaterStatus = {
+      status: 'error',
+      config: cfg,
+      lastSuccessfulCheck: this.updaterLastSuccessfulCheck,
+      kind: outcome.phase,
+      localNetworkHintEligible: false,
+    };
+    this.announceUpdater();
   }
 
   private announce(): void {

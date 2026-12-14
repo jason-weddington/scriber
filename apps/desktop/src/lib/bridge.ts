@@ -34,7 +34,16 @@ import {
   type WebUiState,
 } from './bridge-web';
 import { Mock } from './mock';
-import type { Action, InputDevices, LibraryEntry, Settings, Snapshot, SpeechModelsInfo } from './types';
+import type {
+  Action,
+  InputDevices,
+  LibraryEntry,
+  Settings,
+  Snapshot,
+  SpeechModelsInfo,
+  UpdaterAction,
+  UpdaterSnapshot,
+} from './types';
 
 export { INITIAL_WEB_UI_STATE, projectWebSnapshot, WebCopyError };
 export type {
@@ -51,6 +60,9 @@ export const DICTATION_EVENT = 'dictation-changed';
 
 /** The event src-tauri emits with the input level while recording (LEVEL_EVENT in lib.rs). */
 export const LEVEL_EVENT = 'dictation-level';
+
+/** The event src-tauri emits when the Mac updater snapshot changes (UPDATER_EVENT in lib.rs). */
+export const UPDATER_EVENT = 'updater-changed';
 
 /** True inside the Tauri webview rather than a plain browser. */
 export function underTauri(): boolean {
@@ -128,6 +140,9 @@ export function identify(): void {
         windowFullscreen,
         onFullscreenChanged,
         onLevel,
+        updaterState,
+        updaterAct,
+        onUpdaterChanged,
         configureWebConnection,
         retryWebConnection,
         normalizeOrigin,
@@ -297,6 +312,35 @@ export async function onLevel(cb: (level: number) => void): Promise<() => void> 
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return Promise.resolve(web().onLevel(cb));
   if (!underTauri()) return mock().onLevel(cb);
   return listen<number>(LEVEL_EVENT, (e) => {
+    cb(e.payload);
+  });
+}
+
+/** The Mac updater envelope (`status` and retained `offer`). Inert `unconfigured` on Web. */
+export async function updaterState(): Promise<UpdaterSnapshot> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') {
+    return Promise.resolve({ status: { status: 'unconfigured' }, offer: null });
+  }
+  if (!underTauri()) return mock().updaterState();
+  return invoke<UpdaterSnapshot>('updater_state');
+}
+
+/** Sends one explicit Mac updater action (`check`, `download`, `install`). Inert `unconfigured` on Web. */
+export async function updaterAct(action: UpdaterAction): Promise<UpdaterSnapshot> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') {
+    return Promise.resolve({ status: { status: 'unconfigured' }, offer: null });
+  }
+  if (!underTauri()) return mock().updaterAct(action);
+  return invoke<UpdaterSnapshot>('updater_act', { action });
+}
+
+/** Subscribes to Mac updater snapshot changes. Inert no-op unsubscribe on Web. */
+export async function onUpdaterChanged(cb: (snapshot: UpdaterSnapshot) => void): Promise<() => void> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') {
+    return Promise.resolve(() => undefined);
+  }
+  if (!underTauri()) return Promise.resolve(mock().onUpdaterChanged(cb));
+  return listen<UpdaterSnapshot>(UPDATER_EVENT, (e) => {
     cb(e.payload);
   });
 }

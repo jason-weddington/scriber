@@ -7,7 +7,16 @@ import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 
 import type { WebObservation } from '../../src/lib/bridge-web';
-import type { Action, LibraryEntry, Phase, Settings, Snapshot, SpeechModelsInfo } from '../../src/lib/types';
+import type {
+  Action,
+  LibraryEntry,
+  Phase,
+  Settings,
+  Snapshot,
+  SpeechModelsInfo,
+  UpdaterAction,
+  UpdaterSnapshot,
+} from '../../src/lib/types';
 
 import { expect, test } from './fixtures';
 import { button, expectNoShift, press, status } from './helpers';
@@ -632,6 +641,9 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           learnedVocabularyOpen: () => Promise<void>;
           pickVocabularyFile: (c: string) => Promise<string | null>;
           pickModelFolder: (c: string) => Promise<string | null>;
+          updaterState: () => Promise<UpdaterSnapshot>;
+          updaterAct: (action: UpdaterAction) => Promise<UpdaterSnapshot>;
+          onUpdaterChanged: (cb: (snap: UpdaterSnapshot) => void) => Promise<() => void>;
         };
 
         const version = await b.appVersion();
@@ -641,6 +653,15 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
         const unsubFull = await b.onFullscreenChanged(() => undefined);
         unsubFull();
         unsubFull();
+
+        const updaterInitial = await b.updaterState();
+        const updaterEvents: UpdaterSnapshot[] = [];
+        const unsubUpdater = await b.onUpdaterChanged((snap) => updaterEvents.push(snap));
+        const updaterAfterCheck = await b.updaterAct('check');
+        const updaterAfterDownload = await b.updaterAct('download');
+        const updaterAfterInstall = await b.updaterAct('install');
+        unsubUpdater();
+        unsubUpdater();
 
         const libList = await b.libraryList();
         const libText = await b.libraryGet(shapes.libraryEntry.id);
@@ -708,6 +729,11 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           copyPhase: copySnap.phase,
           unsubSnapReady: typeof unsubSnap === 'function',
           unsubLvlReady: typeof unsubLvl === 'function',
+          updaterInitial,
+          updaterAfterCheck,
+          updaterAfterDownload,
+          updaterAfterInstall,
+          updaterEvents,
         };
       },
       [SHAPES] as const,
@@ -740,6 +766,15 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
     expect(matrix.undoLearned).toEqual([]);
     expect(matrix.downloadModelError).toBeNull();
     expect(matrix.copyPhase).toBe('finished');
+    const unconfiguredUpdater = { status: { status: 'unconfigured' }, offer: null };
+    expect(matrix.updaterInitial).toEqual(unconfiguredUpdater);
+    expect(matrix.updaterAfterCheck).toEqual(unconfiguredUpdater);
+    expect(matrix.updaterAfterDownload).toEqual(unconfiguredUpdater);
+    expect(matrix.updaterAfterInstall).toEqual(unconfiguredUpdater);
+    expect(matrix.updaterEvents).toEqual([]);
+    expect(
+      server.log.some((entry) => entry.kind === 'rpc' && (entry.call === 'updater_state' || entry.call === 'updater_act')),
+    ).toBe(false);
 
     // Pin all 7 phases via events + level delivery + unsubscribe.
     const phaseCheck = await page.evaluate(async () => {
