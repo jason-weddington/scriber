@@ -65,28 +65,37 @@ typedef NS_ENUM(NSInteger, ScriberSparkleUpdateCheck) {
     ScriberSparkleCheckUpdateInformation = 2,
 };
 
-// Sparkle 2 error domain and relevant error codes (SUErrorDomain).
+// Sparkle 2.10.1 SUErrorDomain and SUErrors.h values.
 static NSString *const kSparkleErrorDomain = @"SUSparkleErrorDomain";
-static const NSInteger kSUNoUpdateError = 1001;
-static const NSInteger kSUAppcastParseError = 2000;
-static const NSInteger kSUAppcastError = 2002;
-static const NSInteger kSURunningFromDiskImageError = 2003;
-static const NSInteger kSUTemporaryDirectoryError = 3000;
-static const NSInteger kSUDownloadError = 3001;
-static const NSInteger kSUUnarchivingError = 3002;
-static const NSInteger kSUSignatureError = 3003;
-static const NSInteger kSUValidationError = 3004;
-static const NSInteger kSUFileCopyFailure = 4000;
-static const NSInteger kSUAuthenticationFailure = 4001;
-static const NSInteger kSUMissingUpdateError = 4002;
-static const NSInteger kSUMissingInstallerToolError = 4003;
-static const NSInteger kSURelaunchError = 4004;
-static const NSInteger kSUInstallationError = 4005;
-static const NSInteger kSUDowngradeError = 4006;
-static const NSInteger kSUInstallationCanceledError = 4007;
-static const NSInteger kSUInstallationAuthorizeLaterError = 4008;
-static const NSInteger kSUInstallationRootInteractiveError = 4010;
-static const NSInteger kSUInstallationWriteNoPermissionError = 4011;
+enum : NSInteger {
+    kSUNoPublicDSAFoundError = 1,
+    kSUInsufficientSigningError = 2,
+    kSUInsecureFeedURLError = 3,
+    kSUInvalidFeedURLError = 4,
+    kSUAppcastParseError = 1000,
+    kSUNoUpdateError = 1001,
+    kSUAppcastError = 1002,
+    kSURunningFromDiskImageError = 1003,
+    kSUResumeAppcastError = 1004,
+    kSURunningTranslocated = 1005,
+    kSUTemporaryDirectoryError = 2000,
+    kSUDownloadError = 2001,
+    kSUUnarchivingError = 3000,
+    kSUSignatureError = 3001,
+    kSUValidationError = 3002,
+    kSUFileCopyFailure = 4000,
+    kSUAuthenticationFailure = 4001,
+    kSUMissingUpdateError = 4002,
+    kSUMissingInstallerToolError = 4003,
+    kSURelaunchError = 4004,
+    kSUInstallationError = 4005,
+    kSUDowngradeError = 4006,
+    kSUInstallationCanceledError = 4007,
+    kSUInstallationAuthorizeLaterError = 4008,
+    kSUNotValidUpdateError = 4009,
+    kSUAgentInvalidationError = 4010,
+    kSUInstallationWriteNoPermissionError = 4012,
+};
 
 typedef struct {
     uint32_t abi_version;
@@ -135,6 +144,8 @@ typedef struct {
 - (NSString *)displayVersionString;
 - (NSString *)versionString;
 - (NSString *)itemDescription;
+- (NSInteger)signingValidationStatus;
+- (BOOL)isInformationOnlyUpdate;
 @end
 
 @protocol ScriberSPUUpdater <NSObject>
@@ -145,6 +156,8 @@ typedef struct {
 - (BOOL)startUpdater:(NSError **)error;
 - (void)setAutomaticallyChecksForUpdates:(BOOL)automaticallyChecksForUpdates;
 - (void)setAutomaticallyDownloadsUpdates:(BOOL)automaticallyDownloadsUpdates;
+- (void)setSendsSystemProfile:(BOOL)sendsSystemProfile;
+- (NSURL *)clearFeedURLFromUserDefaults;
 - (void)checkForUpdates;
 - (BOOL)canCheckForUpdates;
 - (BOOL)sessionInProgress;
@@ -459,9 +472,18 @@ static uint32_t classify_ns_check_error(NSError *error) {
         NSString *domain = cur.domain;
         NSInteger code = cur.code;
         if ([domain isEqualToString:kSparkleErrorDomain]) {
-            if (code == kSUAppcastParseError || code == kSUAppcastError ||
-                code == kSUSignatureError || code == kSUValidationError) {
-                return SCRIBER_CHECK_ERR_FEED_OR_SIG;
+            switch (code) {
+                case kSUNoPublicDSAFoundError:
+                case kSUInsufficientSigningError:
+                case kSUInsecureFeedURLError:
+                case kSUInvalidFeedURLError:
+                case kSUAppcastParseError:
+                case kSUAppcastError:
+                case kSUResumeAppcastError:
+                case kSUSignatureError:
+                case kSUValidationError:
+                case kSUNotValidUpdateError:
+                    return SCRIBER_CHECK_ERR_FEED_OR_SIG;
             }
         }
         if ([domain isEqualToString:NSURLErrorDomain]) {
@@ -774,11 +796,25 @@ typedef void (^ScriberCancelBlock)(void);
 
 // ---- SPUUpdaterDelegate methods --------------------------------------------
 
-- (BOOL)updaterMayCheckForUpdates:(__unused id)updater {
-    return !self.tornDown && self.allowSparkleCheck;
+- (BOOL)updater:(__unused id)updater
+    mayPerformUpdateCheck:(__unused NSInteger)updateCheck
+                     error:(NSError **)error {
+    if (!self.tornDown && self.allowSparkleCheck) {
+        return YES;
+    }
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:@"ScriberSparkleBridge"
+                                     code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: @"Scriber has not authorized this update check."}];
+    }
+    return NO;
 }
 
-- (BOOL)updaterShouldPromptForPermissionOnLaunch:(__unused id)updater {
+- (BOOL)updaterShouldPromptForPermissionToCheckForUpdates:(__unused id)updater {
+    return NO;
+}
+
+- (BOOL)updater:(__unused id)updater shouldDownloadReleaseNotesForUpdate:(__unused id)item {
     return NO;
 }
 
@@ -814,18 +850,16 @@ typedef void (^ScriberCancelBlock)(void);
     if (self.waitingForQuitCancel) {
         return;
     }
-    uint64_t sid = self.activeSessionId;
-    if (error != nil && [error.domain isEqualToString:kSparkleErrorDomain]) {
-        if (error.code == kSUNoUpdateError) {
-            return;
-        }
-        if (error.code == kSUInstallationCanceledError ||
-            error.code == kSUInstallationAuthorizeLaterError) {
-            if (self.currentPhase == 4 && self.callbacks.on_install_auth_cancelled != NULL) {
-                self.currentPhase = 0;
-                self.callbacks.on_install_auth_cancelled(self.callbacks.ctx, sid, false);
-            }
-            return;
+    uint32_t phase = self.currentPhase;
+    if ((phase == 2 || phase == 4) &&
+        [error.domain isEqualToString:kSparkleErrorDomain] &&
+        (error.code == kSUInstallationCanceledError ||
+         error.code == kSUInstallationAuthorizeLaterError)) {
+        uint64_t sid = self.activeSessionId;
+        self.currentPhase = 0;
+        [self clearOneShotBlocks];
+        if (self.callbacks.on_install_auth_cancelled != NULL) {
+            self.callbacks.on_install_auth_cancelled(self.callbacks.ctx, sid, false);
         }
     }
 }
@@ -869,6 +903,21 @@ typedef void (^ScriberCancelBlock)(void);
     }
     self.pendingCancelBlock = nil;
     self.pendingCancelSessionId = 0;
+    // Sparkle 2.10.1's SPUAppcastSigningValidationStatusSucceeded is 1.
+    if (([appcastItem respondsToSelector:@selector(signingValidationStatus)] &&
+         [appcastItem signingValidationStatus] != 1) ||
+        ([appcastItem respondsToSelector:@selector(isInformationOnlyUpdate)] &&
+         [appcastItem isInformationOnlyUpdate])) {
+        uint64_t sid = self.activeSessionId;
+        self.currentPhase = 0;
+        if (reply != NULL) {
+            reply(ScriberSparkleChoiceDismiss);
+        }
+        if (self.callbacks.on_check_error != NULL) {
+            self.callbacks.on_check_error(self.callbacks.ctx, sid, SCRIBER_CHECK_ERR_FEED_OR_SIG);
+        }
+        return;
+    }
     self.pendingOfferReply = reply;
     self.pendingOfferSessionId = self.activeSessionId;
 
@@ -930,65 +979,43 @@ typedef void (^ScriberCancelBlock)(void);
     if (self.tornDown || self.waitingForQuitCancel) {
         return;
     }
-    if (error != nil && [error.domain isEqualToString:kSparkleErrorDomain]) {
-        if (error.code == kSUInstallationCanceledError ||
-            error.code == kSUInstallationAuthorizeLaterError) {
-            if (self.callbacks.on_install_auth_cancelled != NULL) {
-                self.callbacks.on_install_auth_cancelled(self.callbacks.ctx, sid, false);
-            }
-            return;
-        }
-        if (error.code == kSURelaunchError) {
-            if (self.callbacks.on_phase_error != NULL) {
-                self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_RELAUNCH);
-            }
-            return;
-        }
-        if (error.code == kSUSignatureError || error.code == kSUValidationError ||
-            error.code == kSUUnarchivingError) {
-            if (self.callbacks.on_phase_error != NULL) {
-                self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_VERIFY);
-            }
-            return;
-        }
-        if (error.code == kSUDownloadError || error.code == kSUTemporaryDirectoryError) {
-            if (self.callbacks.on_phase_error != NULL) {
-                self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_DOWNLOAD);
-            }
-            return;
-        }
-        if (error.code == kSUFileCopyFailure || error.code == kSUAuthenticationFailure ||
-            error.code == kSUMissingUpdateError || error.code == kSUMissingInstallerToolError ||
-            error.code == kSUInstallationError || error.code == kSUDowngradeError ||
-            error.code == kSUInstallationRootInteractiveError ||
-            error.code == kSUInstallationWriteNoPermissionError ||
-            error.code == kSURunningFromDiskImageError) {
-            if (self.callbacks.on_phase_error != NULL) {
-                self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_SWAP);
-            }
-            return;
-        }
-    }
-    if (phase == 1) {
-        if (self.callbacks.on_phase_error != NULL) {
-            self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_DOWNLOAD);
-        }
-    } else if (phase == 2) {
-        if (self.callbacks.on_phase_error != NULL) {
-            self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_VERIFY);
-        }
-    } else if (phase == 4) {
-        if (self.callbacks.on_phase_error != NULL) {
-            self.callbacks.on_phase_error(self.callbacks.ctx, sid, SCRIBER_PHASE_ERR_SWAP);
-        }
-    } else {
+    if (phase == 0) {
         if (self.callbacks.on_check_error != NULL) {
-            self.callbacks.on_check_error(
-                self.callbacks.ctx,
-                sid,
-                classify_ns_check_error(error)
-            );
+            self.callbacks.on_check_error(self.callbacks.ctx, sid, classify_ns_check_error(error));
         }
+        return;
+    }
+
+    BOOL sparkleError = [error.domain isEqualToString:kSparkleErrorDomain];
+    NSInteger code = error.code;
+    if ((phase == 2 || phase == 3 || phase == 4) && sparkleError &&
+        (code == kSUInstallationCanceledError || code == kSUInstallationAuthorizeLaterError)) {
+        if (self.callbacks.on_install_auth_cancelled != NULL) {
+            self.callbacks.on_install_auth_cancelled(self.callbacks.ctx, sid, false);
+        }
+        return;
+    }
+
+    uint32_t phaseError;
+    switch (phase) {
+        case 1:
+            phaseError = sparkleError && (code == kSUUnarchivingError ||
+                         code == kSUSignatureError || code == kSUValidationError)
+                ? SCRIBER_PHASE_ERR_VERIFY : SCRIBER_PHASE_ERR_DOWNLOAD;
+            break;
+        case 2:
+            phaseError = SCRIBER_PHASE_ERR_VERIFY;
+            break;
+        case 3:
+        case 4:
+            phaseError = sparkleError && code == kSURelaunchError
+                ? SCRIBER_PHASE_ERR_RELAUNCH : SCRIBER_PHASE_ERR_SWAP;
+            break;
+        default:
+            return;
+    }
+    if (self.callbacks.on_phase_error != NULL) {
+        self.callbacks.on_phase_error(self.callbacks.ctx, sid, phaseError);
     }
 }
 
@@ -1139,15 +1166,15 @@ static NSApplicationTerminateReply scriber_swizzled_should_terminate(
 // ---- Exported C ABI (called exclusively from src/macos.rs) -----------------
 
 ScriberSparkleProbeResult scriber_sparkle_probe(void) {
-    __block ScriberSparkleProbeResult res;
+    ScriberSparkleProbeResult res;
     memset(&res, 0, sizeof(res));
     res.abi_version = SCRIBER_SPARKLE_ABI_VERSION;
 
-    run_on_main_sync(^{
+    @autoreleasepool {
         NSBundle *mainBundle = [NSBundle mainBundle];
         NSDictionary *info = mainBundle.infoDictionary;
         if (mainBundle == nil || info == nil) {
-            return;
+            return res;
         }
         NSString *version = info[@"CFBundleShortVersionString"];
         NSString *build = info[@"CFBundleVersion"];
@@ -1156,10 +1183,10 @@ ScriberSparkleProbeResult scriber_sparkle_probe(void) {
         NSString *pubKey = info[@"SUPublicEDKey"];
 
         if (![version isKindOfClass:[NSString class]] || version.length == 0) {
-            return;
+            return res;
         }
         if (!is_positive_decimal_string(build)) {
-            return;
+            return res;
         }
         uint32_t channelCode = 0;
         if ([channel isKindOfClass:[NSString class]] && [channel isEqualToString:@"stable"]) {
@@ -1167,22 +1194,22 @@ ScriberSparkleProbeResult scriber_sparkle_probe(void) {
         } else if ([channel isKindOfClass:[NSString class]] && [channel isEqualToString:@"preview"]) {
             channelCode = SCRIBER_CHANNEL_PREVIEW;
         } else {
-            return;
+            return res;
         }
         NSString *feedHost = validate_https_feed_host(feedUrl);
         if (feedHost == nil) {
-            return;
+            return res;
         }
         if (!is_valid_ed25519_public_key_base64(pubKey)) {
-            return;
+            return res;
         }
         if (!is_plist_bool_true(info, @"SUVerifyUpdateBeforeExtraction") ||
             !is_plist_bool_true(info, @"SURequireSignedFeed")) {
-            return;
+            return res;
         }
         NSBundle *sparkleBundle = validate_embedded_sparkle_bundle(mainBundle);
         if (sparkleBundle == nil) {
-            return;
+            return res;
         }
 
         res.configured = 1u;
@@ -1191,7 +1218,7 @@ ScriberSparkleProbeResult scriber_sparkle_probe(void) {
         res.installed_version = dup_nsstring(version);
         res.installed_build = dup_nsstring(build);
         res.feed_host = dup_nsstring(feedHost);
-    });
+    }
     return res;
 }
 
@@ -1234,6 +1261,8 @@ void *scriber_sparkle_create_and_start(ScriberSparkleCallbacks callbacks) {
             return;
         }
         // Scriber's UpdatePolicy + native timer own scheduling and downloads.
+        [updater clearFeedURLFromUserDefaults];
+        [updater setSendsSystemProfile:NO];
         [updater setAutomaticallyChecksForUpdates:NO];
         [updater setAutomaticallyDownloadsUpdates:NO];
 
@@ -1299,6 +1328,9 @@ bool scriber_sparkle_start_check(void *handle, uint64_t session_id) {
     run_on_main_sync(^{
         if (bridge.tornDown || !bridge.started || bridge.updater == nil) {
             return;
+        }
+        if (gSwizzledDelegateClass == Nil) {
+            [bridge installAppKitTerminationHook];
         }
         bridge.allowSparkleCheck = YES;
         if (![bridge.updater canCheckForUpdates]) {

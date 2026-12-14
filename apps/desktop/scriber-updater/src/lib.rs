@@ -1651,8 +1651,23 @@ impl<D: SparkleDriver + 'static, G: InstallGate + 'static, C: UpdaterClock + 'st
         let mut effects = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if inner.active_session_id != Some(session_id)
-                || PhaseKind::from_status(&inner.status) != PhaseKind::Installing
+            let phase = PhaseKind::from_status(&inner.status);
+            let valid = match phase {
+                PhaseKind::Installing => true,
+                PhaseKind::Verifying | PhaseKind::ReadyToRestart | PhaseKind::Blocked => {
+                    !can_retry_immediately
+                }
+                PhaseKind::Unconfigured
+                | PhaseKind::Idle
+                | PhaseKind::Checking
+                | PhaseKind::UpToDate
+                | PhaseKind::Available
+                | PhaseKind::Downloading
+                | PhaseKind::Error(_) => false,
+            };
+            if inner.quit_state != QuitState::Idle
+                || inner.active_session_id != Some(session_id)
+                || !valid
             {
                 return;
             }
@@ -1708,7 +1723,10 @@ impl<D: SparkleDriver + 'static, G: InstallGate + 'static, C: UpdaterClock + 'st
                     matches!(phase, PhaseKind::Downloading | PhaseKind::Verifying)
                 }
                 UpdateFailure::Swap | UpdateFailure::Relaunch => {
-                    matches!(phase, PhaseKind::Installing | PhaseKind::ReadyToRestart)
+                    matches!(
+                        phase,
+                        PhaseKind::Installing | PhaseKind::ReadyToRestart | PhaseKind::Blocked
+                    )
                 }
                 UpdateFailure::Check(_) => false,
             };
@@ -1929,9 +1947,10 @@ mod tests {
 
     use super::{
         AppKitTerminateDecision, Controller, DriverCallbacks, DriverCheckError, DriverConfig,
-        DriverError, InertDriver, InstallGate, QUIT_CANCEL_TIMEOUT_SECS, QuitCancelStart,
-        SparkleDriver, SystemClock, Updater, UpdaterClock, classify_check_error,
-        compare_positive_decimal_builds, is_positive_decimal_build, is_private_network_host,
+        DriverError, InertDriver, InstallGate, PhaseKind, QUIT_CANCEL_TIMEOUT_SECS,
+        QuitCancelStart, SparkleDriver, SystemClock, TokenState, Updater, UpdaterClock,
+        classify_check_error, compare_positive_decimal_builds, is_positive_decimal_build,
+        is_private_network_host,
     };
 
     struct FakeClock(AtomicU64);
@@ -2416,17 +2435,203 @@ mod tests {
                 && bridge_m.contains("strongSelf.waitingForQuitCancel = NO;"),
             "objc/sparkle_bridge.m uses Skip for ready-to-install cancel, reports relaunched==NO, waits during Verifying, clears waitingForQuitCancel on timeout, and guards sync cancel callbacks"
         );
-        let allow_pos = bridge_m.find("bridge.allowSparkleCheck = YES;");
-        let can_check_pos = bridge_m.find("[bridge.updater canCheckForUpdates]");
-        assert!(
-            matches!((allow_pos, can_check_pos), (Some(a), Some(b)) if a < b),
-            "scriber_sparkle_start_check sets allowSparkleCheck = YES before querying canCheckForUpdates"
-        );
+        assert_sparkle_error_codes(bridge_m);
+        assert_sparkle_check_setup(bridge_m);
+        assert_sparkle_phase_routing(bridge_m);
         assert!(
             macos_rs.contains("fn running_handle(&self) -> Option<Arc<NativeHandle>>")
                 && macos_rs.contains("scriber_sparkle_teardown"),
             "src/macos.rs clones Arc<NativeHandle> outside the mutex before FFI calls and separates teardown from destroy"
         );
+    }
+
+    fn bridge_section<'a>(bridge: &'a str, start: &str, end: &str) -> &'a str {
+        bridge
+            .split_once(start)
+            .unwrap()
+            .1
+            .split_once(end)
+            .unwrap()
+            .0
+    }
+
+    fn assert_sparkle_error_codes(bridge_m: &str) {
+        let errors = bridge_section(bridge_m, "static NSString *const kSparkleErrorDomain", "};");
+        for constant in [
+            "kSUNoPublicDSAFoundError = 1,",
+            "kSUInsufficientSigningError = 2,",
+            "kSUInsecureFeedURLError = 3,",
+            "kSUInvalidFeedURLError = 4,",
+            "kSUAppcastParseError = 1000,",
+            "kSUNoUpdateError = 1001,",
+            "kSUAppcastError = 1002,",
+            "kSURunningFromDiskImageError = 1003,",
+            "kSUResumeAppcastError = 1004,",
+            "kSURunningTranslocated = 1005,",
+            "kSUTemporaryDirectoryError = 2000,",
+            "kSUDownloadError = 2001,",
+            "kSUUnarchivingError = 3000,",
+            "kSUSignatureError = 3001,",
+            "kSUValidationError = 3002,",
+            "kSUFileCopyFailure = 4000,",
+            "kSUAuthenticationFailure = 4001,",
+            "kSUMissingUpdateError = 4002,",
+            "kSUMissingInstallerToolError = 4003,",
+            "kSURelaunchError = 4004,",
+            "kSUInstallationError = 4005,",
+            "kSUDowngradeError = 4006,",
+            "kSUInstallationCanceledError = 4007,",
+            "kSUInstallationAuthorizeLaterError = 4008,",
+            "kSUNotValidUpdateError = 4009,",
+            "kSUAgentInvalidationError = 4010,",
+            "kSUInstallationWriteNoPermissionError = 4012,",
+        ] {
+            assert!(
+                errors.lines().any(|line| line.trim() == constant),
+                "{constant}"
+            );
+        }
+        assert!(!bridge_m.contains("kSUInstallationRootInteractiveError"));
+    }
+
+    fn assert_sparkle_check_setup(bridge_m: &str) {
+        let probe = bridge_section(
+            bridge_m,
+            "ScriberSparkleProbeResult scriber_sparkle_probe(void)",
+            "void scriber_sparkle_probe_free",
+        );
+        assert!(probe.contains("@autoreleasepool"));
+        assert!(probe.contains("validate_embedded_sparkle_bundle(mainBundle)"));
+        assert!(!probe.contains("run_on_main_sync") && !probe.contains("dispatch_sync"));
+
+        assert!(!bridge_m.contains("updaterShouldPromptForPermissionOnLaunch:"));
+        for selector in [
+            "updaterShouldPromptForPermissionToCheckForUpdates:",
+            "shouldDownloadReleaseNotesForUpdate:",
+        ] {
+            assert!(bridge_section(bridge_m, selector, "\n}").contains("return NO;"));
+        }
+        let classification = bridge_section(
+            bridge_m,
+            "static uint32_t classify_ns_check_error(",
+            "if ([domain isEqualToString:NSURLErrorDomain])",
+        );
+        for code in [
+            "kSUNoPublicDSAFoundError",
+            "kSUInsufficientSigningError",
+            "kSUInsecureFeedURLError",
+            "kSUInvalidFeedURLError",
+            "kSUAppcastParseError",
+            "kSUAppcastError",
+            "kSUResumeAppcastError",
+            "kSUSignatureError",
+            "kSUValidationError",
+            "kSUNotValidUpdateError",
+        ] {
+            assert!(classification.contains(&format!("case {code}:")), "{code}");
+        }
+        assert!(classification.contains("return SCRIBER_CHECK_ERR_FEED_OR_SIG;"));
+        let permission = bridge_section(bridge_m, "mayPerformUpdateCheck:", "\n}");
+        assert!(permission.contains("!self.tornDown && self.allowSparkleCheck"));
+        assert!(
+            permission.contains("if (error != NULL)") && permission.contains("*error = [NSError")
+        );
+
+        let startup = bridge_section(
+            bridge_m,
+            "void *scriber_sparkle_create_and_start(",
+            "void scriber_sparkle_arm_timer(",
+        );
+        let before_start = startup.split_once("[updater startUpdater:").unwrap().0;
+        for setting in [
+            "clearFeedURLFromUserDefaults",
+            "setSendsSystemProfile:NO",
+            "setAutomaticallyChecksForUpdates:NO",
+            "setAutomaticallyDownloadsUpdates:NO",
+        ] {
+            assert!(before_start.contains(setting), "{setting}");
+        }
+        let check = bridge_section(
+            bridge_m,
+            "bool scriber_sparkle_start_check(",
+            "bool scriber_sparkle_reply_offer(",
+        );
+        let before_check = check
+            .split_once("[bridge.updater canCheckForUpdates]")
+            .unwrap()
+            .0;
+        assert!(before_check.contains("run_on_main_sync"));
+        assert!(before_check.contains("if (gSwizzledDelegateClass == Nil)"));
+        assert!(before_check.contains("[bridge installAppKitTerminationHook];"));
+        assert!(before_check.contains("bridge.allowSparkleCheck = YES;"));
+
+        let offer = bridge_section(
+            bridge_m,
+            "showUpdateFoundWithAppcastItem:",
+            "showUpdateReleaseNotesWithDownloadData:",
+        );
+        let before_retention = offer
+            .split_once("self.pendingOfferReply = reply;")
+            .unwrap()
+            .0;
+        for rejection in [
+            "[appcastItem signingValidationStatus] != 1",
+            "[appcastItem isInformationOnlyUpdate]",
+            "self.currentPhase = 0;",
+            "reply(ScriberSparkleChoiceDismiss);",
+            "sid, SCRIBER_CHECK_ERR_FEED_OR_SIG",
+        ] {
+            assert!(before_retention.contains(rejection), "{rejection}");
+        }
+        assert!(!before_retention.contains("on_update_found"));
+    }
+
+    fn assert_sparkle_phase_routing(bridge_m: &str) {
+        let error = bridge_section(
+            bridge_m,
+            "showUpdaterError:",
+            "showDownloadInitiatedWithCancellation:",
+        );
+        let before_reset = error.split_once("self.currentPhase = 0;").unwrap().0;
+        assert!(before_reset.contains("phase = self.currentPhase;"));
+        let (check_error, phase_error) = error.split_once("BOOL sparkleError").unwrap();
+        assert!(check_error.contains("if (phase == 0)"));
+        assert!(check_error.contains("sid, classify_ns_check_error(error)"));
+        assert!(phase_error.contains("phase == 2 || phase == 3 || phase == 4"));
+        assert!(phase_error.contains(
+            "kSUInstallationCanceledError || code == kSUInstallationAuthorizeLaterError"
+        ));
+        assert!(phase_error.contains("on_install_auth_cancelled(self.callbacks.ctx, sid, false)"));
+        let download = phase_error
+            .split_once("case 1:")
+            .unwrap()
+            .1
+            .split_once("case 2:")
+            .unwrap()
+            .0;
+        for code in [
+            "kSUUnarchivingError",
+            "kSUSignatureError",
+            "kSUValidationError",
+        ] {
+            assert!(download.contains(code), "{code}");
+        }
+        assert!(download.contains("SCRIBER_PHASE_ERR_VERIFY : SCRIBER_PHASE_ERR_DOWNLOAD"));
+        assert!(
+            phase_error.contains("case 2:\n            phaseError = SCRIBER_PHASE_ERR_VERIFY;")
+        );
+        assert!(phase_error.contains("case 3:\n        case 4:"));
+        assert!(phase_error.contains("sparkleError && code == kSURelaunchError"));
+        assert!(phase_error.contains("SCRIBER_PHASE_ERR_RELAUNCH : SCRIBER_PHASE_ERR_SWAP"));
+        assert!(phase_error.contains("on_phase_error(self.callbacks.ctx, sid, phaseError)"));
+        let abort = bridge_section(
+            bridge_m,
+            "didAbortWithError:",
+            "// ---- Silent SPUUserDriver",
+        );
+        assert!(abort.contains("phase == 2 || phase == 4"));
+        assert!(abort.contains("self.currentPhase = 0;"));
+        assert!(abort.contains("on_install_auth_cancelled(self.callbacks.ctx, sid, false)"));
     }
 
     // ---- AC 3: Scheduling, start refusal, reordered preference saves -------
@@ -3692,6 +3897,10 @@ mod tests {
             "Cmd-Q joining Tray Cancelling returns TerminateLater"
         );
         confirmed.clear_log();
+        let staged = confirmed.controller.snapshot();
+        confirmed.controller.on_install_auth_cancelled(1, false);
+        assert_eq!(confirmed.controller.snapshot(), staged);
+        assert_eq!(confirmed.take_log(), []);
         confirmed.controller.on_quit_cancel_confirmed(1);
         assert_eq!(
             confirmed.take_log(),
@@ -3769,6 +3978,90 @@ mod tests {
             vec![EffectLog::StartCheck(2)],
             "starts check 2 cleanly"
         );
+    }
+
+    #[test]
+    fn verification_auth_cancel_retains_offer_and_rearms_timer() {
+        let h = Harness::new(Some(stable_cfg(false)), false, 20_000);
+        h.act_ignored(UpdaterAction::Check);
+        h.controller
+            .on_update_found(1, "0.21.1".into(), "31".into(), Some("Notes".into()));
+        let available = h.controller.snapshot();
+        h.act_ignored(UpdaterAction::Download);
+        h.controller.on_verifying(1);
+        h.controller.sync_auto_check_updates(1, true);
+        let verifying = h.controller.snapshot();
+        h.clear_log();
+        h.clear_events();
+
+        h.controller.on_install_auth_cancelled(99, false);
+        h.controller.on_install_auth_cancelled(1, true);
+        assert_eq!(h.controller.snapshot(), verifying);
+        assert_eq!(h.take_log(), []);
+        assert_eq!(h.take_events(), []);
+        assert_eq!(
+            h.controller.inner.lock().unwrap().active_session_id,
+            Some(1)
+        );
+
+        h.controller.on_install_auth_cancelled(1, false);
+        assert_eq!(h.controller.snapshot(), available);
+        assert_eq!(h.take_events(), vec![available]);
+        assert_eq!(
+            h.take_log(),
+            vec![EffectLog::ArmTimer(AUTO_CHECK_INTERVAL_SECS)]
+        );
+        assert_eq!(h.controller.inner.lock().unwrap().active_session_id, None);
+        h.controller.on_ready_to_install(1);
+        assert_eq!(h.take_events(), []);
+    }
+
+    #[test]
+    fn staged_failures_retire_the_install_reply() {
+        for blocked in [false, true] {
+            for failure in [
+                None,
+                Some(UpdateFailure::Swap),
+                Some(UpdateFailure::Relaunch),
+            ] {
+                let h = Harness::new(Some(stable_cfg(false)), false, 20_000);
+                h.drive_ready(1, "0.21.1", "31");
+                if blocked {
+                    h.gate.set_error(Some(UpdateInstallError::FlushFailed));
+                    h.act_ignored(UpdaterAction::Install);
+                    assert!(matches!(
+                        h.controller.snapshot().status,
+                        UpdateStatus::Blocked { .. }
+                    ));
+                } else {
+                    assert!(matches!(
+                        h.controller.snapshot().status,
+                        UpdateStatus::ReadyToRestart { .. }
+                    ));
+                }
+                let offer = h.controller.snapshot().offer;
+                h.clear_log();
+
+                let expected = if let Some(failure) = failure {
+                    h.controller.on_phase_error(1, failure);
+                    PhaseKind::Error(if failure == UpdateFailure::Swap {
+                        UpdateErrorKind::Swap
+                    } else {
+                        UpdateErrorKind::Relaunch
+                    })
+                } else {
+                    h.controller.on_install_auth_cancelled(1, false);
+                    PhaseKind::Available
+                };
+                let snapshot = h.controller.snapshot();
+                assert_eq!(PhaseKind::from_status(&snapshot.status), expected);
+                assert_eq!(snapshot.offer, offer);
+                let inner = h.controller.inner.lock().unwrap();
+                assert_eq!(inner.active_session_id, None);
+                assert_eq!(inner.token, TokenState::None);
+                assert_eq!(h.take_log(), []);
+            }
+        }
     }
 
     #[test]

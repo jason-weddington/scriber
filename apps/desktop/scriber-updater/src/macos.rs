@@ -410,7 +410,7 @@ impl SparkleDriver for MacosDriver {
     fn probe_config(&self) -> Option<DriverConfig> {
         #[expect(
             unsafe_code,
-            reason = "probes Info.plist and embedded Sparkle.framework on main thread"
+            reason = "probes Info.plist and embedded Sparkle.framework on the caller thread"
         )]
         let raw = unsafe { scriber_sparkle_probe() };
         let parsed = if raw.abi_version == SCRIBER_SPARKLE_ABI_VERSION && raw.configured == 1 {
