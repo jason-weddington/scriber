@@ -14,7 +14,12 @@ import { open } from './helpers';
 
 const LIB_RS = resolve(process.cwd(), 'src-tauri/src/lib.rs');
 const FIXTURE = resolve(process.cwd(), '../../crates/scriber-core/tests/fixtures/bridge-shapes.json');
-const SPEECH_MODELS_INFO = (JSON.parse(readFileSync(FIXTURE, 'utf8')) as { speechModelsInfo: unknown }).speechModelsInfo;
+const SHAPES = JSON.parse(readFileSync(FIXTURE, 'utf8')) as {
+  settings: Record<string, unknown>;
+  settingsUnset: Record<string, unknown>;
+  speechModelsInfo: unknown;
+};
+const SPEECH_MODELS_INFO = SHAPES.speechModelsInfo;
 
 function camel(snake: string): string {
   return snake.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -219,9 +224,15 @@ const CALLS: Call[] = [
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
   {
     fn: 'settingsSet',
-    args: [{ summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: 'parakeet-tdt-0.6b-v3', autoCheckUpdates: false }],
+    args: [SHAPES.settings],
     command: 'settings_set',
-    sent: { settings: { summaries: false, libraryOpen: true, vocabulary: '/data/vocabulary.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 300, inputDevice: 'AirPods Pro', silenceSplitMs: 2500, keepSegments: true, learnedVocabulary: '/data/learned.txt', modelFolder: '/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: 'parakeet-tdt-0.6b-v3', autoCheckUpdates: false } },
+    sent: { settings: SHAPES.settings },
+  },
+  {
+    fn: 'settingsSet',
+    args: [SHAPES.settingsUnset],
+    command: 'settings_set',
+    sent: { settings: SHAPES.settingsUnset },
   },
   { fn: 'vocabularyOpen', args: [], command: 'vocabulary_open', sent: {} },
   { fn: 'learnedVocabularyOpen', args: [], command: 'learned_vocabulary_open', sent: {} },

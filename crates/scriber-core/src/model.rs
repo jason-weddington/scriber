@@ -189,11 +189,11 @@ pub struct Settings {
     /// Whether each finished transcript is cleaned up by the local model
     /// ([`crate::cleanup`]).
     pub cleanup: bool,
-    /// The Ollama model for summaries, or `""` for the engine's default.
-    /// Over the bridge the engine always answers a model name.
+    /// The Ollama model for summaries, or `""` when none is selected (or for
+    /// an embedder's explicit fallback).
     pub summary_model: String,
-    /// The Ollama model for the cleanup pass, or `""` for the engine's
-    /// default. Over the bridge the engine always answers a model name.
+    /// The Ollama model for the cleanup pass, or `""` when none is selected
+    /// (or for an embedder's explicit fallback).
     pub cleanup_model: String,
     /// The library drawer's width in pixels, 110 to 440 (default 220). Read
     /// leniently from disk; see [`crate::settings`].

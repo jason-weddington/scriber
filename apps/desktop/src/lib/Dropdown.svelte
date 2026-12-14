@@ -13,10 +13,12 @@
     value: string;
     options: [string, string][];
     disabled?: boolean;
+    /** Shown, muted, when value is '' (nothing chosen yet). */
+    placeholder?: string;
     onchange: (value: string) => void;
   }
 
-  const { id, label, value, options, disabled = false, onchange }: Props = $props();
+  const { id, label, value, options, disabled = false, placeholder = '', onchange }: Props = $props();
 
   const SEARCH_AFTER = 8;
   let open = $state(false);
@@ -132,7 +134,7 @@
   aria-haspopup="listbox"
   aria-expanded={open}
   aria-controls={open ? listboxId : undefined}
-  title={current}
+  title={current || undefined}
   {disabled}
   onclick={() => {
     void show();
@@ -144,7 +146,7 @@
     }
   }}
 >
-  <span class="dropdown-value">{current}</span>
+  <span class="dropdown-value" class:placeholder={value === ''}>{value === '' ? placeholder : current}</span>
   <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
     <path
       d="M2.5 4.5 6 8l3.5-3.5"

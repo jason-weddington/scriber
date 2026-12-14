@@ -6,8 +6,8 @@
 //! `keep_segments`, `learned_vocabulary`, `model_folder`, `toggle_shortcut`,
 //! `pause_shortcut`, `copy_sound`, `speech_model` and `auto_check_updates`. Reading is lenient: a missing, unreadable or invalid file
 //! means the defaults (`summaries` and `library_open` true, `vocabulary`
-//! empty, `cleanup` false, both models `""`, meaning the engine's default
-//! model, `library_width` 220, `input_device` `""`, meaning the Mac's default
+//! empty, `cleanup` false, both models `""` (unset unless an embedder sets an
+//! explicit fallback), `library_width` 220, `input_device` `""`, meaning the Mac's default
 //! input device, `silence_split_ms` 0, meaning no split, `keep_segments` false,
 //! `learned_vocabulary` empty, meaning `learned.txt` in the data folder,
 //! `model_folder` empty, meaning `models` in the data folder, `copy_sound` true,

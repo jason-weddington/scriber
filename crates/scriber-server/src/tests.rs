@@ -3522,27 +3522,39 @@ async fn websocket_auto_check_updates_round_trip_omission_and_wrong_type_refusal
 
     let (get_rep, _) = client.call(1, "settings_get", json!({})).await;
     assert_eq!(
-        get_rep["ok"]["autoCheckUpdates"],
-        json!(false),
-        "autoCheckUpdates defaults to false over WebSocket"
+        (
+            &get_rep["ok"]["autoCheckUpdates"],
+            &get_rep["ok"]["summaryModel"],
+            &get_rep["ok"]["cleanupModel"],
+        ),
+        (&json!(false), &json!(""), &json!("")),
+        "fresh settings default autoCheckUpdates=false and empty Local AI models"
     );
 
-    // Explicit true round-trips through settings_set and settings_get.
+    // Explicit true round-trips through settings_set and settings_get while preserving unset models.
     let mut enable_updates = get_rep["ok"].clone();
     enable_updates["autoCheckUpdates"] = json!(true);
     let (enable_rep, _) = client
         .call(2, "settings_set", json!({ "settings": enable_updates }))
         .await;
     assert_eq!(
-        enable_rep["ok"]["autoCheckUpdates"],
-        json!(true),
-        "explicit autoCheckUpdates: true round-trips"
+        (
+            &enable_rep["ok"]["autoCheckUpdates"],
+            &enable_rep["ok"]["summaryModel"],
+            &enable_rep["ok"]["cleanupModel"],
+        ),
+        (&json!(true), &json!(""), &json!("")),
+        "explicit autoCheckUpdates: true round-trips with empty Local AI models"
     );
     let (readback_rep, _) = client.call(3, "settings_get", json!({})).await;
     assert_eq!(
-        readback_rep["ok"]["autoCheckUpdates"],
-        json!(true),
-        "settings_get reads back autoCheckUpdates: true"
+        (
+            &readback_rep["ok"]["autoCheckUpdates"],
+            &readback_rep["ok"]["summaryModel"],
+            &readback_rep["ok"]["cleanupModel"],
+        ),
+        (&json!(true), &json!(""), &json!("")),
+        "settings_get reads back autoCheckUpdates: true and empty Local AI models"
     );
 
     // Wrong wire types are refused without mutating the saved preference.

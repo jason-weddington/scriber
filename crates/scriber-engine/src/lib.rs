@@ -159,9 +159,6 @@ pub enum LexiconSource {
 /// The local Ollama server that summarizes library entries.
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
-/// The Ollama model that summarizes library entries.
-pub const DEFAULT_SUMMARY_MODEL: &str = "qwen3.8:27b-mlx";
-
 /// Endpoint and optional initial in-memory API key for Ollama Cloud cleanup
 /// (`ollama-cloud:<tag>` cleanup models).
 #[derive(Clone, PartialEq, Eq)]
@@ -231,9 +228,9 @@ pub struct EngineConfig {
     /// [`OLLAMA_CLOUD_URL`] with no key until
     /// [`Engine::set_ollama_cloud_key`] sets one).
     pub ollama_cloud: Option<OllamaCloudConfig>,
-    /// The Ollama model that summarizes library entries and cleans up
-    /// transcripts: the default model for both summaries and cleanup when
-    /// settings.json names none.
+    /// Optional fallback Ollama model for summaries and cleanup when
+    /// `settings.json` names none (empty by default: unset models stay `""`
+    /// and skip Ollama requests until a model is chosen).
     pub summary_model: String,
     /// The program that opens the glossary in a text editor
     /// ([`Engine::open_vocabulary`]); macOS's `open` ([`OPEN`]).
@@ -256,11 +253,12 @@ pub struct EngineConfig {
 impl EngineConfig {
     /// The default model ([`ModelLifecycle::Eager`]), downloaded into
     /// `data_dir`, no clipboard, no library (with [`Self::library_summaries`]
-    /// on and [`DEFAULT_OLLAMA_URL`] and [`DEFAULT_SUMMARY_MODEL`] for when
-    /// the library is turned on), no Ollama Cloud config, [`OPEN`] as the text
-    /// editor, [`KEEP_WARM_INTERVAL`] between keep-alive renewals,
-    /// [`LexiconSource::Bundled`] as the ordinary-word dictionary, and
-    /// [`VocabularyOrder::LearnedFirst`] as the glossary ordering.
+    /// on, [`DEFAULT_OLLAMA_URL`], and an empty [`Self::summary_model`] so no
+    /// Ollama model is assumed until one is selected or configured), no Ollama
+    /// Cloud config, [`OPEN`] as the text editor, [`KEEP_WARM_INTERVAL`]
+    /// between keep-alive renewals, [`LexiconSource::Bundled`] as the
+    /// ordinary-word dictionary, and [`VocabularyOrder::LearnedFirst`] as the
+    /// glossary ordering.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -273,7 +271,7 @@ impl EngineConfig {
             library_summaries: true,
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
             ollama_cloud: None,
-            summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
+            summary_model: String::new(),
             editor: PathBuf::from(OPEN),
             keep_warm_every: KEEP_WARM_INTERVAL,
             recorder: None,
@@ -1366,7 +1364,8 @@ impl Jobs {
                 if let Some((dl_model, dl_target)) = outcome.promoted_download() {
                     inner.record_catalog_promotion(dl_model, dl_target);
                 }
-                let snapshot = session.dictation.complete(outcome, &ports);
+                let complete_ports = inner.ports_for_enqueue();
+                let snapshot = session.dictation.complete(outcome, &complete_ports);
                 (inner.events)(Event::State(snapshot));
                 let stale_release = inner.take_ready_stale_release(&mut session);
                 install_work.finish();
@@ -1563,11 +1562,7 @@ fn split_notifier(weak: Weak<Inner>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Cleaner for Inner {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
-        let effective = if model.is_empty() {
-            self.default_model.as_str()
-        } else {
-            model
-        };
+        let effective = self.effective_model(model);
         let Some(tag) = effective.strip_prefix(OLLAMA_CLOUD_PREFIX) else {
             return self.adapters.cleaner.clean(model, system, request);
         };
@@ -1676,6 +1671,14 @@ impl Inner {
         }
     }
 
+    fn effective_model<'a>(&'a self, saved: &'a str) -> &'a str {
+        if saved.is_empty() {
+            self.default_model.as_str()
+        } else {
+            saved
+        }
+    }
+
     fn ports(&self) -> Ports<'_> {
         let a = &self.adapters;
         let files: &dyn Files = &*self.files;
@@ -1701,6 +1704,20 @@ impl Inner {
         } else {
             ports
         }
+    }
+
+    fn ports_for_enqueue(&self) -> Ports<'_> {
+        let saved = settings::load(&*self.files);
+        let mut ports = self.ports();
+        if self.effective_model(&saved.cleanup_model).trim().is_empty() {
+            ports.cleaner = None;
+        }
+        if let Some(lib) = ports.library.as_mut()
+            && self.effective_model(&saved.summary_model).trim().is_empty()
+        {
+            lib.summarizer = None;
+        }
+        ports
     }
 }
 
@@ -2000,9 +2017,9 @@ impl Engine {
     ///         downloader: Box::new(HttpDownloader::default()),
     ///         clock: Box::new(LocalClock),
     ///         encoder: Box::new(Afconvert::new(AFCONVERT.into(), "/path/to/data".into())),
-    ///         summarizer: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
-    ///         cleaner: Box::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
-    ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "qwen3.8:27b-mlx")),
+    ///         summarizer: Box::new(Ollama::new("http://127.0.0.1:11434", "")),
+    ///         cleaner: Box::new(Ollama::new("http://127.0.0.1:11434", "")),
+    ///         warmer: Arc::new(Ollama::new("http://127.0.0.1:11434", "")),
     ///     },
     ///     Arc::new(|_event| {}),
     /// );
@@ -2405,17 +2422,19 @@ impl Engine {
     }
 
     /// Applies `action` with the session lock already held, enforcing
-    /// lifecycle reservations first.
+    /// lifecycle reservations first and refreshing Local AI enqueue
+    /// eligibility from the saved settings.
     fn apply_locked(
+        &self,
         session: &mut Session,
         action: Action,
         text: &str,
-        ports: &Ports<'_>,
     ) -> Result<Snapshot, EngineError> {
-        Self::gate_action(session, action, ports)?;
+        let ports = self.0.ports_for_enqueue();
+        Self::gate_action(session, action, &ports)?;
         session
             .dictation
-            .apply(action, text, ports)
+            .apply(action, text, &ports)
             .map_err(EngineError::from)
     }
 
@@ -2428,10 +2447,9 @@ impl Engine {
     /// [`EngineError::ModelBusy`]: a speech-model load or release reservation
     /// blocks this action; [`EngineError::ShutDown`]: the engine has shut down.
     pub fn act(&self, action: Action, text: &str) -> Result<Snapshot, EngineError> {
-        let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         self.0.check_admission(&session)?;
-        let snapshot = Self::apply_locked(&mut session, action, text, &ports)?;
+        let snapshot = self.apply_locked(&mut session, action, text)?;
         (self.0.events)(Event::State(snapshot.clone()));
         let stale_release = self.0.take_ready_stale_release(&mut session);
         drop(session);
@@ -2528,9 +2546,7 @@ impl Engine {
             Err(e) => Err(e),
             Ok(()) => match toggle {
                 menubar::Toggle::Record => self.record_locked(&mut session, &ports),
-                menubar::Toggle::Act(action) => {
-                    Self::apply_locked(&mut session, action, "", &ports)
-                }
+                menubar::Toggle::Act(action) => self.apply_locked(&mut session, action, ""),
                 menubar::Toggle::Nothing => Ok(session.dictation.snapshot(&ports)),
             },
         };
@@ -2602,9 +2618,7 @@ impl Engine {
         let result = match shut {
             Err(e) => Err(e),
             Ok(()) => match pause {
-                menubar::Toggle::Act(action) => {
-                    Self::apply_locked(&mut session, action, "", &ports)
-                }
+                menubar::Toggle::Act(action) => self.apply_locked(&mut session, action, ""),
                 menubar::Toggle::Record | menubar::Toggle::Nothing => {
                     Ok(session.dictation.snapshot(&ports))
                 }
@@ -2952,8 +2966,8 @@ impl Engine {
 
     /// The user's settings (the defaults where none are saved), with the
     /// glossary, the learned list and the model folder always absolute paths
-    /// and both models always named ([`EngineConfig::summary_model`] where
-    /// none is saved).
+    /// and each unset model answered as [`EngineConfig::summary_model`] (`""`
+    /// by default).
     #[must_use]
     pub fn settings(&self) -> Settings {
         let mut s = settings::load(&*self.0.files);
@@ -2985,7 +2999,8 @@ impl Engine {
     /// [`settings::load`] on read. Each write is logged to
     /// `model-log.jsonl`. Likewise for each of
     /// `summary_model` and `cleanup_model`: empty keeps
-    /// the saved one, and [`EngineConfig::summary_model`] is saved as `""`.
+    /// the saved one (so an unset choice stays `""`), and an explicit
+    /// non-empty [`EngineConfig::summary_model`] fallback is saved as `""`.
     /// `input_device` is saved verbatim: `""` means the Mac's default input
     /// device. `speech_model` keeps exact catalog IDs and `""` (Automatic);
     /// an unrecognized non-empty string normalizes to `""` and logs a safe
@@ -5727,6 +5742,7 @@ mod tests {
                 model_lifecycle: super::ModelLifecycle::Managed,
                 library: true,
                 library_summaries: true,
+                summary_model: "gemma3:4b".to_string(),
                 lexicon: LexiconSource::None,
                 ..EngineConfig::new(dir.path())
             },
@@ -6235,6 +6251,7 @@ mod tests {
 
         let mut s = engine.settings();
         s.cleanup = true;
+        s.cleanup_model = "gemma3:4b".to_string();
         let _saved = engine.set_settings(s).unwrap();
         wait_until_lib(Duration::from_secs(5), || {
             warmer_warms.load(Ordering::SeqCst) >= 1

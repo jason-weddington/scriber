@@ -675,6 +675,10 @@ button.dropdown .dropdown-value {
   text-overflow: ellipsis;
 }
 
+button.dropdown .dropdown-value.placeholder {
+  color: var(--muted);
+}
+
 button.dropdown .chevron {
   position: absolute;
   right: 10px;
@@ -845,6 +849,11 @@ button.dropdown[aria-expanded='true'] {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.switch:has(input:disabled),
+.settings label:has(+ button.dropdown:disabled) {
+  opacity: 0.45;
 }
 
 .switch input {

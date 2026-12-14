@@ -747,7 +747,7 @@ test('⌘, in the transcript opens Settings, leaves the text, and the gear gets 
 });
 
 test('⌘, lists the models once and does nothing while Settings is open', async ({ page }) => {
-  await open(page);
+  await open(page, { summaryModel: 'qwen3.8:27b-mlx' });
   expect(await listings(page)).toBe(0);
   await key(page, 'Meta+Comma');
   await expect(settings(page)).toBeVisible();

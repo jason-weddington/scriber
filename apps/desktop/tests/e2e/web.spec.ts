@@ -3164,6 +3164,47 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
   } finally {
     await server.close();
   }
+
+  // Fresh WebSocket defaults start unset ('') and stay unset on unrelated saves, distinct from installed sample names.
+  let freshSaved: Settings | null = null;
+  const freshServer = await startStandInServer({
+    distDir: testDistDir,
+    version: '0.12.0-web3-fresh',
+    onCall: (ctx) => {
+      if (ctx.call === 'settings_set') {
+        freshSaved = structuredClone(ctx.args.settings as Settings);
+      }
+      return false;
+    },
+  });
+  try {
+    await openWeb(page, freshServer.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const cleanupButton = dialog.getByRole('button', { name: 'Post-processing model' });
+    const summaryButton = dialog.getByRole('button', { name: 'Title model' });
+    await expect(cleanupButton).toBeEnabled();
+    await expect(cleanupButton).toHaveText('Choose a model…');
+    await expect(summaryButton).toHaveText('Choose a model…');
+    await dialog.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' }).click();
+    await expect.poll(() => freshSaved).toEqual({
+      ...makeDefaultSettings(),
+      cleanup: true,
+      summaryModel: '',
+      cleanupModel: '',
+    });
+    await cleanupButton.click();
+    await dialog.getByRole('listbox', { name: 'Post-processing model' }).getByRole('option', { name: 'gemma3:4b', exact: true }).click();
+    await expect(cleanupButton).toHaveText('gemma3:4b');
+    await expect.poll(() => freshSaved).toEqual({
+      ...makeDefaultSettings(),
+      cleanup: true,
+      cleanupModel: 'gemma3:4b',
+      summaryModel: '',
+    });
+  } finally {
+    await freshServer.close();
+  }
 });
 
 // ---- Web 3 AC 8, AC 9, AC 10, AC 11, AC 14, AC 16: Connect UI lifecycle, validation, persistence, modal coordination, sanitization ----

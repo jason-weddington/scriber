@@ -29,7 +29,6 @@ import {
   MIN_FIX_CHARS,
   Mock,
   MOCK_DEFAULT_INPUT,
-  MOCK_DEFAULT_MODEL,
   MOCK_EFFECTIVE_MODEL,
   MOCK_INPUTS,
   MOCK_MANY_MODELS,
@@ -187,11 +186,13 @@ test.describe('the mock speaks the Rust JSON shapes', () => {
     const mock = new Mock('?library=2');
     const [entry] = await mock.libraryList();
     const settings = await mock.settingsGet();
-    for (const [name, value] of [
-      ['libraryEntry', entry],
-      ['settings', settings],
+    expect(shapes.settingsUnset?.summaryModel).toBe('');
+    expect(shapes.settingsUnset?.cleanupModel).toBe('');
+    for (const [name, examples, value] of [
+      ['libraryEntry', [shapes.libraryEntry ?? {}], entry],
+      ['settings', [shapes.settings ?? {}, shapes.settingsUnset ?? {}], settings],
     ] as const) {
-      const allowedTypes = types([shapes[name] ?? {}]);
+      const allowedTypes = types([...examples]);
       expect(Object.keys(value ?? {}).sort(), `${name} keys`).toEqual([...allowedTypes.keys()].sort());
       for (const [k, v] of Object.entries(value ?? {})) {
         expect(allowedTypes.get(k)?.has(typeof v), `${name} ${k}`).toBe(true);
@@ -587,7 +588,7 @@ async function session(mock: Mock): Promise<void> {
 }
 
 test('a finished session is archived with its excerpt, then summarized', async () => {
-  const mock = new Mock('');
+  const mock = new Mock('?summaryModel=gemma3:4b');
   mock.handle.hold('summarize');
   const events: Snapshot[] = [];
   mock.onChange((s) => events.push(s));
@@ -602,6 +603,49 @@ test('a finished session is archived with its excerpt, then summarized', async (
   expect(events.at(-1)?.libraryRevision).toBe(2);
 });
 
+test('unset cleanup and summary models independently suppress only their own job through completion', async () => {
+  // 1. Named cleanup + unset summary: cleanup holds before finishing; summary never runs even after release.
+  const cleanOnly = new Mock('?cleanup=on&cleanupModel=gemma3:4b');
+  cleanOnly.handle.hold('cleanup');
+  cleanOnly.handle.hold('summarize');
+  await session(cleanOnly);
+  expect([cleanOnly.snapshot().phase, cleanOnly.snapshot().postProcessing]).toEqual(['transcribing', true]);
+  expect(cleanOnly.handle.copied).toEqual([]);
+  cleanOnly.handle.release('cleanup');
+  await settled();
+  expect([cleanOnly.snapshot().phase, cleanOnly.snapshot().postProcessing, cleanOnly.snapshot().text]).toEqual([
+    'finished',
+    false,
+    heard(0, false),
+  ]);
+  expect(cleanOnly.handle.copied).toEqual([heard(0, false)]);
+  expect(cleanOnly.snapshot().libraryRevision).toBe(1);
+  expect((await cleanOnly.libraryList())[0]?.summary).toBe('This is part 1 of the...');
+  cleanOnly.handle.release('summarize');
+  await settled();
+  expect(cleanOnly.snapshot().libraryRevision, 'unset title keeps libraryRevision at 1').toBe(1);
+  expect((await cleanOnly.libraryList())[0]?.summary, 'unset title keeps excerpt').toBe('This is part 1 of the...');
+
+  // 2. Unset cleanup + named summary: cleanup hold cannot block finish; named title completes when released.
+  const summaryOnly = new Mock('?cleanup=on&summaryModel=gemma3:4b');
+  summaryOnly.handle.hold('cleanup');
+  summaryOnly.handle.hold('summarize');
+  await session(summaryOnly);
+  expect([summaryOnly.snapshot().phase, summaryOnly.snapshot().postProcessing, summaryOnly.snapshot().text]).toEqual([
+    'finished',
+    false,
+    heard(0, false),
+  ]);
+  expect(summaryOnly.handle.copied).toEqual([heard(0, false)]);
+  expect(summaryOnly.snapshot().libraryRevision).toBe(1);
+  expect((await summaryOnly.libraryList())[0]?.summary).toBe('This is part 1 of the...');
+  summaryOnly.handle.release('summarize');
+  await settled();
+  expect(summaryOnly.snapshot().libraryRevision, 'named title bumps libraryRevision').toBe(2);
+  expect((await summaryOnly.libraryList())[0]?.summary, 'named title replaces excerpt').toBe(MOCK_SUMMARY);
+  summaryOnly.handle.release('cleanup');
+});
+
 test('colliding ids take a suffix and list newest first', async () => {
   const mock = new Mock('?summaries=off');
   for (let i = 0; i < 3; i++) await session(mock);
@@ -613,7 +657,7 @@ test('colliding ids take a suffix and list newest first', async () => {
 });
 
 test('summaries off, or Ollama down, keep the excerpt; nothing is archived from an empty session', async () => {
-  for (const params of ['?summaries=off', '?ollama=down']) {
+  for (const params of ['?summaries=off&summaryModel=gemma3:4b', '?ollama=down&summaryModel=gemma3:4b']) {
     const mock = new Mock(params);
     await session(mock);
     await settled();
@@ -626,14 +670,14 @@ test('summaries off, or Ollama down, keep the excerpt; nothing is archived from 
 
 test('settings round-trip, and the library calls fail on request', async () => {
   const mock = new Mock('?libraryOpen=0&summaries=off');
-  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false });
+  expect(await mock.settingsGet()).toEqual({ summaries: false, libraryOpen: false, vocabulary: MOCK_VOCABULARY, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false });
   expect(await mock.settingsSet({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false })).toEqual({
     summaries: true,
     libraryOpen: true,
     vocabulary: '/x/terms.txt',
     cleanup: true,
     summaryModel: 'gemma3:4b',
-    cleanupModel: MOCK_DEFAULT_MODEL,
+    cleanupModel: '',
     libraryWidth: 220,
     inputDevice: '',
     silenceSplitMs: 0,
@@ -641,7 +685,7 @@ test('settings round-trip, and the library calls fail on request', async () => {
     learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
     modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false,
   });
-  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: MOCK_DEFAULT_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false });
+  expect(await mock.settingsGet()).toEqual({ summaries: true, libraryOpen: true, vocabulary: '/x/terms.txt', cleanup: true, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(mock.libraryGet('../segments')).rejects.toThrow(NOT_IN_LIBRARY);
   for (const call of ['library_list', 'library_get', 'library_copy', 'settings_get', 'settings_set'] as const) {
     const failing = new Mock(`?fail=${call}&library=1`);
@@ -710,8 +754,8 @@ test('the vocabulary file is kept like the engine keeps it', async () => {
     libraryOpen: true,
     vocabulary: MOCK_VOCABULARY,
     cleanup: false,
-    summaryModel: MOCK_DEFAULT_MODEL,
-    cleanupModel: MOCK_DEFAULT_MODEL,
+    summaryModel: '',
+    cleanupModel: '',
     libraryWidth: 220,
     inputDevice: '',
     silenceSplitMs: 0,
@@ -753,7 +797,7 @@ test('cleanup starts off, or on with ?cleanup=on', async () => {
 });
 
 test('with cleanup on, a held cleanup keeps the session transcribing until released', async () => {
-  const mock = new Mock('?cleanup=on');
+  const mock = new Mock('?cleanup=on&cleanupModel=gemma3:4b');
   mock.handle.hold('cleanup');
   const events: Snapshot[] = [];
   mock.onChange((s) => events.push(s));
@@ -775,7 +819,7 @@ test('with cleanup on, a held cleanup keeps the session transcribing until relea
 });
 
 test('postProcessing waits for the last segment, and is false with cleanup off', async () => {
-  const mock = new Mock('?cleanup=on');
+  const mock = new Mock('?cleanup=on&cleanupModel=gemma3:4b');
   mock.handle.hold('cleanup');
   mock.handle.hold('transcribe');
   await session(mock);
@@ -868,26 +912,29 @@ test('opening the vocabulary file records the resolved path, or fails like the e
 test('the models are kept like the engine keeps them', async () => {
   const mock = new Mock('');
   const got = await mock.settingsGet();
-  expect([got.summaryModel, got.cleanupModel], 'the defaults, by name').toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
+  expect([got.summaryModel, got.cleanupModel], 'unset by default').toEqual(['', '']);
   expect((await new Mock('?summaryModel=llama3:70b').settingsGet()).summaryModel).toBe('llama3:70b');
   expect((await new Mock('?cleanupModel=llama3:70b').settingsGet()).cleanupModel).toBe('llama3:70b');
   const base = { summaries: true, libraryOpen: true, vocabulary: '', cleanup: false, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED_VOCABULARY, modelFolder: DEFAULT_MODEL_FOLDER, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, pauseShortcut: DEFAULT_PAUSE_SHORTCUT, copySound: true, speechModel: '', autoCheckUpdates: false };
+  // Saving '' while unset keeps both unset.
+  const stillUnset = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
+  expect([stillUnset.summaryModel, stillUnset.cleanupModel], "'' keeps unset").toEqual(['', '']);
   await mock.settingsSet({ ...base, summaryModel: 'gemma3:4b', cleanupModel: 'llama3:8b' });
   const kept = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
   expect([kept.summaryModel, kept.cleanupModel], "'' keeps them").toEqual(['gemma3:4b', 'llama3:8b']);
-  await mock.settingsSet({ ...base, summaryModel: MOCK_DEFAULT_MODEL, cleanupModel: MOCK_DEFAULT_MODEL });
-  // Stored as '': a later '' keeps the default rather than an old model.
-  const after = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false });
-  expect([after.summaryModel, after.cleanupModel]).toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
+  await mock.settingsSet({ ...base, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx' });
+  // Ordinary saved model names persist verbatim and are kept by ''.
+  const after = await mock.settingsSet({ ...base, summaryModel: '', cleanupModel: '' });
+  expect([after.summaryModel, after.cleanupModel]).toEqual(['qwen3.8:27b-mlx', 'qwen3.8:27b-mlx']);
   const read = await mock.settingsGet();
-  expect([read.summaryModel, read.cleanupModel]).toEqual([MOCK_DEFAULT_MODEL, MOCK_DEFAULT_MODEL]);
+  expect([read.summaryModel, read.cleanupModel]).toEqual(['qwen3.8:27b-mlx', 'qwen3.8:27b-mlx']);
   expect(
     mock.handle.saved.map((s) => s.summaryModel),
     'saved as sent',
-  ).toEqual(['gemma3:4b', '', MOCK_DEFAULT_MODEL, '']);
+  ).toEqual(['', 'gemma3:4b', '', 'qwen3.8:27b-mlx', '']);
 });
 
-test('the installed models are listed, counted, and fail under ?ollama=down', async () => {
+test('the installed models are listed, counted, empty under ?ollama=none, and fail under ?ollama=down', async () => {
   const mock = new Mock('');
   const handle = mock.handle;
   expect(handle.modelListings).toBe(0);
@@ -895,6 +942,9 @@ test('the installed models are listed, counted, and fail under ?ollama=down', as
   expect(handle.modelListings).toBe(1);
   expect(await mock.ollamaModels()).toEqual(MOCK_MODELS);
   expect(handle.modelListings).toBe(2);
+  const none = new Mock('?ollama=none');
+  expect(await none.ollamaModels()).toEqual([]);
+  expect(none.handle.modelListings).toBe(1);
   const down = new Mock('?ollama=down');
   await expect(down.ollamaModels()).rejects.toThrow(/^Local AI needs Ollama: connection refused\.$/);
   expect(down.handle.modelListings).toBe(1);

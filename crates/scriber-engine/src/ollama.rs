@@ -190,12 +190,18 @@ fn parse_json(authenticated: bool, text: &str) -> Result<Value, PortError> {
 }
 
 impl Ollama {
-    /// `chosen`, or the default model when it is empty.
-    fn model_for<'a>(&'a self, chosen: &'a str) -> &'a str {
-        if chosen.is_empty() {
-            &self.model
+    /// `chosen`, or the default model when `chosen` is empty; rejects a
+    /// resolved empty or whitespace-only name before any HTTP request is sent.
+    fn model_for<'a>(&'a self, chosen: &'a str) -> Result<&'a str, PortError> {
+        let resolved = if chosen.is_empty() {
+            self.model.as_str()
         } else {
             chosen
+        };
+        if resolved.trim().is_empty() {
+            Err(PortError("no Ollama model is configured".to_string()))
+        } else {
+            Ok(resolved)
         }
     }
 
@@ -270,12 +276,14 @@ impl Ollama {
 
 impl Warmer for Ollama {
     fn warm(&self, model: &str) -> Result<(), PortError> {
-        let body = json!({"model": self.model_for(model), "keep_alive": KEEP_ALIVE});
+        let model = self.model_for(model)?;
+        let body = json!({"model": model, "keep_alive": KEEP_ALIVE});
         self.generate(&body, self.timeout)
     }
 
     fn release(&self, model: &str) -> Result<(), PortError> {
-        let body = json!({"model": self.model_for(model), "keep_alive": 0});
+        let model = self.model_for(model)?;
+        let body = json!({"model": model, "keep_alive": 0});
         self.generate(&body, self.timeout.min(RELEASE_TIMEOUT))
     }
 }
@@ -299,12 +307,14 @@ fn after_think(content: &str) -> Result<String, PortError> {
 
 impl Summarizer for Ollama {
     fn summarize(&self, model: &str, transcript: &str) -> Result<String, PortError> {
-        self.chat(self.model_for(model), SYSTEM_PROMPT, transcript, None)
+        let model = self.model_for(model)?;
+        self.chat(model, SYSTEM_PROMPT, transcript, None)
     }
 }
 
 impl Cleaner for Ollama {
     fn clean(&self, model: &str, system: &str, request: &str) -> Result<cleanup::Reply, PortError> {
+        let model = self.model_for(model)?;
         let schema = json!({
             "type": "object",
             "properties": {
@@ -324,7 +334,7 @@ impl Cleaner for Ollama {
             },
             "required": ["replacements", "learned", "transcript"],
         });
-        let content = self.chat(self.model_for(model), system, request, Some(&schema))?;
+        let content = self.chat(model, system, request, Some(&schema))?;
         reply_field(&content, !self.send_keep_alive, self.api_key.is_some())
     }
 }

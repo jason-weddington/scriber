@@ -127,6 +127,25 @@
     "speechModel": "parakeet-tdt-0.6b-v3",
     "autoCheckUpdates": false
   },
+  "settingsUnset": {
+    "summaries": true,
+    "libraryOpen": true,
+    "vocabulary": "/data/vocabulary.txt",
+    "cleanup": false,
+    "summaryModel": "",
+    "cleanupModel": "",
+    "libraryWidth": 220,
+    "inputDevice": "",
+    "silenceSplitMs": 0,
+    "keepSegments": false,
+    "learnedVocabulary": "/data/learned.txt",
+    "modelFolder": "/data/models",
+    "toggleShortcut": "Opt+Cmd+D",
+    "pauseShortcut": "Opt+Cmd+P",
+    "copySound": true,
+    "speechModel": "",
+    "autoCheckUpdates": false
+  },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",
     "others": ["AirPods Pro", "MacBook Pro Microphone"]

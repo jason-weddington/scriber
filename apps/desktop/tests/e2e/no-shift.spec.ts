@@ -87,7 +87,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
         test('post-processing', async ({ page }) => {
           await page.setViewportSize(size);
-          await open(page, { cleanup: 'on', hold: 'cleanup' });
+          await open(page, { cleanup: 'on', cleanupModel: 'gemma3:4b', hold: 'cleanup' });
           await hold(page, 'transcribe');
           await press(page, 'New', 'Record', 'Done');
           await expect(status(page)).toHaveText('Transcribing the last 1 part…');
@@ -194,15 +194,56 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await about.scrollIntoViewIfNeeded();
           await nextFrame(page);
           await expectNoShift(page, page.getByRole('dialog'), async () => {
-            await expectNoShift(page, page.locator('#summary-model'), async () => {
-              await expectNoShift(page, about, async () => {
-                await release(page, 'ollama_models');
-                await expect(page.getByText('Local AI needs Ollama. Start Ollama, then reopen Settings.')).toBeVisible();
+            await expectNoShift(page, page.locator('#cleanup-model'), async () => {
+              await expectNoShift(page, page.locator('#summary-model'), async () => {
+                await expectNoShift(page, about, async () => {
+                  await release(page, 'ollama_models');
+                  await expect(page.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.')).toBeVisible();
+                });
               });
             });
           });
           expect(await page.locator('.settings .note').evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
           await rowHeight(page);
+        });
+
+        test('settings settled populated vs Ollama unavailable keep identical control positions', async ({ page }) => {
+          await page.setViewportSize(size);
+          const downPage = await page.context().newPage();
+          await downPage.setViewportSize(size);
+          try {
+            await open(page);
+            await open(downPage, { ollama: 'down' });
+            await button(page, 'Settings').click();
+            await button(downPage, 'Settings').click();
+            await expect(page.locator('#summary-model')).toBeEnabled();
+            await expect(downPage.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.')).toBeVisible();
+            for (const p of [page, downPage]) {
+              await p.locator('#settings .settings-body').evaluate((el) => {
+                el.scrollTop = el.scrollHeight;
+              });
+              await nextFrame(p);
+            }
+            for (const sel of [
+              '#cleanup-model',
+              '#summary-model',
+              '#settings .status-row',
+              '#settings .about',
+            ]) {
+              await expectSameBox(page.locator(sel), downPage.locator(sel));
+            }
+            for (const switchName of [
+              'Enable post-processing with local AI (Ollama)',
+              'Generate library titles with local AI (Ollama)',
+            ]) {
+              await expectSameBox(
+                page.getByRole('switch', { name: switchName }),
+                downPage.getByRole('switch', { name: switchName }),
+              );
+            }
+          } finally {
+            await downPage.close();
+          }
         });
 
         test('settings save failure', async ({ page }) => {
@@ -372,5 +413,44 @@ for (const colorScheme of ['light', 'dark'] as const) {
         });
       });
     }
+
+    test('iPhone settings settled populated vs Ollama unavailable keep identical control positions and two unclipped note lines', async ({
+      page,
+    }) => {
+      const iphone = { width: 390, height: 844 };
+      await page.setViewportSize(iphone);
+      const downPage = await page.context().newPage();
+      await downPage.setViewportSize(iphone);
+      try {
+        await open(page);
+        await open(downPage, { ollama: 'down' });
+        await button(page, 'Settings').click();
+        await button(downPage, 'Settings').click();
+        await expect(page.locator('#summary-model')).toBeEnabled();
+        const note = downPage.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.');
+        await expect(note).toBeVisible();
+        for (const p of [page, downPage]) {
+          await p.locator('#settings .settings-body').evaluate((el) => {
+            el.scrollTop = el.scrollHeight;
+          });
+          await nextFrame(p);
+        }
+        for (const sel of ['#cleanup-model', '#summary-model', '#settings .status-row', '#settings .about']) {
+          await expectSameBox(page.locator(sel), downPage.locator(sel));
+        }
+        const noteMetrics = await downPage.locator('#settings .note').evaluate((el) => {
+          const style = getComputedStyle(el);
+          const lineHeight = parseFloat(style.lineHeight);
+          return {
+            unclippedY: el.scrollHeight <= el.clientHeight,
+            unclippedX: el.scrollWidth <= el.clientWidth,
+            lines: Math.round(el.scrollHeight / lineHeight),
+          };
+        });
+        expect(noteMetrics).toEqual({ unclippedY: true, unclippedX: true, lines: 2 });
+      } finally {
+        await downPage.close();
+      }
+    });
   });
 }

@@ -45,7 +45,7 @@ async function dictate(page: Page): Promise<void> {
 }
 
 test('a finished session appears at the top with its excerpt, then its summary', async ({ page }) => {
-  await open(page);
+  await open(page, { summaryModel: 'gemma3:4b' });
   await expect(drawer(page)).toContainText('No recordings yet.');
   await hold(page, 'summarize');
   await dictate(page);
@@ -60,7 +60,7 @@ test('a finished session appears at the top with its excerpt, then its summary',
   await expect(page.getByText(/ollama|summar/i).filter({ visible: true })).toHaveCount(0);
 });
 
-for (const params of [{ summaries: 'off' }, { ollama: 'down' }]) {
+for (const params of [{ summaries: 'off', summaryModel: 'gemma3:4b' }, { ollama: 'down', summaryModel: 'gemma3:4b' }]) {
   test(`with ${JSON.stringify(params)} the row keeps its excerpt`, async ({ page }) => {
     await open(page, params);
     await dictate(page);
@@ -81,7 +81,7 @@ test('turning summaries off in the settings keeps the next excerpt', async ({ pa
   await expect(button(page, 'Settings')).not.toHaveAttribute('aria-controls', /.*/);
   await expect(summarySwitch(page)).toBeChecked();
   await summarySwitch(page).uncheck();
-  await expect.poll(() => saved(page)).toEqual([{ summaries: false, libraryOpen: true, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false }]);
+  await expect.poll(() => saved(page)).toEqual([{ summaries: false, libraryOpen: true, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false }]);
   await page.keyboard.press('Escape');
   await expect(summarySwitch(page)).toBeHidden();
   await dictate(page);
@@ -150,8 +150,8 @@ test('the Library button hides and shows the drawer and saves the choice', async
   await expect
     .poll(() => saved(page))
     .toEqual([
-      { summaries: true, libraryOpen: false, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false },
-      { summaries: true, libraryOpen: true, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false },
+      { summaries: true, libraryOpen: false, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false },
+      { summaries: true, libraryOpen: true, vocabulary: '/mock/data/vocabulary.txt', cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: '/mock/data/learned.txt', modelFolder: '/mock/data/models', toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false },
     ]);
 });
 

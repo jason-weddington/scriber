@@ -1173,4 +1173,52 @@ mod tests {
         accepted.recv_timeout(Duration::from_secs(5)).unwrap();
         server.join().unwrap();
     }
+
+    #[test]
+    fn blank_resolved_models_fail_validation_with_zero_loopback_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let want = scriber_engine::PortError("no Ollama model is configured".to_string());
+        let timeout = Duration::from_millis(200);
+
+        let assert_no_connection = |label: &str| {
+            let err = listener
+                .accept()
+                .expect_err(&format!("{label}: expected zero loopback connections"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{label}: listener accept should return WouldBlock"
+            );
+        };
+
+        for (label, fallback, chosen) in [
+            ("empty fallback + empty selection", "", ""),
+            ("whitespace fallback + empty selection", " \t\n", ""),
+            (
+                "valid fallback + whitespace explicit selection",
+                "gemma3:4b",
+                "   \t",
+            ),
+        ] {
+            let client = Ollama::with_timeout(&base, fallback, timeout);
+
+            let sum_err = client.summarize(chosen, "Check the board.").unwrap_err();
+            assert_eq!(sum_err, want, "{label}: summarize error");
+            assert_no_connection(&format!("{label}: summarize"));
+
+            let clean_err = client.clean(chosen, "S", "R").unwrap_err();
+            assert_eq!(clean_err, want, "{label}: clean error");
+            assert_no_connection(&format!("{label}: clean"));
+
+            let warm_err = client.warm(chosen).unwrap_err();
+            assert_eq!(warm_err, want, "{label}: warm error");
+            assert_no_connection(&format!("{label}: warm"));
+
+            let rel_err = client.release(chosen).unwrap_err();
+            assert_eq!(rel_err, want, "{label}: release error");
+            assert_no_connection(&format!("{label}: release"));
+        }
+    }
 }

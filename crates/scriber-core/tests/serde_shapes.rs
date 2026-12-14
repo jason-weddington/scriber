@@ -212,6 +212,28 @@ mod tests {
                 auto_check_updates: false,
             },
         );
+        round_trip(
+            "settingsUnset",
+            &Settings {
+                summaries: true,
+                library_open: true,
+                vocabulary: "/data/vocabulary.txt".to_string(),
+                cleanup: false,
+                summary_model: String::new(),
+                cleanup_model: String::new(),
+                library_width: 220,
+                input_device: String::new(),
+                silence_split_ms: 0,
+                keep_segments: false,
+                learned_vocabulary: "/data/learned.txt".to_string(),
+                model_folder: "/data/models".to_string(),
+                toggle_shortcut: "Opt+Cmd+D".to_string(),
+                pause_shortcut: "Opt+Cmd+P".to_string(),
+                copy_sound: true,
+                speech_model: String::new(),
+                auto_check_updates: false,
+            },
+        );
         let settings = Settings {
             summaries: true,
             library_open: true,

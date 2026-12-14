@@ -109,7 +109,7 @@ test('Browse picks another file and saves it', async ({ page }) => {
   await expect(path(page)).toHaveValue(PICKED_NAME);
   await expect(path(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current file').toEqual([DEFAULT]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -158,7 +158,7 @@ test('Browse picks another learned vocabulary file and saves it', async ({ page 
   await expect(learnedPath(page)).toHaveValue(PICKED_NAME);
   await expect(learnedPath(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current learned file').toEqual([DEFAULT_LEARNED]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -206,7 +206,7 @@ test('Browse picks another model folder and saves it', async ({ page }) => {
   await expect(modelPath(page)).toHaveValue('Models');
   await expect(modelPath(page)).toHaveAttribute('title', PICKED_MODEL);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current folder').toEqual([DEFAULT_MODEL]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -264,7 +264,7 @@ test('post-processing starts off and turning it on saves it', async ({ page }) =
   await expect(cleanupSwitch(page)).toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -285,7 +285,7 @@ test('the copy sound starts on and turning it off saves it', async ({ page }) =>
   await expect(copySoundSwitch(page)).not.toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'qwen3.8:27b-mlx', cleanupModel: 'qwen3.8:27b-mlx', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, speechModel: '', autoCheckUpdates: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -312,8 +312,8 @@ test('an ordinary settings edit preserves an already-true autoCheckUpdates prefe
       libraryOpen: true,
       vocabulary: DEFAULT,
       cleanup: true,
-      summaryModel: 'qwen3.8:27b-mlx',
-      cleanupModel: 'qwen3.8:27b-mlx',
+      summaryModel: '',
+      cleanupModel: '',
       libraryWidth: 220,
       inputDevice: '',
       silenceSplitMs: 0,
@@ -330,7 +330,7 @@ test('an ordinary settings edit preserves an already-true autoCheckUpdates prefe
 });
 
 test('with post-processing on, the transcript waits for the cleanup', async ({ page }) => {
-  await open(page, { cleanup: 'on', hold: 'cleanup' });
+  await open(page, { cleanup: 'on', cleanupModel: 'gemma3:4b', hold: 'cleanup' });
   await press(page, 'New', 'Record', 'Done');
   await expect(status(page)).toHaveText('Post-processing with local AI…');
   expect(await copied(page)).toEqual([]);
@@ -339,9 +339,11 @@ test('with post-processing on, the transcript waits for the cleanup', async ({ p
   await expect.poll(() => copied(page)).toEqual(['This is part 1 of the dictation.']);
 });
 
-const MODEL = 'qwen3.8:27b-mlx';
-const MODELS = ['gemma3:4b', MODEL];
-const DOWN_NOTE = 'Local AI needs Ollama. Start Ollama, then reopen Settings.';
+const SAMPLE_MODEL = 'qwen3.8:27b-mlx';
+const MODELS = ['gemma3:4b', SAMPLE_MODEL];
+const CHOOSE_PLACEHOLDER = 'Choose a model…';
+const NO_MODELS_PLACEHOLDER = 'No models installed';
+const DOWN_NOTE = 'Local AI needs Ollama. Install or start Ollama, then reopen Settings.';
 
 function summaryModel(page: Page) {
   return page.getByRole('button', { name: 'Title model' });
@@ -397,49 +399,116 @@ async function listings(page: Page): Promise<number | undefined> {
   return page.evaluate(() => window.__mockBridge?.modelListings);
 }
 
-test('the model dropdowns list the installed models, with the default chosen', async ({ page }) => {
+test('the model dropdowns list the installed models with muted placeholder when none is chosen', async ({ page }) => {
   await openSettings(page);
+  const mutedColor = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--muted)';
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
   for (const [trigger, id, label] of [
     [summaryModel(page), 'summary-model', 'Title model'],
     [cleanupModel(page), 'cleanup-model', 'Post-processing model'],
   ] as const) {
     await expect(trigger).toBeEnabled();
     await expect(trigger).toHaveAttribute('id', id);
-    await expect(trigger).toHaveText(MODEL);
-    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
+    await expect(trigger).toHaveText(CHOOSE_PLACEHOLDER);
+    await expect(trigger).not.toHaveAttribute('title', /.*/);
+    const val = trigger.locator('.dropdown-value');
+    await expect(val).toHaveClass(/\bplaceholder\b/);
+    await expect(val).toHaveCSS('color', mutedColor);
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [] });
   }
 });
 
-test('choosing a model saves it', async ({ page }) => {
+test('choosing a model saves it, persists across reopen, and displays its checkmark', async ({ page }) => {
   await openSettings(page);
   await chooseDropdownOption(page, summaryModel(page), 'Title model', 'gemma3:4b');
   await expect(summaryModel(page)).toHaveText('gemma3:4b');
+  await expect(summaryModel(page).locator('.dropdown-value')).not.toHaveClass(/\bplaceholder\b/);
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
-  await chooseDropdownOption(page, cleanupModel(page), 'Post-processing model', 'gemma3:4b');
-  await expect(cleanupModel(page)).toHaveText('gemma3:4b');
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+  await chooseDropdownOption(page, cleanupModel(page), 'Post-processing model', SAMPLE_MODEL);
+  await expect(cleanupModel(page)).toHaveText(SAMPLE_MODEL);
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: 'gemma3:4b', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: SAMPLE_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false });
   await expect(alert(page)).toHaveCount(0);
+
+  // Close and reopen Settings: saved selections persist with ✓ in each open list.
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await expect(summaryModel(page)).toBeHidden();
+  await button(page, 'Settings').click();
+  await expect(summaryModel(page)).toBeEnabled();
+  await expect(summaryModel(page)).toHaveText('gemma3:4b');
+  await expect(cleanupModel(page)).toHaveText(SAMPLE_MODEL);
+  for (const [trigger, label, chosen] of [
+    [summaryModel(page), 'Title model', 'gemma3:4b'],
+    [cleanupModel(page), 'Post-processing model', SAMPLE_MODEL],
+  ] as const) {
+    await trigger.scrollIntoViewIfNeeded();
+    await trigger.click();
+    const listbox = page.getByRole('listbox', { name: label });
+    const selectedOpt = listbox.locator('[role="option"][aria-selected="true"]');
+    await expect(selectedOpt).toHaveCount(1);
+    await expect(selectedOpt.locator('.dropdown-text')).toHaveText(chosen);
+    await expect(selectedOpt.locator('.check')).toHaveText('✓');
+    await page.keyboard.press('Escape');
+    await expect(listbox).toHaveCount(0);
+  }
 });
 
-test('a saved model that is not installed is still shown, marked', async ({ page }) => {
-  await openSettings(page, { summaryModel: 'llama3:70b' });
+test('a saved model that is not installed is still shown, marked, alongside installed saved names', async ({ page }) => {
+  await openSettings(page, { summaryModel: 'llama3:70b', cleanupModel: 'gemma3:4b' });
   await expect(summaryModel(page)).toBeEnabled();
   await expect(summaryModel(page)).toHaveText('llama3:70b (not installed)');
+  await expect(cleanupModel(page)).toHaveText('gemma3:4b');
   expect(await readDropdownOptions(page, summaryModel(page), 'Title model')).toEqual({
     texts: ['llama3:70b (not installed)', ...MODELS],
     selected: ['llama3:70b (not installed)'],
   });
+  expect(await readDropdownOptions(page, cleanupModel(page), 'Post-processing model')).toEqual({
+    texts: MODELS,
+    selected: ['gemma3:4b'],
+  });
+});
+
+test('when Ollama returns no models installed, both dropdowns are disabled with placeholder while switches stay usable', async ({
+  page,
+}) => {
+  await openSettings(page, { ollama: 'none' });
+  await expect(page.getByText(DOWN_NOTE)).toHaveCount(0);
+  await expect(cleanupSwitch(page)).toBeEnabled();
+  await expect(summarySwitch(page)).toBeEnabled();
+  for (const [trigger, labelFor] of [
+    [cleanupModel(page), 'cleanup-model'],
+    [summaryModel(page), 'summary-model'],
+  ] as const) {
+    await expect(trigger).toBeDisabled();
+    await expect(trigger).toHaveText(NO_MODELS_PLACEHOLDER);
+    await expect(trigger.locator('.dropdown-value')).toHaveClass(/\bplaceholder\b/);
+    await expect(trigger).toHaveCSS('opacity', '0.45');
+    await expect(page.locator(`#settings label[for="${labelFor}"]`)).toHaveCSS('opacity', '0.45');
+  }
+  await cleanupSwitch(page).click();
+  await expect(cleanupSwitch(page)).toBeChecked();
+  await summarySwitch(page).click();
+  await expect(summarySwitch(page)).not.toBeChecked();
+  await expect
+    .poll(async () => (await saved(page)).at(-1))
+    .toMatchObject({ cleanup: true, summaries: false, cleanupModel: '', summaryModel: '' });
 });
 
 test('while the models are listed the panel is open and the dropdowns wait', async ({ page }) => {
   await openSettings(page, { hold: 'ollama_models' });
   for (const trigger of [summaryModel(page), cleanupModel(page)]) {
     await expect(trigger).toBeDisabled();
-    await expect(trigger).toHaveText(MODEL);
+    await expect(trigger).toHaveText(CHOOSE_PLACEHOLDER);
   }
   await expect(summarySwitch(page)).toBeEnabled();
   await expect(cleanupSwitch(page)).toBeEnabled();
@@ -451,25 +520,41 @@ test('while the models are listed the panel is open and the dropdowns wait', asy
     [cleanupModel(page), 'Post-processing model'],
   ] as const) {
     await expect(trigger).toBeEnabled();
-    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [] });
   }
 });
 
-test('without Ollama the dropdowns are disabled, the switches are not, and one line says why', async ({ page }) => {
+test('without Ollama all four Local AI controls are disabled and faded to 0.45, and one line says why', async ({ page }) => {
   await openSettings(page, { ollama: 'down' });
   const note = page.getByText(DOWN_NOTE);
   await expect(note).toBeVisible();
   await expect(note).toHaveAttribute('title', 'Local AI needs Ollama: connection refused.');
-  for (const trigger of [summaryModel(page), cleanupModel(page)]) {
-    await expect(trigger).toBeDisabled();
-    await expect(trigger).toHaveText(MODEL);
+  for (const sw of [cleanupSwitch(page), summarySwitch(page)]) {
+    await expect(sw).toBeDisabled();
+    await expect(sw.locator('xpath=ancestor::label[1]')).toHaveCSS('opacity', '0.45');
   }
-  await expect(summarySwitch(page)).toBeEnabled();
-  await expect(cleanupSwitch(page)).toBeEnabled();
+  for (const [trigger, labelFor] of [
+    [cleanupModel(page), 'cleanup-model'],
+    [summaryModel(page), 'summary-model'],
+  ] as const) {
+    await expect(trigger).toBeDisabled();
+    await expect(trigger).toHaveText(CHOOSE_PLACEHOLDER);
+    await expect(trigger).not.toHaveAttribute('title', /.*/);
+    await expect(trigger).toHaveCSS('opacity', '0.45');
+    await expect(page.locator(`#settings label[for="${labelFor}"]`)).toHaveCSS('opacity', '0.45');
+  }
   await expect(page.getByText('not installed')).toHaveCount(0);
-  await summarySwitch(page).click();
-  await expect(summarySwitch(page)).not.toBeChecked();
-  await expect.poll(async () => ((await saved(page)).at(-1) as { summaries?: boolean } | undefined)?.summaries).toBe(false);
+  expect(await saved(page)).toEqual([]);
+});
+
+test('without Ollama a saved model name is still displayed disabled without not-installed marker', async ({ page }) => {
+  await openSettings(page, { ollama: 'down', summaryModel: 'gemma3:4b', cleanupModel: 'llama3:70b' });
+  await expect(page.getByText(DOWN_NOTE)).toBeVisible();
+  await expect(summaryModel(page)).toBeDisabled();
+  await expect(summaryModel(page)).toHaveText('gemma3:4b');
+  await expect(cleanupModel(page)).toBeDisabled();
+  await expect(cleanupModel(page)).toHaveText('llama3:70b');
+  await expect(page.getByText('not installed')).toHaveCount(0);
 });
 
 test('the models are listed each time the modal opens, and only then', async ({ page }) => {
@@ -536,7 +621,7 @@ test('a stale listing is dropped and the latest one wins', async ({ page }) => {
     [cleanupModel(page), 'Post-processing model'],
   ] as const) {
     await expect(trigger).toBeEnabled();
-    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [MODEL] });
+    expect(await readDropdownOptions(page, trigger, label)).toEqual({ texts: MODELS, selected: [] });
   }
 });
 

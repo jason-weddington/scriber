@@ -27,9 +27,10 @@
 //   ?libraryWidth=<n>   the drawer starts at that width in the settings
 //   ?ollama=down          the summarizer fails, so each entry keeps its excerpt, and ollama_models
 //                         rejects with "Local AI needs Ollama: connection refused."
+//   ?ollama=none          ollama_models succeeds with an empty list [] (Ollama running, no models installed)
 //   ?manyModels=1         ollama_models answers a long list of 12 installed models (MOCK_MANY_MODELS)
-//   ?summaryModel=<name>  the summary model starts as that name in the settings (else '', the default)
-//   ?cleanupModel=<name>  the post-processing model starts as that name in the settings (else '')
+//   ?summaryModel=<name>  the summary model starts as that name in the settings (else '', unset)
+//   ?cleanupModel=<name>  the post-processing model starts as that name in the settings (else '', unset)
 //   ?cleanup=on           post-processing with the local model starts on in the settings
 //   ?inputs=many          input_devices answers MOCK_DEFAULT_INPUT and 30 others, Microphone 01 to Microphone 30
 //   ?inputs=long          input_devices answers MOCK_DEFAULT_INPUT and one other with an 80-character name
@@ -70,11 +71,10 @@
 // the same way too, answered as DEFAULT_MODEL_FOLDER. Open in Text Editor appends
 // the resolved path to window.__mockBridge.opened, and Browse… the path its
 // open panel starts at to window.__mockBridge.browsed. The models are kept
-// like the engine keeps them: '' for the default (answered as
-// MOCK_DEFAULT_MODEL), settings_set's '' keeps the saved model and
-// MOCK_DEFAULT_MODEL is saved as ''. ollama_models answers MOCK_MODELS
-// ('ollama_models' holds it) and counts its calls in
-// window.__mockBridge.modelListings. Segment durations and the level and download timers run on
+// like the engine keeps them: '' when unset, settings_set's '' keeps the saved
+// model, and any non-empty name is saved verbatim. ollama_models answers
+// MOCK_MODELS ('ollama_models' holds it, ?ollama=none answers []) and counts
+// its calls in window.__mockBridge.modelListings. Segment durations and the level and download timers run on
 // Date.now() and setTimeout, so Playwright's clock controls them.
 // Learning (crates/scriber-core/src/learn.rs) is ported exactly below: learnCandidates, learnTerms,
 // rememberTerms and enforceTerms. The mock keeps its learned list in memory (it starts empty, and the
@@ -259,9 +259,6 @@ export const MOCK_PICK = '/mock/Documents/terms.txt';
 /** The engine's sentence when the text editor cannot open the glossary. */
 export const OPEN_FAILED = 'Could not open the vocabulary file: no text editor.';
 
-/** The engine's default Ollama model (DEFAULT_SUMMARY_MODEL), as answered for an unset choice. */
-export const MOCK_DEFAULT_MODEL = 'qwen3.8:27b-mlx';
-
 /** The models the mock Ollama has installed, sorted. */
 export const MOCK_MODELS: readonly string[] = ['gemma3:4b', 'qwen3.8:27b-mlx'];
 
@@ -419,10 +416,9 @@ export function storedPauseShortcut(value: string, toggle: string): string {
   return shortcutAria(DEFAULT_PAUSE_SHORTCUT) === shortcutAria(toggle) ? '' : DEFAULT_PAUSE_SHORTCUT;
 }
 
-/** The engine's write rule for a model: '' keeps the saved one, the default is saved as ''. */
+/** The engine's write rule for a model: '' keeps the saved one, any other name is saved verbatim. */
 function stored(sent: string, saved: string): string {
-  if (sent === '') return saved;
-  return sent === MOCK_DEFAULT_MODEL ? '' : sent;
+  return sent === '' ? saved : sent;
 }
 
 /** The core's learn::MAX_RUN_WORDS, MAX_RUNS, MIN_FIX_CHARS and MAX_LEARNED. */
@@ -728,6 +724,7 @@ export class Mock {
   private readonly picked: string | null;
   private readonly attempts = new Map<number, number>();
   private readonly ollamaDown: boolean;
+  private readonly ollamaNone: boolean;
   private readonly manyModels: boolean;
   private entries: (LibraryEntry & { transcript: string })[] = [];
   private libraryRevision = 0;
@@ -798,6 +795,7 @@ export class Mock {
     this.failing = params.get('fail');
     this.fullscreenOn = params.get('fullscreen') === '1';
     this.ollamaDown = params.get('ollama') === 'down';
+    this.ollamaNone = params.get('ollama') === 'none';
     this.manyModels = params.get('manyModels') === '1';
     const initialSpeechModel = parseSpeechModel(params.get('speechModel') ?? undefined);
     this.requestedModel = initialSpeechModel;
@@ -1011,13 +1009,13 @@ export class Mock {
     return this.resolved();
   }
 
-  /** The settings as the engine answers them: the glossary always a path, the models always named. */
+  /** The settings as the engine answers them: paths resolved, unset models stay ''. */
   private resolved(): Settings {
     return {
       ...this.settings,
       vocabulary: this.settings.vocabulary || MOCK_VOCABULARY,
-      summaryModel: this.settings.summaryModel || MOCK_DEFAULT_MODEL,
-      cleanupModel: this.settings.cleanupModel || MOCK_DEFAULT_MODEL,
+      summaryModel: this.settings.summaryModel,
+      cleanupModel: this.settings.cleanupModel,
       libraryWidth: storedWidth(this.settings.libraryWidth),
       silenceSplitMs: storedSplit(this.settings.silenceSplitMs),
       learnedVocabulary: this.settings.learnedVocabulary || DEFAULT_LEARNED_VOCABULARY,
@@ -1114,11 +1112,12 @@ export class Mock {
     };
   }
 
-  /** The installed Ollama models, or a rejection under ?ollama=down. */
+  /** The installed Ollama models, [] under ?ollama=none, or a rejection under ?ollama=down. */
   async ollamaModels(): Promise<string[]> {
     this.modelListings += 1;
     await this.gate('ollama_models');
     if (this.ollamaDown) throw new Error(OLLAMA_DOWN);
+    if (this.ollamaNone) return [];
     return this.manyModels ? [...MOCK_MANY_MODELS] : [...MOCK_MODELS];
   }
 
@@ -1400,7 +1399,7 @@ export class Mock {
       return;
     }
     const text = join(this.slots.map((s) => (s.state === 'heard' ? s.text : null)));
-    if (text !== '' && this.settings.cleanup) {
+    if (text !== '' && this.settings.cleanup && this.settings.cleanupModel.trim() !== '') {
       this.cleaning = true;
       void this.cleanup(this.session, text);
       return;
@@ -1442,7 +1441,7 @@ export class Mock {
     this.entries.push({ id, title: t, summary: excerpt(this.text), transcript: this.text });
     this.libraryRevision += 1;
     this.revision += 1;
-    if (this.settings.summaries) void this.summarize(id);
+    if (this.settings.summaries && this.settings.summaryModel.trim() !== '') void this.summarize(id);
   }
 
   /** The summary job: off the transcription path, keyed by id. */

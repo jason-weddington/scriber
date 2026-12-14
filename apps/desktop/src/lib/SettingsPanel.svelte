@@ -225,7 +225,7 @@
 
   /** A dropdown's options for the saved model `value`, as [value, text] pairs. */
   function options(value: string): [string, string][] {
-    if (listed === null) return [[value, value]];
+    if (listed === null) return value === '' ? [] : [[value, value]];
     const installed = listed.map((name): [string, string] => [name, name]);
     return value !== '' && !listed.includes(value) ? [[value, `${value} (not installed)`], ...installed] : installed;
   }
@@ -421,7 +421,7 @@
     <input
       type="checkbox"
       role="switch"
-      disabled={!settingsReady}
+      disabled={!settingsReady || ollamaDown}
       checked={settings.cleanup}
       onchange={(e) => {
         oncleanup(e.currentTarget.checked);
@@ -434,7 +434,8 @@
     bind:this={cleanupDropdown}
     id="cleanup-model"
     label="Post-processing model"
-    disabled={!settingsReady || listed === null}
+    disabled={!settingsReady || listed === null || listed.length === 0}
+    placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
     value={settings.cleanupModel}
     options={options(settings.cleanupModel)}
     onchange={oncleanupmodel}
@@ -443,7 +444,7 @@
     <input
       type="checkbox"
       role="switch"
-      disabled={!settingsReady}
+      disabled={!settingsReady || ollamaDown}
       checked={settings.summaries}
       onchange={(e) => {
         onsummaries(e.currentTarget.checked);
@@ -456,7 +457,8 @@
     bind:this={summaryDropdown}
     id="summary-model"
     label="Title model"
-    disabled={!settingsReady || listed === null}
+    disabled={!settingsReady || listed === null || listed.length === 0}
+    placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
     value={settings.summaryModel}
     options={options(settings.summaryModel)}
     onchange={onsummarymodel}
@@ -471,7 +473,7 @@
     </div>
   {/if}
   <div class="status-row">
-    <p class="note" class:visually-hidden={alertText !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Start Ollama, then reopen Settings.' : ''}</p>
+    <p class="note" class:visually-hidden={alertText !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Install or start Ollama, then reopen Settings.' : ''}</p>
     {#if alertText !== null}
       <p class="error" role="alert" title={alertText}>{alertText}</p>
     {/if}

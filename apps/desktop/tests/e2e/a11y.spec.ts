@@ -153,7 +153,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     });
 
     test('transcribing, waiting for the cleanup', async ({ page }) => {
-      await open(page, { cleanup: 'on', hold: 'cleanup' });
+      await open(page, { cleanup: 'on', cleanupModel: 'gemma3:4b', hold: 'cleanup' });
       await press(page, 'New', 'Record', 'Done');
       await expect(status(page)).toHaveText('Post-processing with local AI…');
       await expectNoViolations(page);
@@ -318,9 +318,56 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the settings modal with Ollama unavailable', async ({ page }) => {
       await open(page, { ollama: 'down' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByText('Local AI needs Ollama. Start Ollama, then reopen Settings.')).toBeVisible();
+      await expect(page.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.')).toBeVisible();
       await expectNoViolations(page);
     });
+
+    for (const [device, viewport] of [
+      ['desktop', { width: 1280, height: 800 }],
+      ['iPhone', { width: 390, height: 844 }],
+    ] as const) {
+      test(`Local AI settings states (${device})`, async ({ page }) => {
+        await page.setViewportSize(viewport);
+        const scrollBottom = async () => {
+          await page.locator('#settings .settings-body').evaluate((el) => {
+            el.scrollTop = el.scrollHeight;
+          });
+        };
+
+        // 1. down: Ollama unavailable.
+        await open(page, { ollama: 'down' });
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        await expect(page.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.')).toBeVisible();
+        await scrollBottom();
+        await expectNoViolations(page);
+
+        // 2. unset: Ollama up, no model chosen.
+        await open(page);
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        await expect(page.getByRole('button', { name: 'Title model' })).toBeEnabled();
+        await expect(page.getByRole('button', { name: 'Title model' })).toHaveText('Choose a model…');
+        await scrollBottom();
+        await expectNoViolations(page);
+
+        // 3. chosen-open: model chosen, with the list open.
+        await open(page, { cleanupModel: 'gemma3:4b', summaryModel: 'gemma3:4b' });
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        const trigger = page.getByRole('button', { name: 'Title model' });
+        await expect(trigger).toBeEnabled();
+        await scrollBottom();
+        await trigger.click();
+        await expect(page.getByRole('listbox', { name: 'Title model' })).toBeVisible();
+        await expectNoViolations(page);
+
+        // 4. none: Ollama up, empty model list.
+        await open(page, { ollama: 'none' });
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        await expect(page.getByRole('button', { name: 'Title model' })).toBeDisabled();
+        await expect(page.getByRole('button', { name: 'Title model' })).toHaveText('No models installed');
+        await scrollBottom();
+        await expectNoViolations(page);
+      });
+    }
 
     test('the settings modal with speech model download in progress', async ({ page }) => {
       await open(page);

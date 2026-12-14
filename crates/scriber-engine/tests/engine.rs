@@ -18,11 +18,11 @@ mod tests {
     use scriber_core::ports::Lexicon as _;
     use scriber_engine::{
         Action, Catalog, CatalogTestEnv, Clipboard, ComputeDevice, ComputeDeviceType,
-        DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL, DeviceSelection, DictationError, Download,
-        Engine, EngineConfig, EngineError, Event, InputDevices, LexiconSource, LibraryEntry,
-        ModelInstallState, ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX,
-        OLLAMA_CLOUD_URL, OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport,
-        Source, SpeechModel, SpeechModelsInfo, StreamRecorder, UpdateBlocker, UpdateInstallError,
+        DEFAULT_OLLAMA_URL, DeviceSelection, DictationError, Download, Engine, EngineConfig,
+        EngineError, Event, InputDevices, LexiconSource, LibraryEntry, ModelInstallState,
+        ModelLifecycle, ModelSource, ModelStatus, OLLAMA_CLOUD_PREFIX, OLLAMA_CLOUD_URL,
+        OllamaCloudConfig, Phase, PortError, Recorder, Settings, ShutdownReport, Source,
+        SpeechModel, SpeechModelsInfo, StreamRecorder, UpdateBlocker, UpdateInstallError,
         VocabularyOrder, WordList, catalog_install_state, download_catalog_model,
         download_catalog_model_with, level_sink,
     };
@@ -769,7 +769,7 @@ mod tests {
         assert!(!c.library, "off");
         assert!(c.library_summaries, "library summaries on by default");
         assert_eq!(c.ollama_url, "http://127.0.0.1:11434", "url");
-        assert_eq!(c.summary_model, "qwen3.8:27b-mlx", "model");
+        assert_eq!(c.summary_model, "", "no built-in summary model default");
         assert_eq!(c.keep_warm_every, Duration::from_secs(240), "keep warm");
         assert_eq!(c.lexicon, LexiconSource::Bundled, "lexicon");
         assert_eq!(
@@ -777,11 +777,7 @@ mod tests {
             LexiconSource::Bundled,
             "default lexicon source"
         );
-        assert_eq!(
-            (DEFAULT_OLLAMA_URL, DEFAULT_SUMMARY_MODEL),
-            ("http://127.0.0.1:11434", "qwen3.8:27b-mlx"),
-            "the constants"
-        );
+        assert_eq!(DEFAULT_OLLAMA_URL, "http://127.0.0.1:11434", "the constant");
         assert_eq!(
             [
                 EngineError::NotInLibrary.to_string(),
@@ -800,6 +796,7 @@ mod tests {
     #[test]
     fn a_finished_session_is_listed_then_summarized() {
         let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", br#"{"summary_model":"gemma3:4b"}"#);
         let fakes = Fakes::default();
         let (engine, rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
@@ -835,7 +832,7 @@ mod tests {
     #[test]
     fn library_summaries_false_archives_and_encodes_without_summarizing() {
         let dir = TempDir::new().unwrap();
-        let settings_bytes = br#"{"summaries":true}"#;
+        let settings_bytes = br#"{"summaries":true,"summary_model":"gemma3:4b"}"#;
         write(&dir, "settings.json", settings_bytes);
         let fakes = Fakes::default();
         let (engine, _rx) = fakes.open(EngineConfig {
@@ -902,7 +899,11 @@ mod tests {
     #[test]
     fn an_accepted_cleanup_is_the_transcript() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         write(&dir, "vocabulary.txt", b"Hello\n");
         let fakes = cleaning(Ok("Hello world"));
         let clipboard = RecordingClipboard::default();
@@ -932,7 +933,11 @@ mod tests {
     #[test]
     fn a_failed_cleanup_keeps_the_raw_transcript() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         let fakes = cleaning(Err("down"));
         let (engine, _rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
@@ -972,7 +977,11 @@ mod tests {
     #[test]
     fn a_json_cleanup_reply_is_judged_by_its_fields() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         write(&dir, "vocabulary.txt", b"Zed\n");
         let fakes = cleaning(Ok(
             r#"{"replacements":[{"from":"Yukara","to":"Zed"}],"learned":[],"transcript":"Zed world"}"#,
@@ -989,7 +998,11 @@ mod tests {
     #[test]
     fn a_braced_reply_that_is_not_a_reply_is_literal_text() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         let fakes = cleaning(Ok(r#"{"transcript":3}"#));
         let (engine, _rx) = fakes.open(library_config(&dir));
         let _recording = engine.record().unwrap();
@@ -1242,6 +1255,7 @@ mod tests {
             write(&dir, "vocabulary.txt", b"Hello\n");
             let fakes = cleaning(Ok("Hello world"));
             let (engine, _rx) = fakes.open(EngineConfig {
+                summary_model: "local-fallback:1".to_string(),
                 ollama_cloud: Some(OllamaCloudConfig {
                     url: stub.url.clone(),
                     api_key: Some("synthetic-unused-key".to_string()),
@@ -1668,6 +1682,7 @@ mod tests {
     #[test]
     fn a_slow_summary_never_holds_up_the_next_session() {
         let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", br#"{"summary_model":"gemma3:4b"}"#);
         let (summarizer, gate) = FakeSummarizer::gated();
         let fakes = Fakes {
             summarizer,
@@ -2161,8 +2176,8 @@ mod tests {
             library_open: true,
             vocabulary: default_vocabulary(&dir),
             cleanup: false,
-            summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-            cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+            summary_model: String::new(),
+            cleanup_model: String::new(),
             library_width: 220,
             input_device: String::new(),
             silence_split_ms: 0,
@@ -2304,8 +2319,8 @@ mod tests {
             library_open: false,
             vocabulary: String::new(),
             cleanup: false,
-            summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-            cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+            summary_model: String::new(),
+            cleanup_model: String::new(),
             library_width: 220,
             input_device: String::new(),
             silence_split_ms: 0,
@@ -2353,8 +2368,8 @@ mod tests {
             library_open: true,
             vocabulary: "/x/terms.txt".to_string(),
             cleanup: false,
-            summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-            cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+            summary_model: String::new(),
+            cleanup_model: String::new(),
             library_width: 220,
             input_device: String::new(),
             silence_split_ms: 0,
@@ -2382,8 +2397,8 @@ mod tests {
             library_open: true,
             vocabulary: String::new(),
             cleanup: false,
-            summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-            cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+            summary_model: String::new(),
+            cleanup_model: String::new(),
             library_width: 220,
             input_device: String::new(),
             silence_split_ms: 0,
@@ -2415,8 +2430,8 @@ mod tests {
                 library_open: true,
                 vocabulary: "/x/terms.txt".to_string(),
                 cleanup: false,
-                summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-                cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+                summary_model: String::new(),
+                cleanup_model: String::new(),
                 library_width: 220,
                 input_device: String::new(),
                 silence_split_ms: 0,
@@ -2436,8 +2451,8 @@ mod tests {
                 library_open: true,
                 vocabulary: default_vocabulary(&dir),
                 cleanup: false,
-                summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-                cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+                summary_model: String::new(),
+                cleanup_model: String::new(),
                 library_width: 220,
                 input_device: String::new(),
                 silence_split_ms: 0,
@@ -2477,8 +2492,8 @@ mod tests {
                 library_open: true,
                 vocabulary: String::new(),
                 cleanup: false,
-                summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-                cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+                summary_model: String::new(),
+                cleanup_model: String::new(),
                 library_width: 220,
                 input_device: String::new(),
                 silence_split_ms: 0,
@@ -2881,8 +2896,8 @@ mod tests {
                 library_open: true,
                 vocabulary: file.to_string_lossy().into_owned(),
                 cleanup: false,
-                summary_model: DEFAULT_SUMMARY_MODEL.to_string(),
-                cleanup_model: DEFAULT_SUMMARY_MODEL.to_string(),
+                summary_model: String::new(),
+                cleanup_model: String::new(),
                 library_width: 220,
                 input_device: String::new(),
                 silence_split_ms: 0,
@@ -3007,8 +3022,6 @@ mod tests {
         assert!(text.contains("nope"), "with the reason: {text}");
     }
 
-    const DEFAULT: &str = "qwen3.8:27b-mlx";
-
     /// The settings as answered with nothing saved, but with these models.
     fn with_models(dir: &TempDir, summary_model: &str, cleanup_model: &str) -> Settings {
         Settings {
@@ -3033,67 +3046,116 @@ mod tests {
     }
 
     #[test]
-    fn with_no_model_saved_both_are_answered_as_the_default() {
+    fn with_no_model_saved_both_are_answered_as_empty_unless_fallback_configured() {
         let dir = TempDir::new().unwrap();
-        let (engine, _rx) = Fakes::default().open(config(&dir));
-        assert_eq!(
-            engine.settings(),
-            with_models(&dir, DEFAULT, DEFAULT),
-            "no file"
-        );
+        let (engine, _rx0) = Fakes::default().open(config(&dir));
+        assert_eq!(engine.settings(), with_models(&dir, "", ""), "no file");
         write(
             &dir,
             "settings.json",
             br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":""}"#,
         );
-        assert_eq!(
-            engine.settings(),
-            with_models(&dir, DEFAULT, DEFAULT),
-            "saved empty"
-        );
+        assert_eq!(engine.settings(), with_models(&dir, "", ""), "saved empty");
         write(&dir, "settings.json", br#"{"summary_model":42}"#);
-        assert_eq!(engine.settings().summary_model, DEFAULT, "not a string");
+        assert_eq!(engine.settings().summary_model, "", "not a string");
+        let _report0 = engine.shutdown();
+
+        // Explicit configured fallback fills unset fields and acts as the empty-on-disk sentinel.
+        let fallback_dir = TempDir::new().unwrap();
+        let fallback_cfg = |d: &TempDir| EngineConfig {
+            summary_model: "fallback:1".to_string(),
+            ..config(d)
+        };
+        let (fb_engine, _rx1) = Fakes::default().open(fallback_cfg(&fallback_dir));
+        assert_eq!(
+            fb_engine.settings(),
+            with_models(&fallback_dir, "fallback:1", "fallback:1"),
+            "explicit configured fallback answers unset fields"
+        );
+        let chosen = with_models(&fallback_dir, "gemma3:4b", "llama3:8b");
+        assert_eq!(fb_engine.set_settings(chosen.clone()), Ok(chosen));
+        let back = fb_engine
+            .set_settings(with_models(&fallback_dir, "fallback:1", "llama3:8b"))
+            .unwrap();
+        assert_eq!(
+            back,
+            with_models(&fallback_dir, "fallback:1", "llama3:8b"),
+            "fallback answered"
+        );
+        assert!(
+            saved(&fallback_dir).contains(r#""summary_model":"","cleanup_model":"llama3:8b""#),
+            "explicit fallback stored empty: {}",
+            saved(&fallback_dir)
+        );
+        let _report1 = fb_engine.shutdown();
+
+        let (reopened, _rx2) = Fakes::default().open(fallback_cfg(&fallback_dir));
+        assert_eq!(
+            reopened.settings(),
+            with_models(&fallback_dir, "fallback:1", "llama3:8b"),
+            "explicit fallback and saved model survive reopen"
+        );
+        let _report2 = reopened.shutdown();
     }
 
     #[test]
-    fn the_models_are_saved_kept_when_empty_and_the_default_stored_empty() {
+    fn the_models_are_saved_kept_when_empty_and_persist_across_reopen() {
         let dir = TempDir::new().unwrap();
-        let (engine, _rx) = Fakes::default().open(config(&dir));
-        let chosen = with_models(&dir, "gemma3:4b", "llama3:8b");
+        // Legacy settings.json without model fields or with empty strings stays empty across unrelated saves and reopen.
+        write(&dir, "settings.json", br#"{"summaries":true}"#);
+        let (engine, _rx0) = Fakes::default().open(config(&dir));
         assert_eq!(
-            engine.set_settings(chosen.clone()),
+            engine.settings(),
+            with_models(&dir, "", ""),
+            "legacy absent fields answer empty"
+        );
+        let unrelated = Settings {
+            summaries: false,
+            ..engine.settings()
+        };
+        assert_eq!(
+            engine.set_settings(unrelated.clone()),
+            Ok(unrelated.clone()),
+            "unrelated save preserves unset models"
+        );
+        assert!(
+            saved(&dir).contains(r#""summary_model":"","cleanup_model":"""#),
+            "unset models stored empty: {}",
+            saved(&dir)
+        );
+        let _report0 = engine.shutdown();
+
+        let (reopened, _rx1) = Fakes::default().open(config(&dir));
+        assert_eq!(reopened.settings(), unrelated, "unset survives reopen");
+
+        // Saving explicit names — including the old default tag — persists verbatim (never cleared to "").
+        let chosen = with_models(&dir, "gemma3:4b", "qwen3.8:27b-mlx");
+        assert_eq!(
+            reopened.set_settings(chosen.clone()),
             Ok(chosen.clone()),
             "saved"
         );
-        assert_eq!(engine.settings(), chosen, "read back");
+        assert_eq!(reopened.settings(), chosen, "read back");
         assert!(
-            saved(&dir).contains(r#""summary_model":"gemma3:4b","cleanup_model":"llama3:8b""#),
-            "on disk: {}",
+            saved(&dir)
+                .contains(r#""summary_model":"gemma3:4b","cleanup_model":"qwen3.8:27b-mlx""#),
+            "old tag stored verbatim on disk: {}",
             saved(&dir)
         );
         assert_eq!(
-            engine.set_settings(with_models(&dir, "", "")),
+            reopened.set_settings(with_models(&dir, "", "")),
             Ok(chosen.clone()),
-            "empty keeps both"
+            "empty keeps both saved models"
         );
-        let back = engine
-            .set_settings(with_models(&dir, DEFAULT, "llama3:8b"))
-            .unwrap();
-        assert_eq!(back, with_models(&dir, DEFAULT, "llama3:8b"), "answered");
-        assert!(
-            saved(&dir).contains(r#""summary_model":"","cleanup_model":"llama3:8b""#),
-            "the default stored empty: {}",
-            saved(&dir)
+        let _report1 = reopened.shutdown();
+
+        let (reopened2, _rx2) = Fakes::default().open(config(&dir));
+        assert_eq!(
+            reopened2.settings(),
+            chosen,
+            "explicit saved names survive reopen"
         );
-        assert_eq!(engine.settings().summary_model, DEFAULT, "read back");
-        let _: Settings = engine
-            .set_settings(with_models(&dir, "gemma3:4b", DEFAULT))
-            .unwrap();
-        assert!(
-            saved(&dir).contains(r#""summary_model":"gemma3:4b","cleanup_model":"""#),
-            "each on its own: {}",
-            saved(&dir)
-        );
+        let _report2 = reopened2.shutdown();
     }
 
     #[test]
@@ -3102,7 +3164,7 @@ mod tests {
         let fakes = Fakes::default();
         let (engine, rx) = fakes.open(library_config(&dir));
         let _: Settings = engine
-            .set_settings(with_models(&dir, "gemma3:4b", DEFAULT))
+            .set_settings(with_models(&dir, "gemma3:4b", ""))
             .unwrap();
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
@@ -3115,18 +3177,200 @@ mod tests {
     }
 
     #[test]
-    fn with_no_model_saved_the_summary_asks_for_the_default() {
+    fn with_no_model_saved_the_summary_uses_an_explicit_configured_fallback() {
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::default();
-        let (engine, rx) = fakes.open(library_config(&dir));
+        let (engine, rx) = fakes.open(EngineConfig {
+            summary_model: "fallback:1".to_string(),
+            ..library_config(&dir)
+        });
         let _recording = engine.record().unwrap();
         let _text = engine.stop_and_wait(PATIENCE).unwrap();
         let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
         assert_eq!(
             *fakes.summarizer.models.lock().unwrap(),
             [""],
-            "the default"
+            "passes empty so adapter uses its explicit configured fallback"
         );
+    }
+
+    fn assert_act_finish_matrix_case(
+        settings_json: &[u8],
+        pause_first: bool,
+        want_text: &str,
+        want_cleaner_models: &[&str],
+        want_summarizer_models: &[&str],
+        want_summary_source: &str,
+        want_cleanup_label: &str,
+    ) {
+        const ENTRY_ID: &str = "20261026-140309";
+        let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", settings_json);
+        write(&dir, "vocabulary.txt", b"Hello\n");
+        let clipboard = RecordingClipboard::default();
+        let fakes = cleaning(Ok("Hello world"));
+        let (engine, rx) = fakes.open(EngineConfig {
+            clipboard: Some(Arc::new(clipboard.clone())),
+            ..library_config(&dir)
+        });
+        let _new = engine.act(Action::New, "").unwrap();
+        let _rec = engine.act(Action::Record, "").unwrap();
+        let finished = if pause_first {
+            let _paused = engine.act(Action::Pause, "").unwrap();
+            let _settled = until(&rx, |s| s.phase == Phase::Paused && s.pending == 0).unwrap();
+            engine.act(Action::Done, "").unwrap()
+        } else {
+            let _done = engine.act(Action::Done, "").unwrap();
+            until(&rx, |s| s.phase == Phase::Finished).unwrap()
+        };
+        assert_eq!(finished.phase, Phase::Finished, "finished");
+        assert_eq!(finished.text, want_text, "transcript");
+        assert!(!finished.post_processing, "no pending cleanup");
+        assert_eq!(*clipboard.writes.lock().unwrap(), [want_text], "copied");
+        reaches(&fakes.encoder.calls, 1);
+        if want_summarizer_models.is_empty() {
+            thread::sleep(QUIET);
+            assert_eq!(engine.state().library_revision, 1, "archive only");
+        } else {
+            let _summarized = until(&rx, |s| s.library_revision == 2).unwrap();
+        }
+        assert_eq!(
+            *fakes.cleaner.models.lock().unwrap(),
+            want_cleaner_models,
+            "cleaner calls"
+        );
+        assert_eq!(
+            *fakes.summarizer.models.lock().unwrap(),
+            want_summarizer_models,
+            "summarizer calls"
+        );
+        let entry_text =
+            std::fs::read_to_string(dir.path().join(format!("library/{ENTRY_ID}/entry.json")))
+                .unwrap();
+        let entry: Value = serde_json::from_str(&entry_text).unwrap();
+        assert_eq!(entry["summary_source"], want_summary_source);
+        assert_eq!(entry["cleanup"], want_cleanup_label);
+        assert!(entry.get("cleanup_error").is_none(), "no cleanup_error");
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn unset_models_independently_suppress_only_their_own_job_through_act_finish() {
+        // 1. Named cleanup + unset summary: cleanup runs, summary skipped, excerpt kept.
+        assert_act_finish_matrix_case(
+            br#"{"summaries":true,"cleanup":true,"cleanup_model":"clean:1","summary_model":""}"#,
+            false,
+            "Hello world",
+            &["clean:1"],
+            &[],
+            "excerpt",
+            "cleaned",
+        );
+        // 2. Unset cleanup + named summary: cleanup skipped, summary runs, raw text copied.
+        assert_act_finish_matrix_case(
+            br#"{"summaries":true,"cleanup":true,"cleanup_model":"","summary_model":"title:1"}"#,
+            false,
+            "hello world",
+            &[],
+            &["title:1"],
+            "ollama",
+            "off",
+        );
+        // 3. Positive control: both named -> both cleanup and summary run.
+        assert_act_finish_matrix_case(
+            br#"{"summaries":true,"cleanup":true,"cleanup_model":"clean:1","summary_model":"title:1"}"#,
+            false,
+            "Hello world",
+            &["clean:1"],
+            &["title:1"],
+            "ollama",
+            "cleaned",
+        );
+        // 4. Both unset -> Pause -> Done via Engine::act skips both synchronously.
+        assert_act_finish_matrix_case(
+            br#"{"summaries":true,"cleanup":true,"cleanup_model":"","summary_model":""}"#,
+            true,
+            "hello world",
+            &[],
+            &[],
+            "excerpt",
+            "off",
+        );
+    }
+
+    #[test]
+    fn named_cleanup_saved_during_held_segment_runs_at_settle() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"summaries":false,"cleanup":true,"cleanup_model":""}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Hello\n");
+        let (transcriber, decode_gate) = FakeTranscriber::default().gated();
+        let (transcriber, decode_entered) = transcriber.entering();
+        let fakes = Fakes {
+            transcriber,
+            ..cleaning(Ok("Hello world"))
+        };
+        let (engine, _rx) = fakes.open(library_config(&dir));
+        let _rec = engine.record().unwrap();
+        let _done = engine.stop().unwrap();
+        decode_entered.recv_timeout(PATIENCE).unwrap();
+
+        // Save a named cleanup model while the segment worker holds transcription.
+        let mut s = engine.settings();
+        s.cleanup_model = "saved-mid-seg:1".to_string();
+        let _saved = engine.set_settings(s).unwrap();
+        decode_gate.send(()).unwrap();
+
+        assert_eq!(
+            engine.wait(PATIENCE).unwrap(),
+            "Hello world",
+            "settle refreshes eligibility under lock and runs saved cleanup model"
+        );
+        assert_eq!(
+            *fakes.cleaner.models.lock().unwrap(),
+            ["saved-mid-seg:1"],
+            "newly saved cleanup model used"
+        );
+        let _report = engine.shutdown();
+    }
+
+    #[test]
+    fn named_summary_saved_during_held_cleanup_runs_at_archive() {
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "settings.json",
+            br#"{"summaries":true,"summary_model":"","cleanup":true,"cleanup_model":"clean:1"}"#,
+        );
+        write(&dir, "vocabulary.txt", b"Hello\n");
+        let (cleaner, clean_entered, clean_gate) = FakeCleaner::default().gated();
+        *cleaner.reply.lock().unwrap() = Ok("Hello world".to_string());
+        let fakes = Fakes {
+            cleaner,
+            ..Fakes::default()
+        };
+        let (engine, rx) = fakes.open(library_config(&dir));
+        let _rec = engine.record().unwrap();
+        let _done = engine.stop().unwrap();
+        clean_entered.recv_timeout(PATIENCE).unwrap();
+
+        // Save a named title model while cleanup is held.
+        let mut s = engine.settings();
+        s.summary_model = "saved-mid-clean:1".to_string();
+        let _saved = engine.set_settings(s).unwrap();
+        clean_gate.send(()).unwrap();
+
+        assert_eq!(engine.wait(PATIENCE).unwrap(), "Hello world");
+        let _summarized = until(&rx, |snap| snap.library_revision == 2).unwrap();
+        assert_eq!(
+            *fakes.summarizer.models.lock().unwrap(),
+            ["saved-mid-clean:1"],
+            "archive refreshes eligibility under lock and runs newly saved summary model"
+        );
+        let _report = engine.shutdown();
     }
 
     #[test]
@@ -3296,15 +3540,32 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_cleanup_model_warms_the_default() {
+    fn an_unset_cleanup_model_warms_only_an_explicit_fallback_and_otherwise_skips_warming() {
+        // Default EngineConfig::new has no fallback: enabled cleanup with unset model warms nothing.
+        let unset_dir = TempDir::new().unwrap();
+        write(&unset_dir, "settings.json", br#"{"cleanup":true}"#);
+        let unset_fakes = Fakes::default();
+        let (unset_engine, _rx0) = unset_fakes.open(warm_config(&unset_dir, TICK));
+        thread::sleep(QUIET);
+        let _report0 = unset_engine.shutdown();
+        assert!(
+            unset_fakes.warmer.seen().is_empty(),
+            "enabled cleanup with unset effective model schedules no warm calls: {:?}",
+            unset_fakes.warmer.seen()
+        );
+
+        // Explicit embedder fallback in EngineConfig::summary_model warms that fallback.
         let dir = TempDir::new().unwrap();
         write(&dir, "settings.json", br#"{"cleanup":true}"#);
         let fakes = Fakes::default();
-        let (engine, _rx) = fakes.open(warm_config(&dir, TICK));
-        let warm = call("warm", DEFAULT_SUMMARY_MODEL);
+        let (engine, _rx1) = fakes.open(EngineConfig {
+            summary_model: "fallback:1".to_string(),
+            ..warm_config(&dir, TICK)
+        });
+        let warm = call("warm", "fallback:1");
         let seen = calls_until(&fakes.warmer, |c| count(c, &warm) >= 2);
-        assert_eq!(seen.first(), Some(&warm), "the default");
-        let _report = engine.shutdown();
+        assert_eq!(seen.first(), Some(&warm), "the configured fallback");
+        let _report1 = engine.shutdown();
         assert!(
             fakes.warmer.seen().iter().all(|(_, m)| !m.is_empty()),
             "never unnamed"
@@ -3963,7 +4224,11 @@ mod tests {
     #[test]
     fn the_context_survives_a_new_recording_and_is_cleared_only_by_clear_context() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         let fakes = cleaning(Ok("hello world"));
         let (engine, _rx) = fakes.open(EngineConfig {
             lexicon: LexiconSource::None,
@@ -4051,8 +4316,9 @@ mod tests {
 
     #[test]
     fn the_context_word_list_decides_which_words_are_jargon() {
+        const CLEANUP_SETTINGS: &[u8] = br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#;
         let no_list = TempDir::new().unwrap();
-        write(&no_list, "settings.json", br#"{"cleanup":true}"#);
+        write(&no_list, "settings.json", CLEANUP_SETTINGS);
         assert_eq!(
             context_glossary(EngineConfig {
                 lexicon: LexiconSource::None,
@@ -4063,7 +4329,7 @@ mod tests {
         );
 
         let listed = TempDir::new().unwrap();
-        write(&listed, "settings.json", br#"{"cleanup":true}"#);
+        write(&listed, "settings.json", CLEANUP_SETTINGS);
         write(&listed, "words.txt", b"the\nyukara\n");
         assert_eq!(
             context_glossary(EngineConfig {
@@ -4075,7 +4341,7 @@ mod tests {
         );
 
         let absent = TempDir::new().unwrap();
-        write(&absent, "settings.json", br#"{"cleanup":true}"#);
+        write(&absent, "settings.json", CLEANUP_SETTINGS);
         assert_eq!(
             context_glossary(EngineConfig {
                 lexicon: LexiconSource::File(absent.path().join("absent.txt")),
@@ -4086,7 +4352,7 @@ mod tests {
         );
 
         let not_text = TempDir::new().unwrap();
-        write(&not_text, "settings.json", br#"{"cleanup":true}"#);
+        write(&not_text, "settings.json", CLEANUP_SETTINGS);
         write(&not_text, "words.txt", &[0xFF]);
         assert_eq!(
             context_glossary(EngineConfig {
@@ -4098,7 +4364,7 @@ mod tests {
         );
 
         let empty = TempDir::new().unwrap();
-        write(&empty, "settings.json", br#"{"cleanup":true}"#);
+        write(&empty, "settings.json", CLEANUP_SETTINGS);
         write(&empty, "empty.txt", b"");
         assert_eq!(
             context_glossary(EngineConfig {
@@ -4113,7 +4379,7 @@ mod tests {
         let turn = vec!["deploying routers emailed podcast scriber vortac yukara".to_string()];
 
         let bundled_dir = TempDir::new().unwrap();
-        write(&bundled_dir, "settings.json", br#"{"cleanup":true}"#);
+        write(&bundled_dir, "settings.json", CLEANUP_SETTINGS);
         write(&bundled_dir, "vocabulary.txt", b"userterm\n");
         assert_eq!(
             context_glossary_of(
@@ -4128,7 +4394,7 @@ mod tests {
         );
 
         let override_dir = TempDir::new().unwrap();
-        write(&override_dir, "settings.json", br#"{"cleanup":true}"#);
+        write(&override_dir, "settings.json", CLEANUP_SETTINGS);
         write(&override_dir, "vocabulary.txt", b"userterm\n");
         write(&override_dir, "other.txt", b"zzzonly\n");
         assert_eq!(
@@ -4249,7 +4515,11 @@ mod tests {
     fn ranked_terms_survive_new_and_discard_and_distinguish_set_empty_from_clear() {
         use scriber_engine::{AppTerm, RankedTerm};
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         write(&dir, "vocabulary.txt", b"UserVocab\n");
         let fakes = cleaning(Ok("hello world"));
         let (engine, _rx) = fakes.open(library_config(&dir));
@@ -5121,6 +5391,7 @@ mod tests {
         };
         let (engine, rx) = fakes.open(EngineConfig {
             library: true,
+            summary_model: "gemma3:4b".to_string(),
             ..managed_config(&dir)
         });
         assert_eq!(
@@ -5822,7 +6093,11 @@ mod tests {
     #[test]
     fn a_panicking_cleaner_falls_back_to_raw_transcript_and_allows_another_recording() {
         let dir = TempDir::new().unwrap();
-        write(&dir, "settings.json", br#"{"cleanup":true}"#);
+        write(
+            &dir,
+            "settings.json",
+            br#"{"cleanup":true,"cleanup_model":"gemma3:4b"}"#,
+        );
         write(&dir, "vocabulary.txt", b"Hello\n");
         let fakes = cleaning(Ok("Hello world"));
         fakes.cleaner.panic_on_clean.store(true, Ordering::SeqCst);
@@ -8650,6 +8925,7 @@ mod tests {
         // Local-AI Cleanup post-processing reports Transcription.
         let mut s = engine.settings();
         s.cleanup = true;
+        s.cleanup_model = "gemma3:4b".to_string();
         let _saved = engine.set_settings(s).unwrap();
         let _rec2 = engine.record().unwrap();
         let _done = engine.stop().unwrap();
@@ -8731,6 +9007,7 @@ mod tests {
             model_lifecycle: ModelLifecycle::Managed,
             library: true,
             library_summaries: true,
+            summary_model: "gemma3:4b".to_string(),
             ..config(&lib_dir)
         });
         lib_engine.load_model().unwrap();
