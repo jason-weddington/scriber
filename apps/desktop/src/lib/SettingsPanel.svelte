@@ -1,6 +1,6 @@
 <script lang="ts">
   // The settings, grouped into Speech model, Vocabulary, Recording, Local AI
-  // and About (in web mode: Speech model, Recording, Local AI and About, plus Server).
+  // Updates and About (in web mode: Speech model, Recording, Local AI and About, plus Server).
   // Speech model holds the multi-engine speech model cards and (on desktop) the
   // speech model folder (where the speech models are downloaded and read, so
   // apps can share one copy); Vocabulary holds the vocabulary file (the glossary
@@ -30,6 +30,7 @@
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
   import Icon from './Icon.svelte';
   import Notices from './Notices.svelte';
+  import UpdatesSection from './UpdatesSection.svelte';
   import type { Download, Settings, SpeechModelId, SpeechModelSpec } from './types';
 
   interface Props {
@@ -71,6 +72,7 @@
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
     oncopysound: (on: boolean) => void;
+    onautocheck: (on: boolean) => void;
     onclose: () => void;
   }
 
@@ -113,6 +115,7 @@
     onshortcut,
     onpauseshortcut,
     oncopysound,
+    onautocheck,
     onclose,
   }: Props = $props();
 
@@ -483,6 +486,9 @@
       <button type="button" class="row-action" disabled={speechBusy} onclick={onretrydownload}>Retry download</button>
     {/if}
   </div>
+  {#if open && !web}
+    <UpdatesSection {settings} {settingsReady} {version} {onautocheck} />
+  {/if}
   <h3 class="section">About</h3>
   <div class="about">
     <span class="version">{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>

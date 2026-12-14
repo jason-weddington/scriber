@@ -1718,6 +1718,9 @@
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
+    onautocheck={(on: boolean) => {
+      enqueueSettingsWrite({ autoCheckUpdates: on }, { rollbackOnFailure: true });
+    }}
     onclose={settingsClosed}
   />
 

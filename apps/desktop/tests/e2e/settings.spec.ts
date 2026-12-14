@@ -821,12 +821,12 @@ test('About is the last section in Settings, below the status row', async ({ pag
   await expect(page.locator('.settings-body > .about:last-child .version')).toHaveText('Scriber 0.0.0-mock');
 });
 
-test('Settings renders the five desktop sections in order with section headings and rules', async ({ page }) => {
+test('Settings renders the six desktop sections in order with section headings and rules', async ({ page }) => {
   await openSettings(page);
   const sections = modal(page).locator('h3.section');
-  await expect(sections).toHaveText(['Speech model', 'Vocabulary', 'Recording', 'Local AI', 'About']);
+  await expect(sections).toHaveText(['Speech model', 'Vocabulary', 'Recording', 'Local AI', 'Updates', 'About']);
   await expect(sections.first()).toHaveCSS('border-top-width', '0px');
-  for (let i = 1; i < 5; i++) {
+  for (let i = 1; i < 6; i++) {
     await expect(sections.nth(i)).toHaveCSS('border-top-width', '1px');
     await expect(sections.nth(i)).toHaveCSS('font-size', '13px');
     await expect(sections.nth(i)).toHaveCSS('font-weight', '600');
@@ -893,14 +893,14 @@ test('Notices opens from About with the seven third-party rows and restores focu
   }
 
   await page.keyboard.press('Enter');
-  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await expect(noticesBtn).toBeFocused();
 });
 
 test('closing Notices via Close, Escape or backdrop restores gear focus and reopening starts on Settings', async ({ page }) => {
   await open(page, { notices: '1' });
   await button(page, 'Settings').click();
-  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await expect(modal(page).locator('.notices')).toHaveCount(0);
 
   // Close button
@@ -913,7 +913,7 @@ test('closing Notices via Close, Escape or backdrop restores gear focus and reop
 
   // Reopen starts on Settings; Escape from Notices
   await button(page, 'Settings').click();
-  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await expect(modal(page).locator('.notices')).toHaveCount(0);
   await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
   await expect(modal(page).locator('.notices')).toBeVisible();
@@ -924,7 +924,7 @@ test('closing Notices via Close, Escape or backdrop restores gear focus and reop
 
   // Reopen starts on Settings; backdrop click from Notices
   await button(page, 'Settings').click();
-  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
   await expect(modal(page).locator('.notices')).toBeVisible();
   await page.mouse.click(5, 5);
@@ -934,7 +934,7 @@ test('closing Notices via Close, Escape or backdrop restores gear focus and reop
 
   // Reopen starts on Settings again
   await button(page, 'Settings').click();
-  await expect(modal(page).locator('h3.section')).toHaveCount(5);
+  await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await expect(modal(page).locator('.notices')).toHaveCount(0);
 });
 
@@ -1091,9 +1091,11 @@ test('dropdown positions below when room permits and above near the bottom edge,
   expect(Math.abs(splitPopover.y - (splitBox.y + splitBox.height + 4))).toBeLessThanOrEqual(1);
   await page.keyboard.press('Escape');
 
-  // Scrolled to bottom so Title model has < 180 px below and more above: opens 4 px above.
-  await settingsBody(page).evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
+  // Place Title model near the viewport bottom so the list opens above it.
+  await summaryModel(page).evaluate((trigger) => {
+    const body = trigger.closest(".settings-body");
+    if (body === null) throw new Error("missing Settings body");
+    body.scrollTop += trigger.getBoundingClientRect().bottom - (innerHeight - 90);
   });
   await nextFrame(page);
   await summaryModel(page).click();

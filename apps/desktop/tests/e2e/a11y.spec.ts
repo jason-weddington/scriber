@@ -4,6 +4,7 @@ import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
 
 import { button, hold, open, press, release, status } from './helpers';
+import { STATES, visitUpdateState } from './update-helpers';
 
 // axe-core over every state the window can be in, in light and dark. Any
 // violation fails, whatever its impact: a contrast miss in dark mode is as
@@ -248,7 +249,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test('the settings modal open', async ({ page }) => {
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(3);
+      await expect(page.getByRole('switch')).toHaveCount(4);
       await expect(page.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toBeVisible();
       await expect(page.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).toBeVisible();
       await expect(page.getByText('Scriber 0.0.0-mock')).toBeVisible();
@@ -403,7 +404,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await open(page);
       await press(page, 'New', 'Record');
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(3);
+      await expect(page.getByRole('switch')).toHaveCount(4);
       await expectNoViolations(page);
     });
 
@@ -442,5 +443,17 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
       await expectNoViolations(page);
     });
+  });
+}
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  test.describe(`Settings Updates in ${colorScheme}`, () => {
+    test.use({ colorScheme });
+    for (const row of STATES) {
+      test(row.name, async ({ page }) => {
+        await visitUpdateState(page, row);
+        await expectNoViolations(page);
+      });
+    }
   });
 }

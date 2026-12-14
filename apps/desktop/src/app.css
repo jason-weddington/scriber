@@ -795,6 +795,74 @@ button.dropdown[aria-expanded='true'] {
   border-top: 0;
 }
 
+.settings .update-facts {
+  margin: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.settings .update-facts > div {
+  display: flex;
+  gap: 12px;
+}
+
+.settings .update-facts dt {
+  min-width: 96px;
+  color: var(--muted);
+}
+
+.settings .update-facts dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings .update-status {
+  line-height: 20px;
+  min-height: 2lh;
+  margin: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings .update-status.error {
+  color: var(--error);
+}
+
+.settings .update-actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings .update-action {
+  min-width: 190px;
+}
+
+.settings .update-actions .slot-hidden {
+  visibility: hidden;
+}
+
+.settings .update-notes {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 2;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--floating);
+}
+
+.settings .update-notes ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
 .settings .about {
   display: flex;
   align-items: center;

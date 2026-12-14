@@ -2716,6 +2716,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
         await expect(settingsDialog).toBeVisible();
         await expect(settingsDialog.locator('h3.section')).toHaveText(['Speech model', 'Recording', 'Local AI', 'About']);
+        await expect(settingsDialog.getByRole('switch', { name: 'Check for updates automatically every day' })).toHaveCount(0);
+        await expect(settingsDialog.locator('.update-action')).toHaveCount(0);
         await expect(settingsDialog.getByText('Scriber 0.12.0-web-standin')).toBeVisible();
         await expectNoAxeViolations(page);
 
