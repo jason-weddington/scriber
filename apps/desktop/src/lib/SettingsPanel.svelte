@@ -281,227 +281,233 @@
   {#if showNotices}
     <Notices onclose={() => { void closeNotices(); }} />
   {:else}
-  <h3 class="section">Speech model</h3>
-  <EngineChoice
-    models={speechModels}
-    installed={speechInstalled}
-    catalogReady={speechCatalogReady}
-    {effectiveModel}
-    {download}
-    disabled={speechBusy}
-    onselect={onselectspeechmodel}
-    ondownload={ondownloadspeechmodel}
-  />
-  {#if !web}
-    <div class="vocabulary" role="group" aria-label="Speech model folder">
-      <span class="caption" aria-hidden="true">Speech model folder</span>
-      <div class="row">
-        <input readonly aria-label="Speech model folder" value={fileName(settings.modelFolder)} title={settings.modelFolder} />
-        <button type="button" onclick={onbrowsemodel}>Browse…</button>
-      </div>
+  <div class="settings-cols">
+    <div class="settings-col">
+      <h3 class="section">Speech model</h3>
+      <EngineChoice
+        models={speechModels}
+        installed={speechInstalled}
+        catalogReady={speechCatalogReady}
+        {effectiveModel}
+        {download}
+        disabled={speechBusy}
+        onselect={onselectspeechmodel}
+        ondownload={ondownloadspeechmodel}
+      />
+      {#if !web}
+        <div class="vocabulary" role="group" aria-label="Speech model folder">
+          <span class="caption" aria-hidden="true">Speech model folder</span>
+          <div class="row">
+            <input readonly aria-label="Speech model folder" value={fileName(settings.modelFolder)} title={settings.modelFolder} />
+            <button type="button" onclick={onbrowsemodel}>Browse…</button>
+          </div>
+        </div>
+        <h3 class="section">Vocabulary</h3>
+        <div class="vocabulary" role="group" aria-label="Vocabulary file">
+          <span class="caption" aria-hidden="true">Vocabulary file</span>
+          <div class="row">
+            <input readonly aria-label="Vocabulary file" value={fileName(settings.vocabulary)} title={settings.vocabulary} />
+            <button type="button" onclick={onbrowse}>Browse…</button>
+            <button type="button" onclick={onopenvocabulary}>Open in Text Editor</button>
+          </div>
+        </div>
+        <div class="vocabulary" role="group" aria-label="Learned vocabulary file">
+          <span class="caption" aria-hidden="true">Learned vocabulary file</span>
+          <div class="row">
+            <input readonly aria-label="Learned vocabulary file" value={fileName(settings.learnedVocabulary)} title={settings.learnedVocabulary} />
+            <button type="button" onclick={onbrowselearned}>Browse…</button>
+            <button type="button" onclick={onopenlearned}>Open in Text Editor</button>
+          </div>
+        </div>
+      {/if}
     </div>
-    <h3 class="section">Vocabulary</h3>
-    <div class="vocabulary" role="group" aria-label="Vocabulary file">
-      <span class="caption" aria-hidden="true">Vocabulary file</span>
-      <div class="row">
-        <input readonly aria-label="Vocabulary file" value={fileName(settings.vocabulary)} title={settings.vocabulary} />
-        <button type="button" onclick={onbrowse}>Browse…</button>
-        <button type="button" onclick={onopenvocabulary}>Open in Text Editor</button>
-      </div>
-    </div>
-    <div class="vocabulary" role="group" aria-label="Learned vocabulary file">
-      <span class="caption" aria-hidden="true">Learned vocabulary file</span>
-      <div class="row">
-        <input readonly aria-label="Learned vocabulary file" value={fileName(settings.learnedVocabulary)} title={settings.learnedVocabulary} />
-        <button type="button" onclick={onbrowselearned}>Browse…</button>
-        <button type="button" onclick={onopenlearned}>Open in Text Editor</button>
-      </div>
-    </div>
-  {/if}
-  <h3 class="section">Recording</h3>
-  <label for="silence-split">Split into parts at a pause</label>
-  <Dropdown
-    bind:this={silenceDropdown}
-    id="silence-split"
-    label="Split into parts at a pause"
-    disabled={!settingsReady}
-    value={String(settings.silenceSplitMs)}
-    options={splits(settings.silenceSplitMs).map(([ms, text]): [string, string] => [String(ms), text])}
-    onchange={(v: string) => {
-      onsilencesplit(Number(v));
-    }}
-  />
-  {#if !web}
-    <div class="vocabulary" role="group" aria-label="Toggle dictation shortcut">
-      <span class="caption" aria-hidden="true">Toggle dictation shortcut</span>
-      <div class="row">
-        <button
-          type="button"
-          aria-label={`Toggle dictation shortcut: ${shown}`}
-          aria-keyshortcuts={shortcutAria(settings.toggleShortcut)}
-          title={shortcutAria(settings.toggleShortcut)}
-          onclick={() => {
-            armed = 'toggle';
-            refusal = null;
-          }}
-          onkeydown={(e) => {
-            if (armed !== 'toggle') return;
-            // Every key belongs to the capture: the modal must not see the
-            // Escape that would close it, nor Space or Return that would click
-            // the button again.
-            e.preventDefault();
-            const capture = captureShortcut(e);
-            if (capture.kind === 'cancel') {
-              armed = null;
-              refusal = null;
-            } else if (capture.kind === 'needsModifier') {
-              refusal = 'A shortcut needs ⌥ or ⌘.';
-            } else if (capture.kind === 'badKey') {
-              refusal = 'That key cannot be a shortcut.';
-            } else if (capture.value === settings.pauseShortcut) {
-              refusal = 'That shortcut is the pause shortcut.';
-            } else {
-              armed = null;
-              refusal = null;
-              onshortcut(capture.value);
-            }
-          }}
-        >
-          {shown}
-        </button>
-      </div>
-    </div>
-    <div class="vocabulary" role="group" aria-label="Pause shortcut">
-      <span class="caption" aria-hidden="true">Pause shortcut</span>
-      <div class="row">
-        <button
-          type="button"
-          aria-label={`Pause shortcut: ${pauseShown}`}
-          aria-keyshortcuts={shortcutAria(settings.pauseShortcut) || undefined}
-          title={shortcutAria(settings.pauseShortcut) || undefined}
-          onclick={() => {
-            armed = 'pause';
-            refusal = null;
-          }}
-          onkeydown={(e) => {
-            if (armed !== 'pause') return;
-            e.preventDefault();
-            const capture = captureShortcut(e);
-            if (capture.kind === 'cancel') {
-              armed = null;
-              refusal = null;
-            } else if (capture.kind === 'needsModifier') {
-              refusal = 'A shortcut needs ⌥ or ⌘.';
-            } else if (capture.kind === 'badKey') {
-              refusal = 'That key cannot be a shortcut.';
-            } else if (capture.value === settings.toggleShortcut) {
-              refusal = 'That shortcut is the toggle shortcut.';
-            } else {
-              armed = null;
-              refusal = null;
-              onpauseshortcut(capture.value);
-            }
-          }}
-        >
-          {pauseShown}
-        </button>
-      </div>
-    </div>
-    <label class="switch">
-      <input
-        type="checkbox"
-        role="switch"
-        checked={settings.copySound}
-        onchange={(e) => {
-          oncopysound(e.currentTarget.checked);
+    <div class="settings-col">
+      <h3 class="section">Recording</h3>
+      <label for="silence-split">Split into parts at a pause</label>
+      <Dropdown
+        bind:this={silenceDropdown}
+        id="silence-split"
+        label="Split into parts at a pause"
+        disabled={!settingsReady}
+        value={String(settings.silenceSplitMs)}
+        options={splits(settings.silenceSplitMs).map(([ms, text]): [string, string] => [String(ms), text])}
+        onchange={(v: string) => {
+          onsilencesplit(Number(v));
         }}
       />
-      Play a sound when the transcript is copied
-    </label>
-  {/if}
-  <h3 class="section">Local AI</h3>
-  <label class="switch">
-    <input
-      type="checkbox"
-      role="switch"
-      disabled={!settingsReady || ollamaDown}
-      checked={settings.cleanup}
-      onchange={(e) => {
-        oncleanup(e.currentTarget.checked);
-      }}
-    />
-    Enable post-processing with local AI (Ollama)
-  </label>
-  <label for="cleanup-model">Post-processing model</label>
-  <Dropdown
-    bind:this={cleanupDropdown}
-    id="cleanup-model"
-    label="Post-processing model"
-    disabled={!settingsReady || listed === null || listed.length === 0}
-    placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
-    value={settings.cleanupModel}
-    options={options(settings.cleanupModel)}
-    onchange={oncleanupmodel}
-  />
-  <label class="switch">
-    <input
-      type="checkbox"
-      role="switch"
-      disabled={!settingsReady || ollamaDown}
-      checked={settings.summaries}
-      onchange={(e) => {
-        onsummaries(e.currentTarget.checked);
-      }}
-    />
-    Generate library titles with local AI (Ollama)
-  </label>
-  <label for="summary-model">Title model</label>
-  <Dropdown
-    bind:this={summaryDropdown}
-    id="summary-model"
-    label="Title model"
-    disabled={!settingsReady || listed === null || listed.length === 0}
-    placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
-    value={settings.summaryModel}
-    options={options(settings.summaryModel)}
-    onchange={onsummarymodel}
-  />
-  {#if web}
-    <div class="vocabulary" role="group" aria-label="Server">
-      <span class="caption" aria-hidden="true">Server</span>
-      <div class="row">
-        <input readonly aria-label="Server" value={effectiveOrigin} title={effectiveOrigin} />
-        <button type="button" bind:this={connectButton} onclick={onconnect}>Connect</button>
+      {#if !web}
+        <div class="vocabulary" role="group" aria-label="Toggle dictation shortcut">
+          <span class="caption" aria-hidden="true">Toggle dictation shortcut</span>
+          <div class="row">
+            <button
+              type="button"
+              aria-label={`Toggle dictation shortcut: ${shown}`}
+              aria-keyshortcuts={shortcutAria(settings.toggleShortcut)}
+              title={shortcutAria(settings.toggleShortcut)}
+              onclick={() => {
+                armed = 'toggle';
+                refusal = null;
+              }}
+              onkeydown={(e) => {
+                if (armed !== 'toggle') return;
+                // Every key belongs to the capture: the modal must not see the
+                // Escape that would close it, nor Space or Return that would click
+                // the button again.
+                e.preventDefault();
+                const capture = captureShortcut(e);
+                if (capture.kind === 'cancel') {
+                  armed = null;
+                  refusal = null;
+                } else if (capture.kind === 'needsModifier') {
+                  refusal = 'A shortcut needs ⌥ or ⌘.';
+                } else if (capture.kind === 'badKey') {
+                  refusal = 'That key cannot be a shortcut.';
+                } else if (capture.value === settings.pauseShortcut) {
+                  refusal = 'That shortcut is the pause shortcut.';
+                } else {
+                  armed = null;
+                  refusal = null;
+                  onshortcut(capture.value);
+                }
+              }}
+            >
+              {shown}
+            </button>
+          </div>
+        </div>
+        <div class="vocabulary" role="group" aria-label="Pause shortcut">
+          <span class="caption" aria-hidden="true">Pause shortcut</span>
+          <div class="row">
+            <button
+              type="button"
+              aria-label={`Pause shortcut: ${pauseShown}`}
+              aria-keyshortcuts={shortcutAria(settings.pauseShortcut) || undefined}
+              title={shortcutAria(settings.pauseShortcut) || undefined}
+              onclick={() => {
+                armed = 'pause';
+                refusal = null;
+              }}
+              onkeydown={(e) => {
+                if (armed !== 'pause') return;
+                e.preventDefault();
+                const capture = captureShortcut(e);
+                if (capture.kind === 'cancel') {
+                  armed = null;
+                  refusal = null;
+                } else if (capture.kind === 'needsModifier') {
+                  refusal = 'A shortcut needs ⌥ or ⌘.';
+                } else if (capture.kind === 'badKey') {
+                  refusal = 'That key cannot be a shortcut.';
+                } else if (capture.value === settings.toggleShortcut) {
+                  refusal = 'That shortcut is the toggle shortcut.';
+                } else {
+                  armed = null;
+                  refusal = null;
+                  onpauseshortcut(capture.value);
+                }
+              }}
+            >
+              {pauseShown}
+            </button>
+          </div>
+        </div>
+        <label class="switch">
+          <input
+            type="checkbox"
+            role="switch"
+            checked={settings.copySound}
+            onchange={(e) => {
+              oncopysound(e.currentTarget.checked);
+            }}
+          />
+          Play a sound when the transcript is copied
+        </label>
+      {/if}
+      <h3 class="section">Local AI</h3>
+      <label class="switch">
+        <input
+          type="checkbox"
+          role="switch"
+          disabled={!settingsReady || ollamaDown}
+          checked={settings.cleanup}
+          onchange={(e) => {
+            oncleanup(e.currentTarget.checked);
+          }}
+        />
+        Enable post-processing with local AI (Ollama)
+      </label>
+      <label for="cleanup-model">Post-processing model</label>
+      <Dropdown
+        bind:this={cleanupDropdown}
+        id="cleanup-model"
+        label="Post-processing model"
+        disabled={!settingsReady || listed === null || listed.length === 0}
+        placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
+        value={settings.cleanupModel}
+        options={options(settings.cleanupModel)}
+        onchange={oncleanupmodel}
+      />
+      <label class="switch">
+        <input
+          type="checkbox"
+          role="switch"
+          disabled={!settingsReady || ollamaDown}
+          checked={settings.summaries}
+          onchange={(e) => {
+            onsummaries(e.currentTarget.checked);
+          }}
+        />
+        Generate library titles with local AI (Ollama)
+      </label>
+      <label for="summary-model">Title model</label>
+      <Dropdown
+        bind:this={summaryDropdown}
+        id="summary-model"
+        label="Title model"
+        disabled={!settingsReady || listed === null || listed.length === 0}
+        placeholder={listed !== null && listed.length === 0 ? 'No models installed' : 'Choose a model…'}
+        value={settings.summaryModel}
+        options={options(settings.summaryModel)}
+        onchange={onsummarymodel}
+      />
+      {#if web}
+        <div class="vocabulary" role="group" aria-label="Server">
+          <span class="caption" aria-hidden="true">Server</span>
+          <div class="row">
+            <input readonly aria-label="Server" value={effectiveOrigin} title={effectiveOrigin} />
+            <button type="button" bind:this={connectButton} onclick={onconnect}>Connect</button>
+          </div>
+        </div>
+      {/if}
+      <div class="status-row">
+        <p class="note" class:visually-hidden={alertText !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Install or start Ollama, then reopen Settings.' : ''}</p>
+        {#if alertText !== null}
+          <p class="error" role="alert" title={alertText}>{alertText}</p>
+        {/if}
+        {#if showCatalogRetry}
+          <button type="button" class="row-action" disabled={speechCatalogLoading} onclick={onretryspeechmodels}>Retry</button>
+        {:else if showDownloadRetry}
+          <button type="button" class="row-action" disabled={speechBusy} onclick={onretrydownload}>Retry download</button>
+        {/if}
+      </div>
+      {#if open && !web}
+        <UpdatesSection {settings} {settingsReady} {version} {onautocheck} />
+      {/if}
+      <h3 class="section">About</h3>
+      <div class="about">
+        <span class="version">{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>
+        <button
+          type="button"
+          bind:this={noticesButton}
+          onclick={() => {
+            pendingFallbackFocus = false;
+            showNotices = true;
+          }}
+        >
+          Notices
+        </button>
       </div>
     </div>
-  {/if}
-  <div class="status-row">
-    <p class="note" class:visually-hidden={alertText !== null} title={ollamaDown ? ollamaReason : undefined}>{ollamaDown ? 'Local AI needs Ollama. Install or start Ollama, then reopen Settings.' : ''}</p>
-    {#if alertText !== null}
-      <p class="error" role="alert" title={alertText}>{alertText}</p>
-    {/if}
-    {#if showCatalogRetry}
-      <button type="button" class="row-action" disabled={speechCatalogLoading} onclick={onretryspeechmodels}>Retry</button>
-    {:else if showDownloadRetry}
-      <button type="button" class="row-action" disabled={speechBusy} onclick={onretrydownload}>Retry download</button>
-    {/if}
-  </div>
-  {#if open && !web}
-    <UpdatesSection {settings} {settingsReady} {version} {onautocheck} />
-  {/if}
-  <h3 class="section">About</h3>
-  <div class="about">
-    <span class="version">{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>
-    <button
-      type="button"
-      bind:this={noticesButton}
-      onclick={() => {
-        pendingFallbackFocus = false;
-        showNotices = true;
-      }}
-    >
-      Notices
-    </button>
   </div>
   {/if}
   </div>

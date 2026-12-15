@@ -4,6 +4,9 @@ import { expect, test } from './fixtures';
 
 import { button, copied, expectNoShift, hold, nextFrame, open, press, release, status } from './helpers';
 
+// Let Chromium render the explicit scrollbars used by the card geometry test.
+test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } });
+
 // The settings panel's vocabulary file: its file name (the default one in the
 // data folder until another is picked), Browse… (the native open panel,
 // answered by the mock's ?pick=) and Open in Text Editor; then the copy-sound
@@ -698,7 +701,7 @@ test('the whole modal shows in the narrowest wide window', async ({ page }) => {
   await page.setViewportSize({ width: 620, height: 380 });
   await openSettings(page);
   const box = await modal(page).boundingBox();
-  expect(box?.width).toBe(520);
+  expect(box?.width).toBe(588);
   expect(box?.x).toBeGreaterThanOrEqual(0);
   expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(620);
   expect(box?.y).toBeGreaterThanOrEqual(0);
@@ -818,16 +821,24 @@ test('About is the last section in Settings, below the status row', async ({ pag
   await editor(page).click();
   await expect(alert(page)).toBeVisible();
   await expect(page.locator('.settings .note')).toHaveClass(/visually-hidden/);
-  await expect(page.locator('.settings-body > .about:last-child .version')).toHaveText('Scriber 0.0.0-mock');
+  await expect(page.locator('.settings-col > .about:last-child .version')).toHaveText('Scriber 0.0.0-mock');
 });
 
 test('Settings renders the six desktop sections in order with section headings and rules', async ({ page }) => {
   await openSettings(page);
   const sections = modal(page).locator('h3.section');
   await expect(sections).toHaveText(['Speech model', 'Vocabulary', 'Recording', 'Local AI', 'Updates', 'About']);
-  await expect(sections.first()).toHaveCSS('border-top-width', '0px');
-  for (let i = 1; i < 6; i++) {
-    await expect(sections.nth(i)).toHaveCSS('border-top-width', '1px');
+  const columns = settingsBody(page).locator(':scope > .settings-cols > .settings-col');
+  await expect(columns).toHaveCount(2);
+  await expect(columns.first().locator('h3.section')).toHaveText(['Speech model', 'Vocabulary']);
+  await expect(columns.last().locator('h3.section')).toHaveText(['Recording', 'Local AI', 'Updates', 'About']);
+  for (const i of [0, 2]) {
+    for (const property of ['margin-top', 'padding-top', 'border-top-width']) {
+      await expect(sections.nth(i)).toHaveCSS(property, '0px');
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    if (i !== 0 && i !== 2) await expect(sections.nth(i)).toHaveCSS('border-top-width', '1px');
     await expect(sections.nth(i)).toHaveCSS('font-size', '13px');
     await expect(sections.nth(i)).toHaveCSS('font-weight', '600');
   }
@@ -847,6 +858,8 @@ test('Notices opens from About with the seven third-party rows and restores focu
   await expect(back).toBeFocused();
   await expect(modal(page).getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
 
+  await expect(settingsBody(page).locator(':scope > .settings-cols')).toHaveCount(0);
+  await expect(settingsBody(page).locator(':scope > .notices')).toBeVisible();
   const rows = modal(page).locator('.notices li');
   await expect(rows).toHaveCount(7);
   await expect(modal(page).locator('.notices')).not.toContainText('whisper.cpp');
@@ -894,6 +907,7 @@ test('Notices opens from About with the seven third-party rows and restores focu
 
   await page.keyboard.press('Enter');
   await expect(modal(page).locator('h3.section')).toHaveCount(6);
+  await expect(settingsBody(page).locator(':scope > .settings-cols .about button')).toBeFocused();
   await expect(noticesBtn).toBeFocused();
 });
 
@@ -1076,7 +1090,7 @@ test('open dropdown popover dismisses on outside click, viewport resize, and dia
 });
 
 test('dropdown positions below when room permits and above near the bottom edge, matching trigger width', async ({ page }) => {
-  await page.setViewportSize({ width: 960, height: 720 });
+  await page.setViewportSize({ width: 760, height: 720 });
   await openSettings(page);
 
   // Near top of scrollport: opens 4 px below.
@@ -1756,4 +1770,80 @@ test('selecting an installed speech model shows checked radio and card highlight
   await expect(qwenCard).not.toHaveClass(/\bon\b/);
   await release(page, 'settings_set');
   await expect(qwenRadio).toBeChecked();
+});
+
+test('Settings switches at 840px of scroll-body content width and caps at 960px', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 560 });
+  await openSettings(page);
+  await page.addStyleTag({ content: '#settings .settings-body::-webkit-scrollbar { width: 0 }' });
+  const body = settingsBody(page);
+  const grid = body.locator(':scope > .settings-cols');
+  const width = () => grid.evaluate((el) => el.getBoundingClientRect().width);
+  for (const contentWidth of [839, 840, 841]) {
+    const viewport = page.viewportSize();
+    if (viewport === null) throw new Error('missing Settings viewport');
+    await page.setViewportSize({ ...viewport, width: viewport.width + contentWidth - await width() });
+    expect(await width()).toBe(contentWidth);
+    await expect(grid).toHaveCSS('display', contentWidth < 840 ? 'flex' : 'grid');
+    const [left, right] = await grid.locator(':scope > .settings-col').evaluateAll((els) => els.map((el) => {
+      const { x, y, bottom, right, width } = el.getBoundingClientRect();
+      return { x, y, bottom, right, width };
+    }));
+    if (!left || !right) throw new Error('missing Settings columns');
+    if (contentWidth < 840) {
+      expect(left.x).toBe(right.x);
+      expect(right.y).toBeGreaterThan(left.bottom);
+    } else {
+      expect(left.y).toBe(right.y);
+      expect(right.x - left.right).toBe(24);
+      expect(left.width).toBeCloseTo((contentWidth - 24) * 0.6, 1);
+      expect(right.width).toBeCloseTo((contentWidth - 24) * 0.4, 1);
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  expect((await modal(page).boundingBox())?.width).toBe(960);
+});
+
+test.describe('speech model facts at desktop widths', () => {
+
+  for (const classicScrollbar of [false, true]) {
+    test(`fit with scrollbar gutter ${classicScrollbar}`, async ({ page }) => {
+      await page.setViewportSize({ width: 760, height: 560 });
+      await openSettings(page);
+      await expect(speechGroup(page).locator('input:checked')).toHaveCount(1);
+      await page.evaluate(async () => { await document.fonts.ready; });
+      await page.addStyleTag({
+        content: `#settings .settings-body::-webkit-scrollbar { width: ${classicScrollbar ? 15 : 0}px; }
+          #settings .settings-body::-webkit-scrollbar-thumb { background: gray; }`,
+      });
+      const cards = speechGroup(page).locator('.engine');
+      await expect(cards).toHaveCount(3);
+      for (const width of [760, 900, 1024, 1440]) {
+        await page.setViewportSize({ width, height: 560 });
+        expect(await settingsBody(page).evaluate((el) => el.getBoundingClientRect().width - el.clientWidth)).toBe(classicScrollbar ? 15 : 0);
+        const overflow = await cards.evaluateAll((els) => els.flatMap((card) => {
+          const edge = card.getBoundingClientRect().right;
+          return [...card.querySelectorAll('*')]
+            .filter((child) => child.getClientRects().length > 0 && child.getBoundingClientRect().right > edge + 0.5)
+            .map((child) => child.outerHTML);
+        }));
+        expect(overflow, `${width}px viewport`).toEqual([]);
+        for (const card of await cards.all()) {
+          const facts = card.locator('.facts');
+          const values = facts.locator('dd');
+          await expect(facts).toHaveCSS('font-family', /Commit Mono/);
+          await expect(facts.locator('dt').first()).toHaveCSS('font-family', /Instrument Sans/);
+          await expect(values.last()).toHaveCSS('text-overflow', 'ellipsis');
+          await expect(values.last()).toHaveCSS('overflow', 'hidden');
+          await expect(values.last()).toHaveCSS('white-space', 'nowrap');
+          if (width === 760) {
+            await expect(facts).toHaveCSS('font-size', '11px');
+            await expect(facts.locator('dt').first()).toHaveCSS('font-size', '11px');
+            expect(await values.evaluateAll((els) => new Set(els.map((el) => el.getBoundingClientRect().top)).size)).toBe(1);
+            expect(await facts.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length)).toBe(5);
+          }
+        }
+      }
+    });
+  }
 });

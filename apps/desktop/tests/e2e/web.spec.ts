@@ -298,12 +298,14 @@ test('handles 4401 refusal without auto-retry, configureWebConnection storage + 
   });
 
   try {
+    await page.setViewportSize({ width: 1440, height: 900 });
     await attachWebTestHook(page, { helloMs: 250, reconnectMs: 120, rpcMs: 300 });
     await openWeb(page, server.url);
 
     // Initial empty token is refused with 4401 and opens the Connect dialog.
     const connectDialog = page.getByRole('dialog', { name: 'Connect' });
     await expect(connectDialog).toBeVisible();
+    expect((await page.locator('#connect').boundingBox())?.width).toBe(520);
     await expect(connectDialog.getByRole('alert')).toHaveText('Authentication refused.');
     const refusedText = (await connectDialog.getByRole('alert').textContent()) ?? '';
     expect(refusedText).not.toContain(secretToken);
@@ -3140,6 +3142,10 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await button(page, 'Settings').click();
     const dialog = page.getByRole('dialog', { name: 'Settings' });
     await expect(dialog).toBeVisible();
+    const columns = dialog.locator('.settings-body > .settings-cols > .settings-col');
+    await expect(columns.first().locator('h3.section')).toHaveText(['Speech model']);
+    await expect(columns.last().locator('h3.section')).toHaveText(['Recording', 'Local AI', 'About']);
+    await expect(columns.last().getByRole('button', { name: 'Connect', exact: true })).toBeVisible();
     await expect(dialog.getByRole('group', { name: 'Vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Learned vocabulary file' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);

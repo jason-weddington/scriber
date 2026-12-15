@@ -612,8 +612,58 @@ button.icon {
   user-select: none;
 }
 
+/* Settings is wider than Connect: two columns once the body has room, its height following its content. */
 #settings {
-  height: calc(100vh - 2 * var(--band-height));
+  width: min(960px, calc(100vw - 32px));
+  height: auto;
+}
+
+#settings .settings-body {
+  container-type: inline-size;
+}
+
+.settings-cols,
+.settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-col > * {
+  flex-shrink: 0;
+}
+
+/* Two columns from 840 px of body, where the right column (326 px or more) holds Release notes beside its button. */
+@container (min-width: 840px) {
+  .settings-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    column-gap: 24px;
+    align-items: start;
+  }
+
+  /* The right column is narrower than the single column was: the longest update message takes three lines. */
+  #settings .update-status {
+    min-height: 3lh;
+  }
+
+  /* Two lines reserved for the status or an error, as on the phone, so the Ollama note reads in full and moves nothing. */
+  #settings .settings-cols .status-row,
+  #settings .settings-cols .status-row.wrap {
+    height: 40px;
+    min-height: 40px;
+    align-items: flex-start;
+  }
+
+  #settings .settings-cols .status-row > p,
+  #settings .settings-cols .status-row.wrap > p {
+    white-space: normal;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
 }
 
 .settings[open] {
@@ -1261,6 +1311,7 @@ button:active:not(:disabled, [aria-current='true']) {
   }
 
   #settings {
+    width: 100vw;
     height: calc(100dvh - 48px);
   }
 

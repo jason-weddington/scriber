@@ -348,3 +348,61 @@ if (captureDirectory) {
     });
   }
 }
+
+for (const viewport of [{ width: 960, height: 640 }, { width: 1024, height: 768 }, { width: 1440, height: 900 }]) {
+  test(`Updates fits the relaunch error with Ollama down at ${viewport.width} × ${viewport.height}`, async ({ page }) => {
+    const relaunch = STATES.find((row) => row.name === 'relaunch-error');
+    if (!relaunch) throw new Error('missing relaunch error fixture');
+    await page.setViewportSize(viewport);
+    await open(page, { ollama: 'down' });
+    await installSnapshotFrames(page, snapshotFor(STATES[0]));
+    await openSettings(page);
+    await expect(settings(page).locator('.settings-cols')).toHaveCSS('display', 'grid');
+    await expect(settings(page).locator('.status-row .note')).toHaveText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.');
+    await expect(updateStatus(page)).toHaveText(STATES[0].message);
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await scrollToUpdates(page);
+    await expectNoShift(page, settings(page).locator('.update-actions'), async () => {
+      await expectNoShift(page, settings(page).locator('.about'), async () => {
+        await pushSnapshot(page, snapshotFor(relaunch));
+        await expect(updateStatus(page)).toHaveText(relaunch.message);
+      });
+    });
+    await expect(updateStatus(page)).toHaveCSS('min-height', '60px');
+    await expect(updateStatus(page)).toHaveCSS('height', '60px');
+    expect(await updateStatus(page).evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const text = range.getBoundingClientRect();
+      const slot = el.getBoundingClientRect();
+      return text.bottom <= slot.bottom && text.right <= slot.right;
+    })).toBe(true);
+  });
+}
+
+test('Release notes fits alongside the update action at 840px of Settings body width', async ({ page }) => {
+  const available = STATES.find((row) => row.name === 'available-notes');
+  if (!available) throw new Error('missing release notes fixture');
+  await page.setViewportSize({ width: 900, height: 640 });
+  await open(page);
+  await installSnapshotFrames(page, snapshotFor(available));
+  await openSettings(page);
+  const grid = settings(page).locator('.settings-cols');
+  const width = () => grid.evaluate((el) => el.getBoundingClientRect().width);
+  await page.setViewportSize({ width: 900 + 840 - await width(), height: 640 });
+  expect(await width()).toBe(840);
+  await expect(grid).toHaveCSS('display', 'grid');
+  await expect(button(page, NOTES)).toBeVisible();
+  const boxes = await settings(page).locator('.update-actions').evaluate((el) => ({
+    right: el.getBoundingClientRect().right,
+    children: [...el.children].map((child) => {
+      const { top, left, right } = child.getBoundingClientRect();
+      return { top, left, right };
+    }),
+  }));
+  const [update, notes] = boxes.children;
+  if (!update || !notes) throw new Error('missing update controls');
+  expect(notes.top).toBe(update.top);
+  expect(notes.left).toBeGreaterThan(update.right);
+  expect(notes.right).toBeLessThanOrEqual(boxes.right);
+});

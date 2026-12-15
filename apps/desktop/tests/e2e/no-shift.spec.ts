@@ -335,14 +335,12 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await button(page, 'Settings').click();
           const dialog = page.locator('#settings');
           const notices = dialog.getByRole('button', { name: 'Notices', exact: true });
-          await expectNoShift(page, dialog, async () => {
-            await notices.click();
-            await expect(dialog.getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
-          });
-          await expectNoShift(page, dialog, async () => {
-            await dialog.getByRole('button', { name: 'Back to settings', exact: true }).click();
-            await expect(notices).toBeVisible();
-          });
+          const originalBox = await dialog.boundingBox();
+          await notices.click();
+          await expect(dialog.getByRole('heading', { level: 3, name: 'Notices' })).toBeVisible();
+          await dialog.getByRole('button', { name: 'Back to settings', exact: true }).click();
+          await expect(notices).toBeFocused();
+          expect(await dialog.boundingBox()).toEqual(originalBox);
           await rowHeight(page);
         });
 
@@ -414,43 +412,53 @@ for (const colorScheme of ['light', 'dark'] as const) {
       });
     }
 
-    test('iPhone settings settled populated vs Ollama unavailable keep identical control positions and two unclipped note lines', async ({
-      page,
-    }) => {
-      const iphone = { width: 390, height: 844 };
-      await page.setViewportSize(iphone);
-      const downPage = await page.context().newPage();
-      await downPage.setViewportSize(iphone);
-      try {
-        await open(page);
-        await open(downPage, { ollama: 'down' });
-        await button(page, 'Settings').click();
-        await button(downPage, 'Settings').click();
-        await expect(page.locator('#summary-model')).toBeEnabled();
-        const note = downPage.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.');
-        await expect(note).toBeVisible();
-        for (const p of [page, downPage]) {
-          await p.locator('#settings .settings-body').evaluate((el) => {
-            el.scrollTop = el.scrollHeight;
+    for (const size of [
+      { width: 390, height: 844 },
+      { width: 960, height: 640 },
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+    ]) {
+      test(`Settings at ${size.width} × ${size.height} keeps identical control positions and two unclipped Ollama note lines`, async ({
+        page,
+      }) => {
+        await page.setViewportSize(size);
+        const downPage = await page.context().newPage();
+        await downPage.setViewportSize(size);
+        try {
+          await open(page);
+          await open(downPage, { ollama: 'down' });
+          await button(page, 'Settings').click();
+          await button(downPage, 'Settings').click();
+          await expect(page.locator('#summary-model')).toBeEnabled();
+          const note = downPage.getByText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.');
+          await expect(note).toBeVisible();
+          for (const p of [page, downPage]) {
+            await p.locator('#settings .settings-body').evaluate((el) => {
+              el.scrollTop = el.scrollHeight;
+            });
+            await nextFrame(p);
+          }
+          for (const sel of ['#cleanup-model', '#summary-model', '#settings .status-row', '#settings .about']) {
+            await expectSameBox(page.locator(sel), downPage.locator(sel));
+          }
+          if (size.width > 600) {
+            await expect(downPage.locator('#settings .settings-cols')).toHaveCSS('display', 'grid');
+            await expect(downPage.locator('#settings .settings-cols .status-row')).toHaveCSS('height', '40px');
+          }
+          const noteMetrics = await downPage.locator('#settings .note').evaluate((el) => {
+            const style = getComputedStyle(el);
+            const lineHeight = parseFloat(style.lineHeight);
+            return {
+              unclippedY: el.scrollHeight <= el.clientHeight,
+              unclippedX: el.scrollWidth <= el.clientWidth,
+              lines: Math.round(el.scrollHeight / lineHeight),
+            };
           });
-          await nextFrame(p);
+          expect(noteMetrics).toEqual({ unclippedY: true, unclippedX: true, lines: 2 });
+        } finally {
+          await downPage.close();
         }
-        for (const sel of ['#cleanup-model', '#summary-model', '#settings .status-row', '#settings .about']) {
-          await expectSameBox(page.locator(sel), downPage.locator(sel));
-        }
-        const noteMetrics = await downPage.locator('#settings .note').evaluate((el) => {
-          const style = getComputedStyle(el);
-          const lineHeight = parseFloat(style.lineHeight);
-          return {
-            unclippedY: el.scrollHeight <= el.clientHeight,
-            unclippedX: el.scrollWidth <= el.clientWidth,
-            lines: Math.round(el.scrollHeight / lineHeight),
-          };
-        });
-        expect(noteMetrics).toEqual({ unclippedY: true, unclippedX: true, lines: 2 });
-      } finally {
-        await downPage.close();
-      }
-    });
+      });
+    }
   });
 }

@@ -66,51 +66,39 @@ test('Copy sits inside the box, clear of the text, and stays put while the text 
   expect(await button(page, 'Copy').boundingBox()).toEqual(copy);
 });
 
-test('every control in Settings is reachable inside the modal scroll body at a constrained height', async ({ page }) => {
-  await page.setViewportSize({ width: 620, height: 260 });
-  await open(page);
-  await button(page, 'Settings').click();
-  const body = page.locator('#settings .settings-body');
-  await expect(body).toBeVisible();
-  const shrinks = await body.locator(':scope > *').evaluateAll((els) => els.map((el) => getComputedStyle(el).flexShrink));
-  expect(shrinks.length).toBeGreaterThan(0);
-  expect(shrinks.every((s) => s === '0'), 'every .settings-body direct child must resist flex-shrink').toBe(true);
-  for (const id of ['#silence-split', '#cleanup-model', '#summary-model']) {
-    const trigger = page.locator(id);
-    await trigger.scrollIntoViewIfNeeded();
-    const box = await trigger.boundingBox();
-    expect(box, `${id} bounding box`).not.toBeNull();
-    expect(box?.height ?? 0, `${id} desktop trigger height >= 32 px`).toBeGreaterThanOrEqual(32);
-    expect(
-      await trigger.evaluate((el) => el.scrollHeight <= el.clientHeight + 1),
-      `${id} must not clip vertically`,
-    ).toBe(true);
-  }
-  await expectEveryItemReachable(body.locator(':scope > :not(.engines), :scope > .engines > .engine'), {
-    container: body,
-    checkAll: true,
+for (const [width, layout] of [[620, 'flex'], [960, 'grid']] as const) {
+  test(`every Settings row and card is reachable in the ${layout} scroll body`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 300 });
+    await open(page);
+    await button(page, 'Settings').click();
+    const body = page.locator('#settings .settings-body');
+    await expect(body).toBeVisible();
+    await expect(body.locator('.settings-cols')).toHaveCSS('display', layout);
+    const shrinks = await body.locator('.settings-col > *').evaluateAll((els) => els.map((el) => getComputedStyle(el).flexShrink));
+    expect(shrinks.length).toBeGreaterThan(0);
+    expect(shrinks.every((s) => s === '0'), 'every .settings-col direct child must resist flex-shrink').toBe(true);
+    for (const id of ['#silence-split', '#cleanup-model', '#summary-model']) {
+      const trigger = page.locator(id);
+      await trigger.scrollIntoViewIfNeeded();
+      const box = await trigger.boundingBox();
+      expect(box, `${id} bounding box`).not.toBeNull();
+      expect(box?.height ?? 0, `${id} desktop trigger height >= 32 px`).toBeGreaterThanOrEqual(32);
+      expect(
+        await trigger.evaluate((el) => el.scrollHeight <= el.clientHeight + 1),
+        `${id} must not clip vertically`,
+      ).toBe(true);
+    }
+    await expectEveryItemReachable(body.locator('.settings-col > :not(.engines), .engines > .engine'), {
+      container: body,
+      checkAll: true,
+    });
+    const fits = await page.evaluate(
+      () =>
+        document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
+    );
+    expect(fits, 'the window itself never scrolls').toBe(true);
   });
-  const fits = await page.evaluate(
-    () =>
-      document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
-  );
-  expect(fits, 'the window itself never scrolls').toBe(true);
-});
-
-test('every speech model card is reachable inside the constrained Settings scroll body', async ({ page }) => {
-  await page.setViewportSize({ width: 620, height: 260 });
-  await open(page);
-  await button(page, 'Settings').click();
-  const body = page.locator('#settings .settings-body');
-  const cards = page.locator('#settings .engine');
-  await expect(cards).toHaveCount(3);
-  await expectEveryItemReachable(cards, { minItems: 3, container: body, checkAll: true });
-  const fits = await page.evaluate(
-    () =>
-      document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth,
-  );
-  expect(fits, 'the window itself never scrolls').toBe(true);
-});
+}
 
 test('all seven Notices rows are reachable inside the modal scroll body at a constrained height', async ({ page }) => {
   await page.setViewportSize({ width: 520, height: 240 });

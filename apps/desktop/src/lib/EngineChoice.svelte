@@ -296,7 +296,9 @@
     grid-column: 1 / -1;
     /* The same columns in every card, so the three models compare down the page. */
     display: grid;
-    grid-template-columns: 7.8rem 5.5rem 6.6rem 5.3rem auto;
+    /* Widths in the values' own mono face, sized for the longest value of each fact. */
+    font: 11px var(--mono);
+    grid-template-columns: 17ch 13ch 15ch 12ch auto;
     gap: 2px 8px;
     margin: 2px 0 0;
     padding-left: 21px;
@@ -304,6 +306,7 @@
 
   .facts dt {
     color: var(--faint);
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 11px;
   }
 
@@ -312,15 +315,19 @@
     font-family: var(--mono);
     font-size: 11px;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  @container (max-width: 455px) {
+  /* Below the width the five columns need, three equal columns (two rows), so every card still lines up. */
+  @container (max-width: 529px) {
     .engine {
       column-gap: 8px;
     }
 
     .facts {
-      grid-template-columns: repeat(auto-fit, minmax(7.2rem, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px 12px;
     }
   }
 
