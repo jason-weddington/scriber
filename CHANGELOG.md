@@ -2,6 +2,39 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.21.0 - 2026-12-15
+#### Features
+- Implement Mac Settings Updates UI and Playwright journeys - (bbe7471) - vortac-dispatch
+- Add macOS Sparkle 2 updater crate, thin src-tauri wiring, and desktop bridge contract - (7e82211) - vortac-dispatch
+- Remove hardcoded Ollama default model and disable Local AI when Ollama is unavailable - (c854362) - vortac-dispatch
+- Gate Scriber Engine install handoff on idle work and durable saves - (9baeb9d) - vortac-dispatch
+- Add dual-channel macOS appcast publisher and offline update tests - (7b6b9c5) - vortac-dispatch
+- Add the core Mac updater policy and opt-in Settings contract - (38f0840) - vortac-dispatch
+- Bundle pinned Sparkle 2 and upgrade inside-out macOS signing - (bd20801) - vortac-dispatch
+- Replace Settings native selects with styled Dropdown component and fix flex-shrink clipping - (2fbd986) - vortac-dispatch
+- Support env-driven Developer ID signing, notarization, and archiving in scripts/install.sh - (1a1295d) - vortac-dispatch
+- Add deterministic spoken-decimal normalization pass in scriber-core - (deaf362) - vortac-dispatch
+- Apply Revision 2 iPhone dock reach and transcript-box Copy layout - (c5ac84c) - vortac-dispatch
+- Add scriber-engine cleanup_eval driver for deterministic guard and live Ollama cleanup evals - (4d05d21) - vortac-dispatch
+- Expose public catalog_install_state and download_catalog_model APIs in scriber-engine - (7a73151) - vortac-dispatch
+- Implement one-handed iPhone mobile layout for Scriber Web - (e45d991) - vortac-dispatch
+#### Bug Fixes
+- Fix macOS Sparkle 2.10.1 bridge probe deadlock, ABI constants, and phase error routing - (5aba9dd) - vortac-dispatch
+- Reject shared-target replacement collisions in cleanup::accept_reply - (62968f8) - vortac-dispatch
+- Harden cleanup::filter and accept_reply against vocabulary hijacks - (001e19b) - vortac-dispatch
+#### Documentation
+- (**design**) approved revision 2 of the one-handed iPhone mock: Copy above the transcript, main row first, dock raised - (c21e461) - Jason Weddington, *Claude Opus 5.5*
+- (**mockups**) Settings › Local AI with no default model, greyed when Ollama is unavailable (approved r2) - (d67139a) - Jason Weddington, *Claude Opus 5.5*
+- (**mockups**) Settings › Updates on the Mac (approved r2) - (8fa0353) - Jason Weddington, *Claude Opus 5.5*
+- (**mockups**) approved Settings drop-downs - (a26cc36) - Jason Weddington, *Claude Opus 5.5*
+- (**updates**) document approved Mac Sparkle 2 updater design - (53b1695) - Jason Weddington
+#### Tests
+- Kill ReleaseGuard drop timeout and LibraryMode::is_on mutant in scriber-engine - (73cf147) - vortac-dispatch
+#### Miscellaneous Chores
+- Disable debuginfo and incremental builds for cargo-mutants in scripts/gate.sh - (fd90868) - vortac-dispatch
+
+- - -
+
 ## v0.20.0 - 2026-12-10
 #### Features
 - Make the entire speech model card clickable to select an installed model - (b8ac931) - vortac-dispatch
