@@ -1727,6 +1727,40 @@ mod tests {
     }
 
     #[test]
+    fn with_the_library_off_existing_recordings_are_inaccessible() {
+        let dir = TempDir::new().unwrap();
+        let id = "20261026-090000";
+        let transcript = "kept words";
+        write(
+            &dir,
+            &format!("library/{id}/entry.json"),
+            br#"{"title":"A recording","summary":"kept words"}"#,
+        );
+        write(
+            &dir,
+            &format!("library/{id}/transcript.txt"),
+            transcript.as_bytes(),
+        );
+        let fakes = Fakes::default();
+        {
+            let (engine, _rx) = fakes.open(library_config(&dir));
+            let listed = engine.library();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, id);
+            assert_eq!(engine.library_transcript(id).unwrap(), transcript);
+        }
+        {
+            let (engine, _rx) = fakes.open(config(&dir));
+            assert_eq!(engine.library(), [], "existing recordings are hidden");
+            assert_eq!(
+                engine.library_transcript(id),
+                Err(EngineError::NotInLibrary)
+            );
+            assert_eq!(engine.library_copy(id), Err(EngineError::NotInLibrary));
+        }
+    }
+
+    #[test]
     fn an_id_outside_the_library_is_refused() {
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::default();

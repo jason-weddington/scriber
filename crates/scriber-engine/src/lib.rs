@@ -624,15 +624,29 @@ impl Drop for LoadGuard {
     }
 }
 
-/// Releases the `Engine::unload_model` reservation on return or unwind after
-/// the backend context lock has been dropped.
-struct ReleaseGuard(Arc<Inner>);
+/// Clears the unload reservation if the backend release unwinds.
+/// Normal returns clear the reservation under the session lock and disarm the guard.
+struct ReleaseGuard {
+    inner: Arc<Inner>,
+    disarmed: bool,
+}
+
+impl ReleaseGuard {
+    fn new(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            disarmed: false,
+        }
+    }
+}
 
 impl Drop for ReleaseGuard {
     fn drop(&mut self) {
-        let mut session = lock(&self.0.session);
-        session.releasing = false;
-        self.0.condvar.notify_all();
+        if !self.disarmed {
+            let mut session = lock(&self.inner.session);
+            session.releasing = false;
+            self.inner.condvar.notify_all();
+        }
     }
 }
 
@@ -2384,10 +2398,15 @@ impl Engine {
             return Err(EngineError::ModelBusy);
         }
         session.releasing = true;
-        let release_guard = ReleaseGuard(Arc::clone(&self.0));
+        let mut release_guard = ReleaseGuard::new(Arc::clone(&self.0));
         drop(session);
         let freed = self.0.adapters.transcriber.release();
-        drop(release_guard);
+        {
+            let mut after_release = lock(&self.0.session);
+            after_release.releasing = false;
+            self.0.condvar.notify_all();
+        }
+        release_guard.disarmed = true;
         Ok(freed)
     }
 
@@ -3728,6 +3747,24 @@ mod tests {
             "blank initial key is normalized to absent"
         );
         let _blank_report = blank_url_engine.shutdown();
+    }
+
+    #[test]
+    fn armed_release_guard_clears_reservation_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let engine = Engine::with_adapters(
+            EngineConfig {
+                model_lifecycle: super::ModelLifecycle::Managed,
+                lexicon: LexiconSource::None,
+                ..EngineConfig::new(dir.path())
+            },
+            stub_adapters,
+            Arc::new(|_| {}),
+        );
+        assert!(engine.act(super::Action::New, "").is_ok());
+        super::lock(&engine.0.session).releasing = true;
+        drop(super::ReleaseGuard::new(Arc::clone(&engine.0)));
+        assert!(!super::lock(&engine.0.session).releasing);
     }
 
     #[test]
