@@ -9,12 +9,13 @@ use std::sync::Once;
 
 use scriber_core::ports::PortError;
 use transcribe_cpp::{
-    Backend, Device, DeviceType, Model, ModelOptions, RunOptions, Session, Transcript,
+    Backend, Device, DeviceType, Model, ModelOptions, RunOptions, Session, Transcript, VadInfo,
+    VadResult, VadSession,
 };
 
 use super::{
-    ComputeDevice, ComputeDeviceType, DeviceSelection, LoadedSession, NativeLoader,
-    resolve_device_index, vad_options_for, vad_segments_to_seconds,
+    ComputeDevice, ComputeDeviceType, DeviceSelection, LoadedSession, LoadedVadSession,
+    NativeLoader, NativeVadLoader, resolve_device_index, vad_options_for, vad_segments_to_seconds,
 };
 use crate::extract::VadSettings;
 
@@ -116,6 +117,39 @@ impl NativeLoader for RealLoader {
             session,
             backend,
         }))
+    }
+}
+
+pub(super) struct RealVadLoader;
+
+impl NativeVadLoader for RealVadLoader {
+    fn load(&self, path: &Path) -> Result<(VadInfo, Box<dyn LoadedVadSession>), PortError> {
+        silence_native_logs();
+        let model = Model::load(path)
+            .map_err(|e| PortError(format!("could not load VAD model {}: {e}", path.display())))?;
+        let info = model
+            .vad_info()
+            .map_err(|e| PortError(format!("could not read VAD model metadata: {e}")))?;
+        let session = model
+            .vad_session()
+            .map_err(|e| PortError(format!("could not open VAD session: {e}")))?;
+        Ok((info, Box::new(session)))
+    }
+}
+
+impl LoadedVadSession for VadSession {
+    fn feed(&mut self, samples: &[f32]) -> Result<VadResult, PortError> {
+        self.stream_feed(samples)
+            .map_err(|e| PortError(format!("could not feed VAD stream: {e}")))
+    }
+
+    fn flush(&mut self) -> Result<VadResult, PortError> {
+        self.stream_flush()
+            .map_err(|e| PortError(format!("could not flush VAD stream: {e}")))
+    }
+
+    fn reset(&mut self) {
+        self.stream_reset();
     }
 }
 

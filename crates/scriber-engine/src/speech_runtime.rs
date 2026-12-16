@@ -16,13 +16,14 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use scriber_core::download::Source;
 use scriber_core::ports::{Phrase, PortError, TranscribeHint, Transcriber, Transcription};
 use scriber_core::speech::{Backend as PolicyBackend, SpeechModel, Timing};
 use scriber_core::sync::lock;
 use sha2::{Digest as _, Sha256};
 use transcribe_cpp::{
     Backend as NativeBackend, RunExtension, RunOptions, Segment, TimestampKind, Token, Transcript,
-    VadOptions, VadSegment, WhisperRunOptions,
+    VadInfo as NativeVadInfo, VadOptions, VadResult, VadSegment, WhisperRunOptions,
 };
 
 use crate::extract::{RATE, VadSettings};
@@ -35,7 +36,7 @@ pub(crate) const SAMPLES_PER_MS: usize = 16;
 /// Streaming buffer size for catalog SHA-256 verification.
 const VERIFY_CHUNK_BYTES: usize = 65_536;
 
-/// Verification state of one catalog model artifact on disk.
+/// Verification state of a model artifact on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelInstallState {
     /// No file exists at the catalog destination.
@@ -50,6 +51,121 @@ pub enum ModelInstallState {
     /// The catalog destination was not inspected (for example under
     /// [`crate::ModelSource::Local`] or an injected test transcriber).
     Unchecked,
+}
+
+/// Verify a pinned local artifact by exact byte length and SHA-256.
+#[must_use]
+pub fn verify_artifact(path: &Path, source: &Source) -> ModelInstallState {
+    verify_file(path, source.bytes, &source.sha256)
+}
+
+/// Input sample rate and the number of samples per VAD probability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VadInfo {
+    /// Input PCM samples per second.
+    pub sample_rate: u32,
+    /// Input samples represented by one probability.
+    pub frame_samples: usize,
+}
+
+/// Speech probabilities in stream order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VadFrames {
+    /// One speech probability per scored frame.
+    pub probs: Vec<f32>,
+    /// Zero-based stream position in frames, even when no frames were emitted.
+    pub first_frame: u64,
+}
+
+impl TryFrom<VadResult> for VadFrames {
+    type Error = PortError;
+
+    fn try_from(result: VadResult) -> Result<Self, PortError> {
+        let first_frame = u64::try_from(result.first_frame)
+            .map_err(|_| PortError("invalid VAD first frame index".into()))?;
+        Ok(Self {
+            probs: result.probs,
+            first_frame,
+        })
+    }
+}
+
+trait LoadedVadSession: Send {
+    fn feed(&mut self, samples: &[f32]) -> Result<VadResult, PortError>;
+    fn flush(&mut self) -> Result<VadResult, PortError>;
+    fn reset(&mut self);
+}
+
+trait NativeVadLoader {
+    fn load(&self, path: &Path) -> Result<(NativeVadInfo, Box<dyn LoadedVadSession>), PortError>;
+}
+
+/// A resident Silero model and streaming VAD session.
+pub struct VadRuntime {
+    info: VadInfo,
+    session: Box<dyn LoadedVadSession>,
+}
+
+impl fmt::Debug for VadRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VadRuntime")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VadRuntime {
+    /// Load a Silero model and open one streaming session.
+    ///
+    /// # Errors
+    /// Returns a [`PortError`] on model or session initialization failure or
+    /// invalid model metadata.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, PortError> {
+        Self::load_with(path.as_ref(), &native::RealVadLoader)
+    }
+
+    fn load_with(path: &Path, loader: &dyn NativeVadLoader) -> Result<Self, PortError> {
+        let (raw, session) = loader.load(path)?;
+        let (Ok(sample_rate @ 1..), Ok(frame_samples @ 1..)) = (
+            u32::try_from(raw.sample_rate),
+            usize::try_from(raw.frame_samples),
+        ) else {
+            return Err(PortError("invalid VAD model metadata".into()));
+        };
+        let info = VadInfo {
+            sample_rate,
+            frame_samples,
+        };
+        Ok(Self { info, session })
+    }
+
+    /// The loaded model’s PCM rate and frame size.
+    #[must_use]
+    pub const fn info(&self) -> VadInfo {
+        self.info
+    }
+
+    /// Feed mono floating-point PCM at the rate in [`Self::info`].
+    /// Incomplete frames are buffered by the session.
+    ///
+    /// # Errors
+    /// Returns a [`PortError`] if inference fails or returns an invalid index.
+    pub fn feed(&mut self, samples: &[f32]) -> Result<VadFrames, PortError> {
+        self.session.feed(samples)?.try_into()
+    }
+
+    /// Score any buffered partial frame with zero padding, then reset.
+    ///
+    /// # Errors
+    /// Returns a [`PortError`] if inference fails or returns an invalid index.
+    pub fn flush(&mut self) -> Result<VadFrames, PortError> {
+        self.session.flush()?.try_into()
+    }
+
+    /// Discard buffered audio and reset the stream to frame zero.
+    pub fn reset(&mut self) {
+        self.session.reset();
+    }
 }
 
 /// Supported hardware compute backends for explicit [`DeviceSelection`].
@@ -969,6 +1085,260 @@ mod tests {
     use super::*;
     use crate::eval::default_vad_settings;
     use transcribe_cpp::Task;
+
+    #[derive(Debug, PartialEq)]
+    enum VadCall {
+        Load(PathBuf),
+        Feed(Vec<f32>),
+        Flush,
+        Reset,
+        Drop,
+    }
+
+    type VadCalls = Arc<Mutex<Vec<VadCall>>>;
+    type VadScript = std::collections::VecDeque<Result<VadResult, PortError>>;
+
+    struct FakeVadSession {
+        calls: VadCalls,
+        results: VadScript,
+    }
+
+    impl Drop for FakeVadSession {
+        fn drop(&mut self) {
+            lock(&self.calls).push(VadCall::Drop);
+        }
+    }
+
+    impl LoadedVadSession for FakeVadSession {
+        fn feed(&mut self, samples: &[f32]) -> Result<VadResult, PortError> {
+            lock(&self.calls).push(VadCall::Feed(samples.to_vec()));
+            self.results.pop_front().unwrap()
+        }
+
+        fn flush(&mut self) -> Result<VadResult, PortError> {
+            lock(&self.calls).push(VadCall::Flush);
+            self.results.pop_front().unwrap()
+        }
+
+        fn reset(&mut self) {
+            lock(&self.calls).push(VadCall::Reset);
+        }
+    }
+
+    struct FakeVadLoader {
+        calls: VadCalls,
+        metadata: (i32, i32),
+        results: VadScript,
+        error: Option<&'static str>,
+    }
+
+    impl NativeVadLoader for FakeVadLoader {
+        fn load(
+            &self,
+            path: &Path,
+        ) -> Result<(NativeVadInfo, Box<dyn LoadedVadSession>), PortError> {
+            lock(&self.calls).push(VadCall::Load(path.to_path_buf()));
+            if let Some(error) = self.error {
+                return Err(PortError(error.into()));
+            }
+            let mut info = NativeVadInfo::default();
+            (info.sample_rate, info.frame_samples) = self.metadata;
+            let session = FakeVadSession {
+                calls: Arc::clone(&self.calls),
+                results: self.results.clone(),
+            };
+            Ok((info, Box::new(session)))
+        }
+    }
+
+    fn vad_result(first_frame: i64, probs: &[f32]) -> VadResult {
+        let mut result = VadResult::default();
+        result.first_frame = first_frame;
+        result.probs = probs.to_vec();
+        result
+    }
+
+    #[test]
+    fn vad_public_load_returns_native_error_for_missing_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.gguf");
+        let error = VadRuntime::load(&path).unwrap_err();
+        assert!(error.0.starts_with("could not load VAD model "));
+        assert!(error.0.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn vad_uses_one_session_and_preserves_frames_and_operation_order() {
+        fn assert_send<T: Send>() {}
+        assert_send::<VadRuntime>();
+        let calls = VadCalls::default();
+        let large = i64::from(u32::MAX) + 17;
+        let loader = FakeVadLoader {
+            calls: Arc::clone(&calls),
+            metadata: (16_000, 512),
+            results: [
+                Ok(vad_result(0, &[0.8, 0.1])),
+                Ok(vad_result(large, &[])),
+                Ok(vad_result(large, &[0.7, 0.3])),
+                Ok(vad_result(0, &[])),
+                Ok(vad_result(0, &[0.4])),
+            ]
+            .into(),
+            error: None,
+        };
+        let path = Path::new("silero.gguf");
+        let mut runtime = VadRuntime::load_with(path, &loader).unwrap();
+        assert_eq!(
+            runtime.info(),
+            VadInfo {
+                sample_rate: 16_000,
+                frame_samples: 512
+            }
+        );
+        assert_eq!(
+            format!("{runtime:?}"),
+            "VadRuntime { info: VadInfo { sample_rate: 16000, frame_samples: 512 }, .. }"
+        );
+        let large = u64::try_from(large).unwrap();
+        assert_eq!(
+            runtime.feed(&[0.1, -0.2]).unwrap(),
+            VadFrames {
+                probs: vec![0.8, 0.1],
+                first_frame: 0
+            }
+        );
+        assert_eq!(
+            runtime.feed(&[]).unwrap(),
+            VadFrames {
+                probs: vec![],
+                first_frame: large
+            }
+        );
+        assert_eq!(
+            runtime.flush().unwrap(),
+            VadFrames {
+                probs: vec![0.7, 0.3],
+                first_frame: large
+            }
+        );
+        assert_eq!(
+            runtime.flush().unwrap(),
+            VadFrames {
+                probs: vec![],
+                first_frame: 0
+            }
+        );
+        runtime.reset();
+        assert_eq!(
+            runtime.feed(&[0.3]).unwrap(),
+            VadFrames {
+                probs: vec![0.4],
+                first_frame: 0
+            }
+        );
+        let mut expected = vec![
+            VadCall::Load(path.into()),
+            VadCall::Feed(vec![0.1, -0.2]),
+            VadCall::Feed(vec![]),
+            VadCall::Flush,
+            VadCall::Flush,
+            VadCall::Reset,
+            VadCall::Feed(vec![0.3]),
+        ];
+        assert_eq!(*lock(&calls), expected);
+        drop(runtime);
+        expected.push(VadCall::Drop);
+        assert_eq!(*lock(&calls), expected);
+    }
+
+    #[test]
+    fn vad_accepts_minimum_metadata_and_drops_sessions_with_invalid_metadata() {
+        let path = Path::new("vad.gguf");
+        for metadata in [(0, 512), (-1, 512), (16_000, 0), (16_000, -1)] {
+            let calls = VadCalls::default();
+            let loader = FakeVadLoader {
+                calls: Arc::clone(&calls),
+                metadata,
+                results: VadScript::new(),
+                error: None,
+            };
+            assert_eq!(
+                VadRuntime::load_with(path, &loader).unwrap_err().0,
+                "invalid VAD model metadata"
+            );
+            assert_eq!(*lock(&calls), [VadCall::Load(path.into()), VadCall::Drop]);
+        }
+        let loader = FakeVadLoader {
+            calls: VadCalls::default(),
+            metadata: (1, 1),
+            results: VadScript::new(),
+            error: None,
+        };
+        assert_eq!(
+            VadRuntime::load_with(path, &loader).unwrap().info(),
+            VadInfo {
+                sample_rate: 1,
+                frame_samples: 1
+            }
+        );
+    }
+
+    #[test]
+    fn vad_rejects_negative_indexes_and_propagates_port_errors() {
+        let mut loader = FakeVadLoader {
+            calls: VadCalls::default(),
+            metadata: (16_000, 512),
+            results: [
+                Ok(vad_result(-1, &[])),
+                Ok(vad_result(-1, &[])),
+                Err(PortError("feed failed".into())),
+                Err(PortError("flush failed".into())),
+            ]
+            .into(),
+            error: Some("load failed"),
+        };
+        let path = Path::new("vad.gguf");
+        assert_eq!(
+            VadRuntime::load_with(path, &loader).unwrap_err().0,
+            "load failed"
+        );
+        loader.error = None;
+        let mut runtime = VadRuntime::load_with(path, &loader).unwrap();
+        assert_eq!(
+            runtime.feed(&[]).unwrap_err().0,
+            "invalid VAD first frame index"
+        );
+        assert_eq!(
+            runtime.flush().unwrap_err().0,
+            "invalid VAD first frame index"
+        );
+        assert_eq!(runtime.feed(&[]).unwrap_err().0, "feed failed");
+        assert_eq!(runtime.flush().unwrap_err().0, "flush failed");
+    }
+
+    #[test]
+    fn verify_artifact_checks_pinned_size_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let source = Source {
+            url: "unused".into(),
+            bytes: 4,
+            sha256: format!("{:x}", Sha256::digest(b"vad!")),
+        };
+        assert_eq!(verify_artifact(&path, &source), ModelInstallState::Missing);
+        assert_eq!(
+            verify_artifact(dir.path(), &source),
+            ModelInstallState::Invalid
+        );
+        for (bytes, expected) in [
+            (b"vad!".as_slice(), ModelInstallState::Verified),
+            (b"vad", ModelInstallState::Invalid),
+            (b"vad?", ModelInstallState::Invalid),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(verify_artifact(&path, &source), expected);
+        }
+    }
 
     fn device(
         name: &str,

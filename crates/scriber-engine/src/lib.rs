@@ -111,7 +111,8 @@ pub use scriber_core::updater::UpdateBlocker;
 pub use scriber_core::vocabulary::VocabularyOrder;
 pub use speech_runtime::{
     ComputeDevice, ComputeDeviceType, DetailedPhrase, DetailedToken, DeviceBackend,
-    DeviceSelection, ModelInstallState, SpeechRuntime, compute_devices, vad_spans,
+    DeviceSelection, ModelInstallState, SpeechRuntime, VadFrames, VadInfo, VadRuntime,
+    compute_devices, vad_spans, verify_artifact,
 };
 pub use stream::{STREAM_CHANNELS, STREAM_DEFAULT_LABEL, STREAM_SAMPLE_RATE, StreamRecorder};
 pub use warm::Warmer;
