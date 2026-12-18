@@ -260,6 +260,9 @@
     if (pressedBackdrop && e.target === e.currentTarget) e.currentTarget.close();
   }}
 >
+  {#if open && !web}
+    <div class="modal-drag-region" aria-hidden="true" data-tauri-drag-region></div>
+  {/if}
   <div class="settings-head">
     <h2 id="settings-title">Settings</h2>
     <button

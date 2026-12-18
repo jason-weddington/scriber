@@ -675,6 +675,13 @@ button.icon {
   background: rgb(0 0 0 / 45%);
 }
 
+/* The top-layer dialog owns hit testing above the dimmed desktop band. */
+.modal-drag-region {
+  position: fixed;
+  inset: 0 0 auto;
+  height: var(--band-height);
+}
+
 .settings-head {
   flex: none;
   display: flex;

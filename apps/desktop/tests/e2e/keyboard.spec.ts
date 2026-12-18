@@ -398,7 +398,10 @@ test('Return finishes a dictation after Settings closes', async ({ page }) => {
 for (const via of ['Escape', 'overlay']) {
   const close = async (page: Page): Promise<void> => {
     if (via === 'Escape') await key(page, 'Escape');
-    else await page.mouse.click(5, 5);
+    else {
+      const belowBand = await page.locator('.band').evaluate((band) => band.getBoundingClientRect().bottom + 2);
+      await page.mouse.click(5, belowBand);
+    }
     await nextFrame(page);
   };
 

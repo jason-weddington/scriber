@@ -688,6 +688,91 @@ test('Settings is a native modal dialog over a dimming overlay', async ({ page }
   await expect(modal(page).getByRole('heading', { name: 'Settings' })).toBeVisible();
 });
 
+async function backdropY(page: Page): Promise<number> {
+  return page.locator('.band').evaluate((band) => band.getBoundingClientRect().bottom + 2);
+}
+
+for (const { width, height, bandHeight } of [
+  { width: 960, height: 640, bandHeight: 52 },
+  { width: 520, height: 380, bandHeight: 44 },
+]) {
+  test(`the desktop band remains draggable in Settings and Notices at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await open(page, { notices: '1' });
+    const gear = button(page, 'Settings');
+    const strip = page.locator('.modal-drag-region');
+    const notices = modal(page).locator('.notices');
+    await expect(strip).toHaveCount(0);
+
+    for (const view of ['Settings', 'Notices']) {
+      await gear.click();
+      if (view === 'Notices') await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
+
+      const expectCurrentView = async () => {
+        await expect(modal(page)).toBeVisible();
+        if (view === 'Notices') await expect(notices).toBeVisible();
+        else await expect(modal(page).getByRole('heading', { name: 'Speech model', exact: true })).toBeVisible();
+      };
+      await expectCurrentView();
+      await expect(strip).toHaveCount(1);
+      await expect(page.locator('#settings > .modal-drag-region[data-tauri-drag-region]')).toHaveCount(1);
+      await expect(strip).toHaveAttribute('aria-hidden', 'true');
+      await expect(strip).toBeEmpty();
+      expect(await strip.evaluate((el: HTMLElement) => el.tabIndex)).toBe(-1);
+      await expect(strip).toHaveCSS('position', 'fixed');
+      await expect(strip).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      expect(await strip.boundingBox()).toEqual({ x: 0, y: 0, width, height: bandHeight });
+
+      const belowBand = await backdropY(page);
+      expect(belowBand - 2).toBe(bandHeight);
+      for (const target of [modal(page), closeButton(page)]) {
+        const top = await target.evaluate((el) => el.getBoundingClientRect().top);
+        expect(top).toBeGreaterThanOrEqual(bandHeight);
+      }
+      expect(await strip.evaluate((el) => {
+        const { width, height } = el.getBoundingClientRect();
+        return [1, width / 2, width - 1].every((x) =>
+          [0, height / 2, height - 1].every((y) => document.elementFromPoint(x, y) === el),
+        );
+      })).toBe(true);
+      expect(await modal(page).evaluate((el, y) => document.elementFromPoint(5, y) === el, belowBand)).toBe(true);
+
+      // Observe the real browser event path used by the Tauri drag handler.
+      const observed = await strip.evaluateHandle((el) => {
+        const events: Array<[string, number]> = [];
+        const observe = (event: MouseEvent) => {
+          if (event.target === el) events.push([event.type, event.detail]);
+        };
+        document.addEventListener('mousedown', observe);
+        document.addEventListener('dblclick', observe);
+        return events;
+      });
+
+      await page.mouse.click(5, 5);
+      await expectCurrentView();
+      await page.mouse.dblclick(width / 2, 5);
+      await expectCurrentView();
+      await page.mouse.move(width - 5, 5);
+      await page.mouse.down();
+      await page.mouse.move(5, belowBand, { steps: 4 });
+      await page.mouse.up();
+      await expectCurrentView();
+      expect(await observed.jsonValue()).toEqual([
+        ['mousedown', 1],
+        ['mousedown', 1],
+        ['mousedown', 2],
+        ['dblclick', 2],
+        ['mousedown', 1],
+      ]);
+
+      await page.mouse.click(5, belowBand);
+      await expect(modal(page)).toBeHidden();
+      await expect(strip).toHaveCount(0);
+      await expect(gear).toBeFocused();
+    }
+  });
+}
+
 test('the modal is centred in the window', async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 640 });
   await openSettings(page);
@@ -790,7 +875,7 @@ test('a click on the overlay closes the modal; a click inside does not', async (
   await openSettings(page);
   await vocabularyGroup(page).locator('.caption').click();
   await expect(modal(page)).toBeVisible();
-  await page.mouse.click(5, 5);
+  await page.mouse.click(5, await backdropY(page));
   await expect(modal(page)).toBeHidden();
   await nextFrame(page);
   await expect(button(page, 'Settings')).toBeFocused();
@@ -801,7 +886,7 @@ test('a drag from inside the modal released on the overlay leaves it open', asyn
   const box = await vocabularyGroup(page).locator('.caption').boundingBox();
   await page.mouse.move((box?.x ?? 0) + (box?.width ?? 0) / 2, (box?.y ?? 0) + (box?.height ?? 0) / 2);
   await page.mouse.down();
-  await page.mouse.move(5, 5);
+  await page.mouse.move(5, await backdropY(page));
   await page.mouse.up();
   await nextFrame(page);
   await expect(modal(page)).toBeVisible();
@@ -941,7 +1026,7 @@ test('closing Notices via Close, Escape or backdrop restores gear focus and reop
   await expect(modal(page).locator('h3.section')).toHaveCount(6);
   await modal(page).getByRole('button', { name: 'Notices', exact: true }).click();
   await expect(modal(page).locator('.notices')).toBeVisible();
-  await page.mouse.click(5, 5);
+  await page.mouse.click(5, await backdropY(page));
   await expect(modal(page)).toBeHidden();
   await nextFrame(page);
   await expect(button(page, 'Settings')).toBeFocused();
@@ -1061,6 +1146,7 @@ test('open dropdown popover dismisses on outside click, viewport resize, and dia
   await cleanupModel(page).click();
   const listbox = page.getByRole('listbox', { name: 'Post-processing model' });
   await expect(listbox).toBeVisible();
+  expect(await page.evaluate(() => document.elementFromPoint(5, 5)?.matches('.dropdown-scrim'))).toBe(true);
   await page.mouse.click(5, 5);
   await expect(listbox).toHaveCount(0);
   await expect(modal(page)).toBeVisible();

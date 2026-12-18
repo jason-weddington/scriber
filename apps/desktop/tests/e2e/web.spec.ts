@@ -2717,6 +2717,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await button(page, 'Settings').click();
         const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
         await expect(settingsDialog).toBeVisible();
+        await expect(page.locator('.modal-drag-region')).toHaveCount(0);
         await expect(settingsDialog.locator('h3.section')).toHaveText(['Speech model', 'Recording', 'Local AI', 'About']);
         await expect(settingsDialog.getByRole('switch', { name: 'Check for updates automatically every day' })).toHaveCount(0);
         await expect(settingsDialog.locator('.update-action')).toHaveCount(0);
@@ -5223,6 +5224,12 @@ test('phone web recovery flow (pre-hello and post-auth 4401 with retained snapsh
     // 4. Settings-origin Connect: both cancel and valid submit reopen Settings with its Connect row focused.
     const dockGear = page.locator('.dock').getByRole('button', { name: 'Settings', exact: true });
     const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
+    await dockGear.click();
+    await expect(settingsDialog).toBeVisible();
+    await expect(page.locator('.modal-drag-region')).toHaveCount(0);
+    await page.mouse.click(5, 5);
+    await expect(settingsDialog).toBeHidden();
+    await expect(dockGear).toBeFocused();
     await dockGear.click();
     await expect(settingsDialog).toBeVisible();
     const settingsConnect = settingsDialog.getByRole('button', { name: 'Connect', exact: true });
