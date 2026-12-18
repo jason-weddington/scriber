@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.22.0 - 2026-12-16
+#### Features
+- Add persistent streaming VadRuntime and verify_artifact APIs to scriber-engine - (a58e297) - vortac-dispatch
+- Restyle Settings modal into two columns and fix speech model card overflow - (b8d7cfb) - vortac-dispatch
+#### Documentation
+- Settings two-column mock, approved at revision 2 - (22d4bf3) - Jason Weddington, *Claude Opus 5.5*
+
+- - -
+
 ## v0.21.0 - 2026-12-15
 #### Features
 - Implement Mac Settings Updates UI and Playwright journeys - (bbe7471) - vortac-dispatch
