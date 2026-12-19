@@ -909,6 +909,7 @@ export class Mock {
       copySound: params.get('copySound') !== 'off',
       speechModel: initialSpeechModel ?? '',
       autoCheckUpdates: params.get('autoCheckUpdates') === 'on',
+      autoPaste: false,
     };
     const inputs = params.get('inputs');
     this.inputs =
@@ -1152,10 +1153,16 @@ export class Mock {
       throw new Error('Invalid settings: autoCheckUpdates must be a boolean.');
     }
     const autoCheckUpdates = rawAutoCheckUpdates ?? false;
+    const rawAutoPaste = (settings as Record<string, unknown>).autoPaste;
+    if (rawAutoPaste !== undefined && typeof rawAutoPaste !== 'boolean') {
+      throw new Error('Invalid settings: autoPaste must be a boolean.');
+    }
+    const autoPaste = rawAutoPaste ?? false;
     const normalizedInput: Settings = {
       ...settings,
       speechModel: settings.speechModel ?? '',
       autoCheckUpdates,
+      autoPaste,
     };
     this.saved.push({ ...normalizedInput });
     await this.gate('settings_set');
@@ -1196,6 +1203,7 @@ export class Mock {
       keepSegments: this.settings.keepSegments,
       speechModel: nextRequested ?? '',
       autoCheckUpdates,
+      autoPaste,
     };
     const answered = this.resolved();
     if (answered.modelFolder !== prevFolder && this.folderModels.has(answered.modelFolder)) {

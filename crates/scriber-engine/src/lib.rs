@@ -2552,6 +2552,17 @@ impl Engine {
     /// [`EngineError::ShutDown`] once [`Self::shutdown`] has run, in every
     /// phase, because the check comes before the phase is read.
     pub fn toggle(&self) -> Result<Snapshot, EngineError> {
+        self.toggle_with_done(|| {})
+    }
+
+    /// Like [`Self::toggle`], with a synchronous hook for a successful
+    /// shortcut Done. It runs before [`Event::State`] under the session lock
+    /// and must not reenter the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::toggle`].
+    pub fn toggle_with_done(&self, accepted_done: impl FnOnce()) -> Result<Snapshot, EngineError> {
         let ports = self.0.ports();
         let mut session = lock(&self.0.session);
         let shut = self.refuse_if_shut();
@@ -2604,6 +2615,9 @@ impl Engine {
             phase_after: phase_name(success.unwrap_or(phase)),
         });
         if let Ok(snapshot) = &result {
+            if toggle == menubar::Toggle::Act(Action::Done) {
+                accepted_done();
+            }
             (self.0.events)(Event::State(snapshot.clone()));
         }
         result

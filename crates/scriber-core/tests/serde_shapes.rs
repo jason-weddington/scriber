@@ -210,6 +210,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: "parakeet-tdt-0.6b-v3".to_string(),
                 auto_check_updates: false,
+                auto_paste: true,
             },
         );
         round_trip(
@@ -232,6 +233,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
+                auto_paste: false,
             },
         );
         let settings = Settings {
@@ -252,11 +254,12 @@ mod tests {
             copy_sound: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
             auto_check_updates: true,
+            auto_paste: false,
         };
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3","autoCheckUpdates":true}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3","autoCheckUpdates":true,"autoPaste":false}"#),
             "camelCase, last key"
         );
     }
@@ -439,6 +442,18 @@ mod tests {
                 serde_json::from_value::<Settings>(settings).is_err(),
                 "settings: libraryWidth {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_auto_paste_defaults_on_omission_and_refuses_wrong_types() {
+        let (_, omitted) = altered("settings", "autoPaste");
+        let defaulted: Settings = serde_json::from_value(omitted).unwrap();
+        assert_eq!(serde_json::to_value(defaulted).unwrap()["autoPaste"], false);
+        for bad in [json!("true"), json!(1), json!(null), json!([]), json!({})] {
+            let mut settings = fixture("settings");
+            settings["autoPaste"] = bad;
+            assert!(serde_json::from_value::<Settings>(settings).is_err());
         }
     }
 

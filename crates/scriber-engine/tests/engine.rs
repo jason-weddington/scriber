@@ -1919,6 +1919,57 @@ mod tests {
     }
 
     #[test]
+    fn toggle_hook_runs_once_before_the_accepted_done_state() {
+        const UNEXPECTED_HOOK: fn() = || panic!("shortcut did not accept Done");
+        let dir = TempDir::new().unwrap();
+        let (transcriber, gate) = FakeTranscriber::default().gated();
+        let (engine, rx) = Fakes::with(transcriber).open(config(&dir));
+
+        let mut settings = engine.settings();
+        assert!(!settings.auto_paste);
+        settings.auto_paste = true;
+        assert!(engine.set_settings(settings).unwrap().auto_paste);
+        assert!(engine.settings().auto_paste);
+
+        assert_eq!(
+            engine.toggle_with_done(UNEXPECTED_HOOK).unwrap().phase,
+            Phase::Recording
+        );
+        assert_eq!(engine.act(Action::Pause, "").unwrap().phase, Phase::Paused);
+        assert_eq!(
+            engine.toggle_with_done(UNEXPECTED_HOOK).unwrap().phase,
+            Phase::Recording
+        );
+        let _prior = rx.try_iter().count();
+        let mut calls = 0;
+        let done = engine
+            .toggle_with_done(|| {
+                assert!(
+                    rx.try_iter().all(|event| !matches!(event, Event::State(_))),
+                    "Done state must follow its attribution"
+                );
+                calls += 1;
+            })
+            .unwrap();
+        assert_eq!(done.phase, Phase::Transcribing);
+        assert_eq!(calls, 1);
+        assert_eq!(
+            until(&rx, |s| s.phase == Phase::Transcribing).unwrap(),
+            done
+        );
+        assert_eq!(engine.toggle_with_done(UNEXPECTED_HOOK).unwrap(), done);
+        drop(gate);
+        let _finished = until(&rx, |s| s.phase == Phase::Finished).unwrap();
+
+        assert_eq!(engine.record().unwrap().phase, Phase::Recording);
+        let _shutdown = engine.shutdown();
+        assert!(matches!(
+            engine.toggle_with_done(UNEXPECTED_HOOK),
+            Err(EngineError::ShutDown)
+        ));
+    }
+
+    #[test]
     fn toggle_does_nothing_while_transcribing() {
         let dir = TempDir::new().unwrap();
         let (transcriber, gate) = FakeTranscriber::default().gated();
@@ -2223,6 +2274,7 @@ mod tests {
             copy_sound: true,
             speech_model: String::new(),
             auto_check_updates: false,
+            auto_paste: false,
         };
         assert_eq!(engine.settings(), defaults, "the defaults");
         let off = Settings {
@@ -2233,7 +2285,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2261,7 +2313,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2278,7 +2330,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2295,7 +2347,7 @@ mod tests {
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
             saved(&dir).ends_with(
-                ",\"copy_sound\":false,\"speech_model\":\"\",\"auto_check_updates\":false}"
+                ",\"copy_sound\":false,\"speech_model\":\"\",\"auto_check_updates\":false,\"auto_paste\":false}"
             ),
             "stored false: {}",
             saved(&dir)
@@ -2366,6 +2418,7 @@ mod tests {
             copy_sound: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
             auto_check_updates: false,
+            auto_paste: false,
         });
         assert!(
             matches!(&saved, Err(EngineError::Settings(_))),
@@ -2415,6 +2468,7 @@ mod tests {
             copy_sound: true,
             speech_model: String::new(),
             auto_check_updates: false,
+            auto_paste: false,
         };
         assert_eq!(
             engine.set_settings(elsewhere.clone()),
@@ -2444,6 +2498,7 @@ mod tests {
             copy_sound: true,
             speech_model: String::new(),
             auto_check_updates: false,
+            auto_paste: false,
         };
         let kept = Settings {
             summaries: false,
@@ -2477,6 +2532,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
+                auto_paste: false,
             })
             .unwrap();
         let back = engine
@@ -2498,6 +2554,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
+                auto_paste: false,
             })
             .unwrap();
         assert_eq!(back.vocabulary, default_vocabulary(&dir), "answered");
@@ -2539,6 +2596,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
+                auto_paste: false,
             })
             .unwrap();
         assert!(saved(&dir).contains(r#""vocabulary":"""#), "discarded");
@@ -2943,6 +3001,7 @@ mod tests {
                 copy_sound: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
+                auto_paste: false,
             })
             .unwrap();
         engine.open_vocabulary().unwrap();
@@ -3076,6 +3135,7 @@ mod tests {
             copy_sound: true,
             speech_model: String::new(),
             auto_check_updates: false,
+            auto_paste: false,
         }
     }
 

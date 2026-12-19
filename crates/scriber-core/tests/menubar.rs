@@ -10,8 +10,9 @@ mod tests {
     use scriber_core::dictation::{COPIED, Dictation, DictationError, NOTHING_HEARD};
     use scriber_core::menubar::{
         COPY_SOUND, DEFAULT_PAUSE_SHORTCUT, DEFAULT_SHORTCUT, Icon, Item, Log, PULSE_TICK_MS,
-        Sound, Toggle, accelerator, accelerator_or_default, icon, icon_at, items, notice, pause,
-        sound, toggle,
+        PasteClipboard, PasteError, PasteReason, PasteState, Sound, Toggle, ToggleFinish,
+        accelerator, accelerator_or_default, icon, icon_at, items, notice, paste_checks, paste_log,
+        pause, sound, toggle,
     };
     use scriber_core::model::{Action, Phase, Snapshot};
     use scriber_core::speech::SpeechModel;
@@ -353,6 +354,277 @@ mod tests {
                 icon.draws_as_template(),
                 draws_as_template,
                 "{icon:?}: tinted by macOS"
+            );
+        }
+    }
+
+    const SHORTCUT_FINISH: ToggleFinish = ToggleFinish {
+        auto_paste: true,
+        scriber_focused: Some(false),
+    };
+
+    #[test]
+    fn shortcut_finish_can_paste_immediately_or_after_cleanup() {
+        let copied = finished(Some(COPIED), 1);
+        let archived = finished(
+            Some("Copied to the clipboard. Could not archive the recording."),
+            2,
+        );
+        for now in [&copied, &archived] {
+            let mut immediate = PasteState::default();
+            immediate.accepted_done(SHORTCUT_FINISH);
+            assert_eq!(
+                immediate.observe(Phase::Recording, now, true, Some(false)),
+                Some(PasteReason::Post)
+            );
+
+            let mut delayed = PasteState::default();
+            delayed.accepted_done(SHORTCUT_FINISH);
+            let mut working = now.clone();
+            working.phase = Phase::Transcribing;
+            assert_eq!(
+                delayed.observe(Phase::Recording, &working, true, None),
+                None
+            );
+            // A no-op shortcut can deliver the same transcribing snapshot.
+            assert_eq!(
+                delayed.observe(Phase::Transcribing, &working, true, None),
+                None
+            );
+            working.post_processing = true;
+            assert_eq!(
+                delayed.observe(Phase::Transcribing, &working, true, None),
+                None
+            );
+            // Cleanup can fall back to the original text and still copy it.
+            assert_eq!(
+                delayed.observe(Phase::Transcribing, now, true, Some(false)),
+                Some(PasteReason::Post)
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_finished_skip_reason_wins() {
+        use PasteReason::{AlreadyFinished, FocusUnknown, Foreground, NotToggle, Off};
+        let focused = ToggleFinish {
+            scriber_focused: Some(true),
+            ..SHORTCUT_FINISH
+        };
+        let unknown = ToggleFinish {
+            scriber_focused: None,
+            ..SHORTCUT_FINISH
+        };
+        let disabled = ToggleFinish {
+            auto_paste: false,
+            ..SHORTCUT_FINISH
+        };
+        let copied = finished(Some(COPIED), 1);
+        let mut empty = copied.clone();
+        empty.text.clear();
+        for (previous, now, enabled, press, focus, want) in [
+            (Phase::Finished, &empty, false, None, None, AlreadyFinished),
+            (Phase::Recording, &empty, false, None, None, Off),
+            (
+                Phase::Recording,
+                &empty,
+                false,
+                Some(SHORTCUT_FINISH),
+                None,
+                Off,
+            ),
+            (Phase::Recording, &empty, true, Some(disabled), None, Off),
+            (Phase::Recording, &empty, true, None, None, NotToggle),
+            (
+                Phase::Recording,
+                &empty,
+                true,
+                Some(unknown),
+                Some(true),
+                FocusUnknown,
+            ),
+            (
+                Phase::Recording,
+                &empty,
+                true,
+                Some(focused),
+                None,
+                FocusUnknown,
+            ),
+            (
+                Phase::Recording,
+                &empty,
+                true,
+                Some(focused),
+                Some(false),
+                Foreground,
+            ),
+            (
+                Phase::Recording,
+                &empty,
+                true,
+                Some(SHORTCUT_FINISH),
+                Some(true),
+                Foreground,
+            ),
+        ] {
+            let mut state = PasteState::default();
+            if let Some(press) = press {
+                state.accepted_done(press);
+            }
+            assert_eq!(
+                state.observe(previous, now, enabled, focus),
+                Some(want),
+                "{want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_requires_nonempty_successfully_copied_text() {
+        let copied = finished(Some(COPIED), 1);
+        let mut empty = copied.clone();
+        empty.text.clear();
+        for (snapshot, want) in [
+            (empty, PasteReason::NotCopied),
+            (
+                finished(Some("Could not copy to the clipboard."), 1),
+                PasteReason::NotCopied,
+            ),
+            (finished(None, 1), PasteReason::NotCopied),
+            (copied, PasteReason::Post),
+        ] {
+            let mut state = PasteState::default();
+            state.accepted_done(SHORTCUT_FINISH);
+            assert_eq!(
+                state.observe(Phase::Recording, &snapshot, true, Some(false)),
+                Some(want)
+            );
+        }
+    }
+
+    #[test]
+    fn platform_access_and_clipboard_checks_are_ordered() {
+        use PasteClipboard::{Changed, Matches, Unreadable};
+        for (supported, trusted, clipboard, want) in [
+            (false, false, Unreadable, PasteReason::Unsupported),
+            (false, true, Matches, PasteReason::Unsupported),
+            (true, false, Changed, PasteReason::MissingAccess),
+            (true, true, Unreadable, PasteReason::ClipboardUnreadable),
+            (true, true, Changed, PasteReason::ClipboardChanged),
+            (true, true, Matches, PasteReason::Post),
+        ] {
+            assert_eq!(paste_checks(supported, trusted, clipboard), want);
+        }
+    }
+
+    #[test]
+    fn only_the_first_finish_of_the_attributed_session_can_paste() {
+        let copied = finished(Some(COPIED), 2);
+        for phase in [
+            Phase::Failed,
+            Phase::Idle,
+            Phase::Ready,
+            Phase::Recording,
+            Phase::Paused,
+        ] {
+            let mut state = PasteState::default();
+            state.accepted_done(SHORTCUT_FINISH);
+            let mut interrupted = copied.clone();
+            interrupted.phase = phase;
+            assert_eq!(
+                state.observe(Phase::Transcribing, &interrupted, true, None),
+                None
+            );
+            interrupted.phase = Phase::Transcribing;
+            assert_eq!(state.observe(phase, &interrupted, true, None), None);
+            assert_eq!(
+                state.observe(Phase::Transcribing, &copied, true, Some(false)),
+                Some(PasteReason::NotToggle),
+                "retry or replacement after {phase}"
+            );
+        }
+        for (enabled, want) in [(false, PasteReason::Off), (true, PasteReason::Post)] {
+            let mut state = PasteState::default();
+            state.accepted_done(SHORTCUT_FINISH);
+            assert_eq!(
+                state.observe(Phase::Recording, &copied, enabled, Some(false)),
+                Some(want)
+            );
+            assert_eq!(
+                state.observe(Phase::Finished, &copied, true, Some(false)),
+                Some(PasteReason::AlreadyFinished),
+                "later Copy after a skip or even a failed post"
+            );
+            assert_eq!(
+                state.observe(Phase::Recording, &copied, true, Some(false)),
+                Some(PasteReason::NotToggle),
+                "first finish consumed the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_and_sound_are_independent() {
+        let mut state = PasteState::default();
+        let copied = finished(Some(COPIED), 1);
+        assert_eq!(
+            state.observe(Phase::Recording, &copied, true, Some(false)),
+            Some(PasteReason::NotToggle)
+        );
+        assert_eq!(sound(Phase::Recording, &copied, true), Sound::Play);
+        state.accepted_done(SHORTCUT_FINISH);
+        assert_eq!(
+            state.observe(Phase::Recording, &copied, true, Some(false)),
+            Some(PasteReason::Post)
+        );
+        assert_eq!(sound(Phase::Recording, &copied, false), Sound::Off);
+    }
+
+    #[test]
+    fn paste_log_contains_only_typed_decisions_and_submission_outcomes() {
+        use PasteError::{EventCreation, EventDispatch};
+        use PasteReason::{AlreadyFinished, MissingAccess, Post};
+        for (previous, opt_in, reason, post, json) in [
+            (
+                Phase::Transcribing,
+                true,
+                MissingAccess,
+                Err(EventCreation),
+                r#"{"event":"paste","phase":"finished","previous":"transcribing","auto_paste":true,"reason":"missing_access","outcome":"skipped","error":null}"#,
+            ),
+            (
+                Phase::Finished,
+                false,
+                AlreadyFinished,
+                Ok(()),
+                r#"{"event":"paste","phase":"finished","previous":"finished","auto_paste":false,"reason":"already_finished","outcome":"skipped","error":null}"#,
+            ),
+            (
+                Phase::Recording,
+                true,
+                Post,
+                Ok(()),
+                r#"{"event":"paste","phase":"finished","previous":"recording","auto_paste":true,"reason":"post","outcome":"posted","error":null}"#,
+            ),
+            (
+                Phase::Recording,
+                true,
+                Post,
+                Err(EventCreation),
+                r#"{"event":"paste","phase":"finished","previous":"recording","auto_paste":true,"reason":"post","outcome":"failed","error":"event_creation"}"#,
+            ),
+            (
+                Phase::Transcribing,
+                true,
+                Post,
+                Err(EventDispatch),
+                r#"{"event":"paste","phase":"finished","previous":"transcribing","auto_paste":true,"reason":"post","outcome":"failed","error":"event_dispatch"}"#,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&paste_log(previous, opt_in, reason, post)).unwrap(),
+                json
             );
         }
     }

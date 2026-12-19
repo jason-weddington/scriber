@@ -339,6 +339,195 @@ pub fn sound(previous: Phase, now: &Snapshot, copy_sound: bool) -> Sound {
     Sound::Notice
 }
 
+/// A global shortcut press whose Done action the engine accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToggleFinish {
+    /// The saved preference at the press.
+    pub auto_paste: bool,
+    /// Actual Scriber focus at the press, or `None` if unavailable.
+    pub scriber_focused: Option<bool>,
+}
+
+/// One pending shortcut finish. Feed it every ordered state snapshot.
+#[derive(Debug, Default)]
+pub struct PasteState {
+    pending: Option<ToggleFinish>,
+}
+
+impl PasteState {
+    /// Mark an accepted Done before its state callback. Other shortcut
+    /// gestures leave the state alone.
+    pub fn accepted_done(&mut self, finish: ToggleFinish) {
+        self.pending = Some(finish);
+    }
+
+    /// Check a delivery without probing native paste support or the clipboard.
+    /// `Post` means the shell can proceed to [`paste_checks`]. The marker is
+    /// consumed even if a subsequent check or the paste itself fails.
+    #[must_use]
+    pub fn observe(
+        &mut self,
+        previous: Phase,
+        now: &Snapshot,
+        auto_paste: bool,
+        scriber_focused: Option<bool>,
+    ) -> Option<PasteReason> {
+        if now.phase == Phase::Transcribing {
+            return None;
+        }
+        let pending = self.pending.take();
+        if now.phase == Phase::Finished {
+            Some(paste_finish(
+                previous,
+                now,
+                auto_paste,
+                scriber_focused,
+                pending,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// The first applicable reason for a finished snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteReason {
+    /// The finish has already been observed.
+    AlreadyFinished,
+    /// The preference was off at delivery or at the attributed press.
+    Off,
+    /// No accepted shortcut Done led to this finish.
+    NotToggle,
+    /// One or both focus samples are unavailable.
+    FocusUnknown,
+    /// Scriber was focused at the press or at delivery.
+    Foreground,
+    /// There is no final text or no successful copy notice.
+    NotCopied,
+    /// Paste event posting is unavailable.
+    Unsupported,
+    /// The platform has not granted accessibility trust.
+    MissingAccess,
+    /// Clipboard verification could not read the clipboard.
+    ClipboardUnreadable,
+    /// The clipboard no longer matches the copied result.
+    ClipboardChanged,
+    /// The checks passed.
+    Post,
+}
+
+fn paste_finish(
+    previous: Phase,
+    now: &Snapshot,
+    auto_paste: bool,
+    scriber_focused: Option<bool>,
+    pending: Option<ToggleFinish>,
+) -> PasteReason {
+    if previous == Phase::Finished {
+        return PasteReason::AlreadyFinished;
+    }
+    if !auto_paste || pending.is_some_and(|press| !press.auto_paste) {
+        return PasteReason::Off;
+    }
+    let Some(press) = pending else {
+        return PasteReason::NotToggle;
+    };
+    match (press.scriber_focused, scriber_focused) {
+        (None, _) | (_, None) => return PasteReason::FocusUnknown,
+        (Some(true), _) | (_, Some(true)) => return PasteReason::Foreground,
+        (Some(false), Some(false)) => {}
+    }
+    if now.text.is_empty()
+        || !now
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with(crate::dictation::COPIED))
+    {
+        return PasteReason::NotCopied;
+    }
+    PasteReason::Post
+}
+
+/// The only clipboard information needed by the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteClipboard {
+    /// The clipboard matches the copied final text.
+    Matches,
+    /// The clipboard contents differ.
+    Changed,
+    /// Reading the clipboard failed.
+    Unreadable,
+}
+
+/// Apply the native checks after [`PasteState::observe`] permits them. The
+/// shell can skip trust and clipboard reads if support is unavailable, and
+/// skip the clipboard read if trust is absent. Unused samples are ignored.
+#[must_use]
+pub fn paste_checks(supported: bool, trusted: bool, clipboard: PasteClipboard) -> PasteReason {
+    if !supported {
+        return PasteReason::Unsupported;
+    }
+    if !trusted {
+        return PasteReason::MissingAccess;
+    }
+    match clipboard {
+        PasteClipboard::Matches => PasteReason::Post,
+        PasteClipboard::Changed => PasteReason::ClipboardChanged,
+        PasteClipboard::Unreadable => PasteReason::ClipboardUnreadable,
+    }
+}
+
+/// A detectable failure while attempting to submit paste events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteError {
+    /// The events could not be created.
+    EventCreation,
+    /// Submission failed.
+    EventDispatch,
+}
+
+/// The outcome recorded for an auto-paste decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteOutcome {
+    /// A check suppressed the paste.
+    Skipped,
+    /// Paste events were submitted.
+    Posted,
+    /// An event creation or submission failure was detected.
+    Failed,
+}
+
+/// Construct the privacy-safe log line. Only `Post` uses the posting result.
+/// Success records submission of the events.
+#[must_use]
+pub fn paste_log(
+    previous: Phase,
+    auto_paste: bool,
+    reason: PasteReason,
+    post: Result<(), PasteError>,
+) -> Log<'static> {
+    let (outcome, error) = if reason == PasteReason::Post {
+        match post {
+            Ok(()) => (PasteOutcome::Posted, None),
+            Err(error) => (PasteOutcome::Failed, Some(error)),
+        }
+    } else {
+        (PasteOutcome::Skipped, None)
+    };
+    Log::Paste {
+        phase: "finished",
+        previous: previous.to_string(),
+        auto_paste,
+        reason,
+        outcome,
+        error,
+    }
+}
+
 /// One line of `menubar-log.jsonl`: what each decision did, in the compact
 /// `snake_case` shape `SettingsLine` already uses. The phase and outcome strings
 /// are the values the shell passes (`Phase::Display`, `"ok"`, `"refused"`, and
@@ -427,6 +616,21 @@ pub enum Log<'a> {
         outcome: &'a str,
         /// Why the sound failed, when it did.
         error: Option<&'a str>,
+    },
+    /// One finished snapshot's privacy-safe auto-paste decision.
+    Paste {
+        /// The phase that produced the decision.
+        phase: &'static str,
+        /// The preceding phase's display name.
+        previous: String,
+        /// The saved preference at delivery.
+        auto_paste: bool,
+        /// The first applicable reason.
+        reason: PasteReason,
+        /// The decision or submission outcome.
+        outcome: PasteOutcome,
+        /// A detectable posting failure.
+        error: Option<PasteError>,
     },
     /// One transcribing episode's pulse: a start or a stop line, never one per tick.
     Pulse {

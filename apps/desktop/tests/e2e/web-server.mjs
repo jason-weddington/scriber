@@ -261,6 +261,7 @@ export function makeDefaultSettings() {
     copySound: true,
     speechModel: '',
     autoCheckUpdates: false,
+    autoPaste: false,
   };
 }
 
@@ -791,12 +792,17 @@ export async function startStandInServer(options) {
               return;
             }
             const rawAutoCheck = args.settings.autoCheckUpdates;
-            if (rawAutoCheck !== undefined && typeof rawAutoCheck !== 'boolean') {
+            const rawAutoPaste = args.settings.autoPaste;
+            if (
+              (rawAutoCheck !== undefined && typeof rawAutoCheck !== 'boolean') ||
+              (rawAutoPaste !== undefined && typeof rawAutoPaste !== 'boolean')
+            ) {
               replyErr('Invalid arguments for settings_set.');
               return;
             }
             const nextSettings = /** @type {Settings} */ (/** @type {unknown} */ (structuredClone(args.settings)));
             nextSettings.autoCheckUpdates = rawAutoCheck ?? false;
+            nextSettings.autoPaste = rawAutoPaste ?? false;
             const nextRequested = parseSpeechModel(nextSettings.speechModel);
             nextSettings.speechModel = nextRequested ?? '';
             const changed = nextRequested !== snapshot.requestedModel;

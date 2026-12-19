@@ -125,7 +125,8 @@
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
     "speechModel": "parakeet-tdt-0.6b-v3",
-    "autoCheckUpdates": false
+    "autoCheckUpdates": false,
+    "autoPaste": true
   },
   "settingsUnset": {
     "summaries": true,
@@ -144,7 +145,8 @@
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
     "speechModel": "",
-    "autoCheckUpdates": false
+    "autoCheckUpdates": false,
+    "autoPaste": false
   },
   "inputDevices": {
     "defaultDevice": "Jabra Evolve 65",

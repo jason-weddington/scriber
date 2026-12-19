@@ -101,12 +101,14 @@ export interface Settings {
   speechModel: string;
   /** Whether Scriber checks for Mac app updates automatically every 24 hours; opt-in (false by default). */
   autoCheckUpdates: boolean;
+  autoPaste: boolean;
 }
 
 /** Compatible wire input accepted by `settings_set`, where serde-default fields may be omitted. */
-export type SettingsInput = Omit<Settings, 'speechModel' | 'autoCheckUpdates'> & {
+export type SettingsInput = Omit<Settings, 'speechModel' | 'autoCheckUpdates' | 'autoPaste'> & {
   speechModel?: string;
   autoCheckUpdates?: boolean;
+  autoPaste?: boolean;
 };
 
 /** The input devices the microphone menu offers. */

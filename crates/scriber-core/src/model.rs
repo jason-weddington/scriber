@@ -234,6 +234,10 @@ pub struct Settings {
     /// while wrong wire types and unrelated unknown fields are still refused.
     #[serde(default)]
     pub auto_check_updates: bool,
+    /// Whether a global toggle finish may paste into the focused app.
+    /// Missing on bridge input defaults to false.
+    #[serde(default)]
+    pub auto_paste: bool,
 }
 
 /// The input devices the microphone menu offers.

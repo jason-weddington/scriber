@@ -116,6 +116,7 @@
     copySound: true,
     speechModel: '',
     autoCheckUpdates: false,
+    autoPaste: false,
   };
 
   interface SettingsWrite {

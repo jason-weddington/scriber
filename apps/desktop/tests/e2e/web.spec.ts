@@ -681,6 +681,21 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           Object.entries(afterBadAutoCheck).filter(([k]) => k !== 'autoCheckUpdates'),
         ) as unknown as Settings;
         const omittedAutoCheck = await b.settingsSet(withoutAutoCheck);
+        const enabledPaste = await b.settingsSet({ ...omittedAutoCheck, autoPaste: true });
+        const badAutoPaste: string[] = [];
+        for (const bad of ['true', 1, null, [], {}]) {
+          try {
+            await b.settingsSet({ ...enabledPaste, autoPaste: bad, libraryWidth: 300 } as unknown as Settings);
+          } catch (e) {
+            badAutoPaste.push(e instanceof Error ? e.message : String(e));
+          }
+        }
+        const afterBadAutoPaste = await b.settingsGet();
+        const withoutAutoPaste = Object.fromEntries(
+          Object.entries(afterBadAutoPaste).filter(([key]) => key !== 'autoPaste'),
+        ) as unknown as Settings;
+        const omittedAutoPaste = await b.settingsSet(withoutAutoPaste);
+        const readBackAutoPaste = await b.settingsGet();
         const speechModels = await b.speechModels();
         const models = await b.ollamaModels();
 
@@ -722,6 +737,11 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
           badAutoCheckErr,
           afterBadAutoCheck,
           omittedAutoCheck,
+          enabledPaste,
+          badAutoPaste,
+          afterBadAutoPaste,
+          omittedAutoPaste,
+          readBackAutoPaste,
           speechModels,
           models,
           rejected,
@@ -753,6 +773,11 @@ test('covers full protocol matrix against bridge-shapes.json, out-of-order falsy
     expect(matrix.badAutoCheckErr).toBe('Invalid arguments for settings_set.');
     expect(matrix.afterBadAutoCheck.autoCheckUpdates).toBe(true);
     expect(matrix.omittedAutoCheck.autoCheckUpdates).toBe(false);
+    expect(matrix.enabledPaste.autoPaste).toBe(true);
+    expect(matrix.badAutoPaste).toEqual(Array(5).fill('Invalid arguments for settings_set.'));
+    expect(matrix.afterBadAutoPaste).toEqual(matrix.enabledPaste);
+    expect(matrix.omittedAutoPaste).toEqual({ ...matrix.enabledPaste, autoPaste: false });
+    expect(matrix.readBackAutoPaste).toEqual(matrix.omittedAutoPaste);
     expect(matrix.speechModels).toEqual(SHAPES.speechModelsInfo);
     expect(
       server.log.some((entry) => entry.kind === 'rpc' && entry.call === 'speech_models' && entry.argKeys.length === 0 && entry.ok),
@@ -3105,6 +3130,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     copySound: false,
     speechModel: 'parakeet-tdt-0.6b-v3',
     autoCheckUpdates: true,
+    autoPaste: false,
   };
   let savedPayload: Settings | null = null;
   const server = await startStandInServer({
@@ -3853,6 +3879,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     copySound: true,
     speechModel: 'parakeet-tdt-0.6b-v3',
     autoCheckUpdates: false,
+    autoPaste: false,
   };
   const settingsB: Settings = {
     summaries: false,
@@ -3872,6 +3899,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     copySound: false,
     speechModel: 'qwen3-asr-1.7b',
     autoCheckUpdates: true,
+    autoPaste: false,
   };
 
   let releaseStaleEntryA: (() => void) | null = null;
