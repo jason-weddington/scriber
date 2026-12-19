@@ -737,6 +737,10 @@ export interface MockHandle {
   readonly speechModelListings: number;
   /** How many times input_devices was called. */
   readonly inputListings: number;
+  /** Changes whether the next silent check sees paste permission. */
+  setAccessibility(granted: boolean): void;
+  readonly accessibilityReads: number;
+  readonly accessibilityOpens: number;
   /** Replaces the other input devices for later listings and Records. */
   setInputs(others: string[]): void;
   /** Replaces the verified installed speech models (filtered to catalog IDs). */
@@ -869,9 +873,14 @@ export class Mock {
   private updaterExtraBlockers: UpdateBlocker[] = [];
   private readonly updaterEffectsLog: string[] = [];
 
+  private accessibilityGranted: boolean;
+  private accessibilityReads = 0;
+  private accessibilityOpens = 0;
+
   constructor(search: string, lexicon?: string | Lexicon) {
     this.lexicon = typeof lexicon === 'string' ? wordList(lexicon) : lexicon;
     const params = new URLSearchParams(search);
+    this.accessibilityGranted = params.get('accessibility') === 'granted';
     // ?hold=<name> holds a call from the start, before launch's download can begin.
     for (const name of params.getAll('hold')) this.handle.hold(name);
     const model = params.get('model');
@@ -909,7 +918,7 @@ export class Mock {
       copySound: params.get('copySound') !== 'off',
       speechModel: initialSpeechModel ?? '',
       autoCheckUpdates: params.get('autoCheckUpdates') === 'on',
-      autoPaste: false,
+      autoPaste: params.get('autoPaste') === 'on',
     };
     const inputs = params.get('inputs');
     this.inputs =
@@ -948,6 +957,8 @@ export class Mock {
     const listings = (): number => this.modelListings;
     const speechListings = (): number => this.speechModelListings;
     const inputListings = (): number => this.inputListings;
+    const accessReads = (): number => this.accessibilityReads;
+    const accessOpens = (): number => this.accessibilityOpens;
     const filterCatalogIds = (ids: readonly string[]): SpeechModelId[] =>
       SPEECH_MODELS.filter((id) => ids.includes(id));
     return {
@@ -979,6 +990,15 @@ export class Mock {
       },
       get inputListings() {
         return inputListings();
+      },
+      setAccessibility: (granted) => {
+        this.accessibilityGranted = granted;
+      },
+      get accessibilityReads() {
+        return accessReads();
+      },
+      get accessibilityOpens() {
+        return accessOpens();
       },
       setInputs: (others) => {
         this.inputs = { ...this.inputs, others: [...others] };
@@ -1145,6 +1165,20 @@ export class Mock {
       pauseShortcut: storedPauseShortcut(this.settings.pauseShortcut, storedShortcut(this.settings.toggleShortcut)),
       speechModel: this.requestedModel ?? '',
     };
+  }
+
+  async accessibilityStatus(): Promise<boolean> {
+    this.accessibilityReads += 1;
+    const granted = this.accessibilityGranted;
+    await this.gate('accessibility_status');
+    this.check('accessibility_status');
+    return granted;
+  }
+
+  async accessibilityOpen(): Promise<void> {
+    this.accessibilityOpens += 1;
+    await this.gate('accessibility_open');
+    this.check('accessibility_open');
   }
 
   async settingsSet(settings: SettingsInput): Promise<Settings> {

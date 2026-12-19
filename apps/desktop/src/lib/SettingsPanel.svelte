@@ -72,6 +72,10 @@
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
     oncopysound: (on: boolean) => void;
+    committedToggleShortcut: string;
+    pasteAccessNeeded: boolean;
+    onautopaste: (on: boolean) => void;
+    onaccessibilityopen: () => void;
     onautocheck: (on: boolean) => void;
     onclose: () => void;
   }
@@ -115,6 +119,10 @@
     onshortcut,
     onpauseshortcut,
     oncopysound,
+    committedToggleShortcut,
+    pasteAccessNeeded,
+    onautopaste,
+    onaccessibilityopen,
     onautocheck,
     onclose,
   }: Props = $props();
@@ -412,6 +420,28 @@
             >
               {pauseShown}
             </button>
+          </div>
+        </div>
+        <div class="auto-paste">
+          <label class="switch">
+            <input
+              type="checkbox"
+              aria-describedby="auto-paste-description"
+              checked={settings.autoPaste}
+              onchange={(e) => {
+                onautopaste(e.currentTarget.checked);
+              }}
+            />
+            Paste automatically
+          </label>
+          <p id="auto-paste-description">
+            Finish with {shortcutGlyphs(committedToggleShortcut)} to paste at the cursor in another app.
+          </p>
+          <div class="paste-permission">
+            {#if settings.autoPaste && pasteAccessNeeded}
+              <span>Allow Scriber to paste.</span>
+              <button type="button" onclick={onaccessibilityopen}>Open Accessibility…</button>
+            {/if}
           </div>
         </div>
         <label class="switch">

@@ -259,6 +259,18 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expectNoViolations(page);
     });
 
+    for (const accessibility of ['needed', 'granted']) {
+      test(`Recording settings with paste access ${accessibility}`, async ({ page }) => {
+        await open(page, { autoPaste: 'on', accessibility });
+        await page.getByRole('button', { name: 'Settings', exact: true }).click();
+        const paste = page.getByRole('checkbox', { name: 'Paste automatically' });
+        await expect(paste).toBeChecked();
+        await paste.scrollIntoViewIfNeeded();
+        await expect(page.getByRole('button', { name: 'Open Accessibility…' })).toHaveCount(accessibility === 'needed' ? 1 : 0);
+        await expectNoViolations(page);
+      });
+    }
+
     test('the notices view in settings', async ({ page }) => {
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();

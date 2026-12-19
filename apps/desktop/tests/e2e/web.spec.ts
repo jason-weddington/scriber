@@ -5580,3 +5580,22 @@ for (const colorScheme of ['light', 'dark'] as const) {
     });
   });
 }
+
+test('Web Recording settings omit auto-paste even when the saved preference is on', async ({ page }) => {
+  const server = await startStandInServer({
+    distDir: testDistDir,
+    initialSettings: { ...makeDefaultSettings(), autoPaste: true },
+  });
+  try {
+    await openWeb(page, server.url);
+    await button(page, 'Settings').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    await expect(dialog.getByRole('heading', { name: 'Recording' })).toBeVisible();
+    await expect(dialog.getByText('Paste automatically', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Open Accessibility…' })).toHaveCount(0);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect(server.log.some((entry) => entry.kind === 'rpc' && entry.call.startsWith('accessibility_'))).toBe(false);
+  } finally {
+    await server.close();
+  }
+});

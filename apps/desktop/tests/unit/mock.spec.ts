@@ -1935,3 +1935,16 @@ test('mock updater enforces action matrix, due triggers, saved opt-in sync, bloc
 
   unsub();
 });
+
+test('mock checks paste access silently and opens Accessibility only on request', async () => {
+  const mock = new Mock('?fail=accessibility_open');
+  await expect(mock.accessibilityStatus()).resolves.toBe(false);
+  mock.handle.setAccessibility(true);
+  await expect(mock.accessibilityStatus()).resolves.toBe(true);
+  expect(mock.handle.accessibilityReads).toBe(2);
+  expect(mock.handle.accessibilityOpens).toBe(0);
+  await expect(mock.accessibilityOpen()).rejects.toThrow('Mock failure: accessibility_open');
+  mock.handle.setFail(null);
+  await expect(mock.accessibilityOpen()).resolves.toBeUndefined();
+  expect(mock.handle.accessibilityOpens).toBe(2);
+});

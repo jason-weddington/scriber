@@ -5,9 +5,11 @@
   // actions. Patterns: docs/tauri-design-notes.md. The library drawer on the
   // left lists past dictations; selecting one shows it in place of the
   // recorder until New.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
 
   import {
+    accessibilityOpen,
+    accessibilityStatus,
     act,
     appVersion,
     configureWebConnection,
@@ -144,7 +146,7 @@
 
   // The latest server/engine-accepted settings, and what the UI shows (which
   // layers queued local edits on top so an earlier reply cannot clobber them).
-  let acceptedSettings: Settings = { ...DEFAULT_SETTINGS };
+  let acceptedSettings = $state.raw<Settings>({ ...DEFAULT_SETTINGS });
   let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
   let settingsWriteSeq = 0;
   let activeSettingsWrite: SettingsWrite | null = null;
@@ -156,6 +158,8 @@
   let speechReconcileSeq = 0;
   let activeModelRetryId = 0;
   let settingsOpen = $state(false);
+  let pasteAccess = $state<boolean | null>(null);
+  let pasteAccessRead = 0;
   let settingsPanel = $state<{ closeDialog: () => void }>();
   let settingsInitialFocus = $state<'default' | 'connect'>('default');
   let settingsButton = $state<HTMLButtonElement>();
@@ -601,6 +605,49 @@
 
   function setCleanup(on: boolean): void {
     enqueueSettingsWrite({ cleanup: on });
+  }
+
+  function setAutoPaste(on: boolean): void {
+    enqueueSettingsWrite({ autoPaste: on }, { rollbackOnFailure: true });
+  }
+
+  const checkPasteAccess = $derived(!webBackend && settingsOpen && settings.autoPaste);
+
+  function acceptPasteAccess(read: number, trusted: boolean | null): void {
+    if (read === pasteAccessRead && checkPasteAccess) pasteAccess = trusted;
+  }
+
+  function refreshPasteAccess(): void {
+    const read = ++pasteAccessRead;
+    if (!checkPasteAccess) {
+      pasteAccess = null;
+      return;
+    }
+    void accessibilityStatus().then(
+      (trusted) => {
+        acceptPasteAccess(read, trusted);
+      },
+      () => {
+        acceptPasteAccess(read, null);
+      },
+    );
+  }
+
+  $effect(() => {
+    if (!checkPasteAccess) {
+      pasteAccessRead += 1;
+      pasteAccess = null;
+      return;
+    }
+    untrack(refreshPasteAccess);
+  });
+
+  async function openPasteAccessibility(): Promise<void> {
+    try {
+      await accessibilityOpen();
+    } catch (e: unknown) {
+      settingsError = errorText(e);
+    }
   }
 
   function setCopySound(on: boolean): void {
@@ -1401,6 +1448,7 @@
 <svelte:window
   onkeydown={onKeydown}
   onkeyup={onKeyup}
+  onfocus={refreshPasteAccess}
   onpointerdown={() => {
     pointerDown = true;
   }}
@@ -1719,6 +1767,10 @@
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
+    committedToggleShortcut={acceptedSettings.toggleShortcut}
+    pasteAccessNeeded={pasteAccess === false}
+    onautopaste={setAutoPaste}
+    onaccessibilityopen={openPasteAccessibility}
     onautocheck={(on: boolean) => {
       enqueueSettingsWrite({ autoCheckUpdates: on }, { rollbackOnFailure: true });
     }}

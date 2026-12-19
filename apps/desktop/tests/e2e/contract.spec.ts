@@ -252,6 +252,47 @@ function assertUpdaterQuitWiring(src: string): void {
   }
 }
 
+function assertAutoPasteWiring(src: string): void {
+  const code = stripRustComments(src);
+  const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
+  const openAccess = body('accessibility_open');
+  const target = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
+  expect(openAccess).toContain(`.arg("${target}")`);
+  expect(openAccess).toContain('CGRequestPostEventAccess()');
+  expect(code.match(/CGRequestPostEventAccess\(/g)).toHaveLength(1);
+  expect(code.match(/x-apple\.systempreferences:/g)).toHaveLength(1);
+  expect(body('accessibility_status')).toContain('paste_trusted()');
+  expect(body('paste_trusted')).toContain('CGPreflightPostEventAccess()');
+
+  expect(body('register_shortcuts')).toContain('on_shortcut(handle, event, true)');
+  expect(body('on_shortcut')).toMatch(
+    /ShortcutState::Pressed[\s\S]*auto_paste: [^\n]*shown\.auto_paste\.load[\s\S]*scriber_focused: scriber_focused\(app\)[\s\S]*on_tray_thread[\s\S]*engine\.toggle_with_done\(\|\| ACCEPTED_DONE\.set\(Some\(finish\)\)\)/,
+  );
+  expect(body('run')).toMatch(
+    /Event::State\(s\) => \{\s*let finish = ACCEPTED_DONE\.take\(\);[\s\S]*run_on_main_thread\(move \|\| refresh\(&posted, &s, finish\)\)/,
+  );
+  const refresh = body('refresh');
+  expect(refresh).toMatch(
+    /let auto_paste = shown\.auto_paste\.load[\s\S]*scriber_focused\(app\)[\s\S]*accepted_done\(finish\)[\s\S]*observe\(previous, snapshot, auto_paste, focus\)/,
+  );
+  expect(refresh).toMatch(
+    /if reason == menubar::PasteReason::Post \{\s*let supported = cfg!\(target_os = "macos"\);\s*let trusted = supported && paste_trusted\(\);\s*let clipboard = if trusted \{\s*match app\.clipboard\(\)\.read_text\(\) \{\s*Ok\(text\) if text == snapshot\.text => menubar::PasteClipboard::Matches/,
+  );
+  expect(refresh).toMatch(
+    /reason = menubar::paste_checks\(supported, trusted, clipboard\);\s*}\s*let posted = if reason == menubar::PasteReason::Post \{ post_paste\(\) \} else \{ Ok\(\(\)\) \};/,
+  );
+  expect(refresh).not.toMatch(/\.write_text\(/);
+  expect(refresh).toMatch(
+    /engine\.log_menubar\(&menubar::paste_log\(previous, auto_paste, reason, posted\)\);\s*}[\s\S]*menubar::sound\([\s\S]*menubar::notice\(/,
+  );
+  expect(refresh.match(/menubar::paste_log\(/g)).toHaveLength(1);
+  const post = body('post_paste');
+  expect(post).toMatch(
+    /new_keyboard_event\(None, 0x09, true\)[\s\S]*new_keyboard_event\(None, 0x09, false\)[\s\S]*set_flags\(Some\(&down\), CGEventFlags::MaskCommand\);\s*CGEvent::set_flags\(Some\(&up\), CGEventFlags::MaskCommand\);[\s\S]*frontmost_pid\(\)[\s\S]*post_to_pid\(pid, Some\(&down\)\);\s*CGEvent::post_to_pid\(pid, Some\(&up\)\);/,
+  );
+  expect(code.match(/CGEvent::post_to_pid\(/g)).toHaveLength(2);
+}
+
 interface Call {
   fn: string;
   args: unknown[];
@@ -288,6 +329,8 @@ const CALLS: Call[] = [
   { fn: 'speechModels', args: [], command: 'speech_models', sent: {} },
   { fn: 'ollamaModels', args: [], command: 'ollama_models', sent: {} },
   { fn: 'inputDevices', args: [], command: 'input_devices', sent: {} },
+  { fn: 'accessibilityStatus', args: [], command: 'accessibility_status', sent: {} },
+  { fn: 'accessibilityOpen', args: [], command: 'accessibility_open', sent: {} },
   { fn: 'updaterState', args: [], command: 'updater_state', sent: {} },
   { fn: 'updaterAct', args: ['check'], command: 'updater_act', sent: { action: 'check' } },
   { fn: 'updaterAct', args: ['download'], command: 'updater_act', sent: { action: 'download' } },
@@ -366,6 +409,24 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     }).toThrow(/engine\.shutdown/);
   });
 
+  test('native paste uses the accepted Done context and logs the guarded dispatch before notification', () => {
+    assertAutoPasteWiring(src);
+    const log = 'engine.log_menubar(&menubar::paste_log(previous, auto_paste, reason, posted));';
+    const notice = 'let Some(notice) = menubar::notice(previous, snapshot) else { return; };';
+    for (const mutated of [
+      src.replace('?Privacy_Accessibility', '?Privacy_Microphone'),
+      src.replace('if reason == menubar::PasteReason::Post { post_paste()', 'if true { post_paste()'),
+      src.replace('CGEvent::post_to_pid(pid, Some(&up));', ''),
+      src.replace(log, ''),
+      src.replace(log, '').replace(notice, `${notice} ${log}`),
+      src.replace('reason, posted));', 'reason, Ok(())));'),
+    ]) {
+      expect(() => {
+        assertAutoPasteWiring(mutated);
+      }).toThrow();
+    }
+  });
+
   test('every bridge function sends the right command with exactly the Rust argument keys', async ({ page }) => {
     await open(page);
     const { log: sent, speechModelsResult, updaterResults } = await page.evaluate(async ([calls, snapshot, speechModelsFixture, updaterFixtures]) => {
@@ -386,6 +447,8 @@ test.describe('bridge.ts against the Rust command signatures', () => {
           if (command === 'plugin:window|is_fullscreen') return fullscreen === 'reject' ? Promise.reject(new Error('gone')) : Promise.resolve(fullscreen);
           if (command === 'plugin:dialog|open') return Promise.resolve(picked);
           if (command === 'speech_models') return Promise.resolve(speechModelsFixture);
+          if (command === 'accessibility_status') return Promise.resolve(true);
+          if (command === 'accessibility_open') return Promise.resolve(null);
           if (command === 'updater_state') return Promise.resolve(updaterFixtures.idle);
           if (command === 'updater_act') {
             if (args?.action === 'check') return Promise.resolve(updaterFixtures.available);

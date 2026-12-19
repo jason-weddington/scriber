@@ -1934,3 +1934,130 @@ test.describe('speech model facts at desktop widths', () => {
     });
   }
 });
+
+function autoPaste(page: Page) {
+  return page.getByRole('checkbox', { name: 'Paste automatically', exact: true });
+}
+
+function accessibilityButton(page: Page) {
+  return page.getByRole('button', { name: 'Open Accessibility…', exact: true });
+}
+
+async function refocusWithAccess(page: Page, granted: boolean): Promise<void> {
+  await page.evaluate((on) => {
+    window.__mockBridge?.setAccessibility(on);
+    window.dispatchEvent(new Event('focus'));
+  }, granted);
+}
+
+test('auto-paste uses the committed toggle glyphs during capture and shortcut saves', async ({ page }) => {
+  await openSettings(page);
+  const paste = autoPaste(page);
+  const toggle = shortcutButton(page);
+  const description = (glyphs: string) => `Finish with ${glyphs} to paste at the cursor in another app.`;
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘D'));
+  await hold(page, 'settings_set');
+  await toggle.click();
+  await expect(toggle).toHaveText('Press a shortcut…');
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘D'));
+  await page.keyboard.press('Meta+Alt+KeyK');
+  await expect(toggle).toHaveText('⌥⌘K');
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘D'));
+  await release(page, 'settings_set');
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘K'));
+
+  await page.evaluate(() => window.__mockBridge?.setFail('settings_set'));
+  await hold(page, 'settings_set');
+  await toggle.click();
+  await page.keyboard.press('Meta+Alt+KeyL');
+  await expect(toggle).toHaveText('⌥⌘L');
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘K'));
+  await release(page, 'settings_set');
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
+  await expect(toggle).toHaveText('⌥⌘K');
+  await expect(paste).toHaveAccessibleDescription(description('⌥⌘K'));
+});
+
+test('auto-paste survives reopening, unrelated saves and a rejected change', async ({ page }) => {
+  await openSettings(page);
+  const paste = autoPaste(page);
+  await expect(paste).not.toBeChecked();
+  await paste.check();
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await button(page, 'Settings').click();
+  await expect(paste).toBeChecked();
+  const pop = page.getByRole('switch', { name: 'Play a sound when the transcript is copied' });
+  await pop.uncheck();
+  await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ copySound: false, autoPaste: true });
+  await hold(page, 'settings_set');
+  await page.evaluate(() => window.__mockBridge?.setFail('settings_set'));
+  await paste.uncheck();
+  await expect(paste).not.toBeChecked();
+  await release(page, 'settings_set');
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
+  await expect(paste).toBeChecked();
+  await page.evaluate(() => window.__mockBridge?.setFail(null));
+  await pop.check();
+  await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ copySound: true, autoPaste: true });
+});
+
+for (const width of [760, 960]) {
+  test(`auto-paste reserves its permission row at ${width}px and only opens it on request`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 760 ? 560 : 640 });
+    await openSettings(page, { fail: 'accessibility_open' });
+    const pause = page.getByRole('button', { name: 'Pause shortcut' });
+    const paste = autoPaste(page);
+    const pop = page.getByRole('switch', { name: 'Play a sound when the transcript is copied' });
+    const access = accessibilityButton(page);
+    const opens = () => page.evaluate(() => window.__mockBridge?.accessibilityOpens);
+    await expect(paste).not.toBeChecked();
+    await expect(access).toHaveCount(0);
+    expect(await page.evaluate(() => window.__mockBridge?.accessibilityReads)).toBe(0);
+    await pop.scrollIntoViewIfNeeded();
+
+    await expectNoShift(page, pause, async () => {
+      await expectNoShift(page, pop, async () => {
+        await paste.check();
+        await expect(access).toBeVisible();
+        await expect(page.getByText('Allow Scriber to paste.', { exact: true })).toBeVisible();
+      });
+    });
+    const tops = await Promise.all([pause, paste, pop].map(async (control) => (await control.boundingBox())?.y ?? 0));
+    expect(tops).toEqual([...tops].sort((a, b) => a - b));
+    expect(new Set(tops).size).toBe(3);
+    expect(await opens()).toBe(0);
+    await access.click();
+    await expect(alert(page)).toHaveText('Mock failure: accessibility_open');
+    expect(await opens()).toBe(1);
+
+    await expectNoShift(page, pause, async () => {
+      await expectNoShift(page, pop, async () => {
+        await refocusWithAccess(page, true);
+        await expect(access).toHaveCount(0);
+      });
+    });
+    await refocusWithAccess(page, false);
+    await expect(access).toBeVisible();
+    expect(await opens()).toBe(1);
+    await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Close', exact: true }).click();
+    const reads = await page.evaluate(() => window.__mockBridge?.accessibilityReads ?? 0);
+    await button(page, 'Settings').click();
+    await expect(access).toBeVisible();
+    expect(await page.evaluate(() => window.__mockBridge?.accessibilityReads ?? 0)).toBeGreaterThan(reads);
+    expect(await opens()).toBe(1);
+  });
+}
+
+test('a permission reply after disabling auto-paste leaves the reserved row empty', async ({ page }) => {
+  await openSettings(page, { autoPaste: 'on', accessibility: 'granted' });
+  const paste = autoPaste(page);
+  const access = accessibilityButton(page);
+  await expect(paste).toBeChecked();
+  await hold(page, 'accessibility_status');
+  await refocusWithAccess(page, false);
+  await paste.uncheck();
+  await release(page, 'accessibility_status');
+  await expect(access).toHaveCount(0);
+});

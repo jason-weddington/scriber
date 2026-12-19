@@ -976,6 +976,26 @@ button.dropdown[aria-expanded='true'] {
   gap: 8px;
 }
 
+#auto-paste-description {
+  margin: 2px 0 4px 24px;
+  color: var(--muted);
+}
+
+.paste-permission {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  margin-left: 24px;
+}
+
+@media (max-width: 600px) {
+  .paste-permission {
+    min-height: 44px;
+    margin-left: 0;
+  }
+}
+
 .switch:has(input:disabled),
 .settings label:has(+ button.dropdown:disabled) {
   opacity: 0.45;

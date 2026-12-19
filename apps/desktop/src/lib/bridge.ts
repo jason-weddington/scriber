@@ -316,6 +316,20 @@ export async function onLevel(cb: (level: number) => void): Promise<() => void> 
   });
 }
 
+/** Silently checks whether macOS allows Scriber to post paste events. */
+export async function accessibilityStatus(): Promise<boolean> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return false;
+  if (!underTauri()) return mock().accessibilityStatus();
+  return invoke<boolean>('accessibility_status');
+}
+
+/** Explicitly requests paste access and opens the macOS Accessibility pane. */
+export async function accessibilityOpen(): Promise<void> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return;
+  if (!underTauri()) return mock().accessibilityOpen();
+  return invoke<undefined>('accessibility_open');
+}
+
 /** The Mac updater envelope (`status` and retained `offer`). Inert `unconfigured` on Web. */
 export async function updaterState(): Promise<UpdaterSnapshot> {
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') {
