@@ -278,7 +278,7 @@ test('a post-processing switch that cannot be saved says why', async ({ page }) 
 });
 
 function copySoundSwitch(page: Page) {
-  return page.getByRole('switch', { name: 'Play a sound when the transcript is copied' });
+  return page.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' });
 }
 
 test('the copy sound starts on and turning it off saves it', async ({ page }) => {
@@ -1988,7 +1988,7 @@ test('auto-paste survives reopening, unrelated saves and a rejected change', asy
   await expect(dialog).not.toBeVisible();
   await button(page, 'Settings').click();
   await expect(paste).toBeChecked();
-  const pop = page.getByRole('switch', { name: 'Play a sound when the transcript is copied' });
+  const pop = page.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' });
   await pop.uncheck();
   await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ copySound: false, autoPaste: true });
   await hold(page, 'settings_set');
@@ -2009,7 +2009,7 @@ for (const width of [760, 960]) {
     await openSettings(page, { fail: 'accessibility_open' });
     const pause = page.getByRole('button', { name: 'Pause shortcut' });
     const paste = autoPaste(page);
-    const pop = page.getByRole('switch', { name: 'Play a sound when the transcript is copied' });
+    const pop = page.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' });
     const access = accessibilityButton(page);
     const opens = () => page.evaluate(() => window.__mockBridge?.accessibilityOpens);
     await expect(paste).not.toBeChecked();

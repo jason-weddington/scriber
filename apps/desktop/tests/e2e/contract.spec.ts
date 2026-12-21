@@ -293,6 +293,26 @@ function assertAutoPasteWiring(src: string): void {
   expect(code.match(/CGEvent::post_to_pid\(/g)).toHaveLength(2);
 }
 
+function assertStartSoundWiring(src: string): void {
+  const code = stripRustComments(src);
+  const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
+  const refresh = body('refresh');
+  expect(refresh.match(/menubar::sound\(/g)).toHaveLength(1);
+  expect(refresh).toMatch(
+    /matches!\(snapshot\.phase, Phase::Recording \| Phase::Finished\)[\s\S]*menubar::sound\(previous, snapshot, on\)[\s\S]*Phase::Recording => "start", Phase::Finished => "finish"/,
+  );
+  expect(refresh).toMatch(
+    /matches!\(decision, menubar::Sound::Start \| menubar::Sound::Play\)[\s\S]*play_sound\([\s\S]*Log::Sound \{ trigger, phase: &snapshot\.phase\.to_string\(\), previous: Some\(&previous\.to_string\(\)\), copy_sound: on, reason: decision\.reason\(\), outcome: "skipped"/,
+  );
+  const play = body('play_sound');
+  expect(play).toMatch(
+    /on_tray_thread[\s\S]*decision == menubar::Sound::Start[\s\S]*"afplay"[\s\S]*\.args\(\["-t", menubar::START_SOUND_DURATION, menubar::START_SOUND\]\)[\s\S]*\.arg\(menubar::COPY_SOUND\)/,
+  );
+  expect(play).toMatch(
+    /Log::Sound \{ trigger, phase: &phase, previous: Some\(&previous\), copy_sound, reason: decision\.reason\(\), outcome, error: error\.as_deref\(\) \}/,
+  );
+}
+
 interface Call {
   fn: string;
   args: unknown[];
@@ -411,6 +431,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
 
   test('native paste uses the accepted Done context and logs the guarded dispatch before notification', () => {
     assertAutoPasteWiring(src);
+    assertStartSoundWiring(src);
     const log = 'engine.log_menubar(&menubar::paste_log(previous, auto_paste, reason, posted));';
     const notice = 'let Some(notice) = menubar::notice(previous, snapshot) else { return; };';
     for (const mutated of [
@@ -423,6 +444,22 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     ]) {
       expect(() => {
         assertAutoPasteWiring(mutated);
+      }).toThrow();
+    }
+  });
+
+  test('recording starts play one pop and log the start decision alongside the finish sound', () => {
+    assertStartSoundWiring(src);
+    const args = '"-t", menubar::START_SOUND_DURATION, menubar::START_SOUND';
+    for (const mutated of [
+      src.replace(args, ''),
+      src.replace('menubar::Sound::Start | menubar::Sound::Play', 'menubar::Sound::Play'),
+      src.replace('Phase::Recording => "start", ', ''),
+      src.replace('.arg(menubar::COPY_SOUND)', ''),
+    ]) {
+      expect(mutated).not.toEqual(src);
+      expect(() => {
+        assertStartSoundWiring(mutated);
       }).toThrow();
     }
   });

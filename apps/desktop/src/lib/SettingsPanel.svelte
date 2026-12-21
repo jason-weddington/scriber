@@ -10,8 +10,8 @@
   // the two text files (which creates it empty when missing); Recording holds the
   // silence split, "Split into parts at a pause" (Off, 1.5 s, 2.5 s or 4 s; a
   // saved value outside those four is shown first, so it is never lost), the
-  // global shortcuts and the "Play a sound when the transcript is copied"
-  // switch; Local AI holds the two switches, each followed by its model
+  // global shortcuts and the "Play a sound when recording starts and when the
+  // transcript is copied" switch; Local AI holds the two switches, each followed by its model
   // (post-processing and library titles). The models are chosen from the ones
   // Ollama has installed, listed each time the modal opens (`models` is null
   // while the listing is in flight). While listing, and when Ollama cannot be
@@ -453,7 +453,7 @@
               oncopysound(e.currentTarget.checked);
             }}
           />
-          Play a sound when the transcript is copied
+          Play a sound when recording starts and when the transcript is copied
         </label>
       {/if}
       <h3 class="section">Local AI</h3>

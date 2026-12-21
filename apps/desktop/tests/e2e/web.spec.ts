@@ -3178,7 +3178,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('group', { name: 'Speech model folder' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Toggle dictation shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Pause shortcut' })).toHaveCount(0);
-    await expect(dialog.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toHaveCount(0);
+    await expect(dialog.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' })).toHaveCount(0);
     await expect(dialog.getByRole('switch')).toHaveCount(2);
 
     const splitButton = dialog.getByRole('button', { name: 'Split into parts at a pause' });

@@ -1,6 +1,6 @@
 //! The menu bar's pure decisions: the toggle table, the six items and their
 //! flags, the shortcut grammar, the three icons and the busy icon's pulse
-//! frames, the notification rule, the copy sound's rule and the log lines.
+//! frames, the notification rule, the start and copy sound rules and the log lines.
 
 #[expect(dead_code, reason = "these tests need only some of the fakes")]
 mod common;
@@ -10,9 +10,9 @@ mod tests {
     use scriber_core::dictation::{COPIED, Dictation, DictationError, NOTHING_HEARD};
     use scriber_core::menubar::{
         COPY_SOUND, DEFAULT_PAUSE_SHORTCUT, DEFAULT_SHORTCUT, Icon, Item, Log, PULSE_TICK_MS,
-        PasteClipboard, PasteError, PasteReason, PasteState, Sound, Toggle, ToggleFinish,
-        accelerator, accelerator_or_default, icon, icon_at, items, notice, paste_checks, paste_log,
-        pause, sound, toggle,
+        PasteClipboard, PasteError, PasteReason, PasteState, START_SOUND, START_SOUND_DURATION,
+        Sound, Toggle, ToggleFinish, accelerator, accelerator_or_default, icon, icon_at, items,
+        notice, paste_checks, paste_log, pause, sound, toggle,
     };
     use scriber_core::model::{Action, Phase, Snapshot};
     use scriber_core::speech::SpeechModel;
@@ -344,6 +344,11 @@ mod tests {
             COPY_SOUND, "/System/Library/Sounds/Pop.aiff",
             "the soft system sound"
         );
+        assert_eq!(
+            START_SOUND, "/System/Library/Sounds/Pop.aiff",
+            "the first pop of the same sound"
+        );
+        assert_eq!(START_SOUND_DURATION, "0.06", "one pop, short of the second");
         for (icon, name, draws_as_template) in [
             (Icon::Template, "template", true),
             (Icon::Recording, "recording", false),
@@ -691,6 +696,35 @@ mod tests {
     }
 
     #[test]
+    fn the_start_sound_rule_is_pinned() {
+        let mut recording = finished(None, 1);
+        recording.phase = Phase::Recording;
+        for previous in PHASES {
+            let want = match previous {
+                Phase::Idle | Phase::Ready | Phase::Finished => Sound::Start,
+                Phase::Recording | Phase::Paused | Phase::Transcribing | Phase::Failed => {
+                    Sound::NotFinished
+                }
+            };
+            assert_eq!(
+                sound(previous, &recording, true),
+                want,
+                "{previous} -> recording with copy_sound on"
+            );
+            let want_off = if matches!(previous, Phase::Idle | Phase::Ready | Phase::Finished) {
+                Sound::Off
+            } else {
+                Sound::NotFinished
+            };
+            assert_eq!(
+                sound(previous, &recording, false),
+                want_off,
+                "{previous} -> recording with copy_sound off"
+            );
+        }
+    }
+
+    #[test]
     fn the_sound_reasons_are_pinned() {
         for (sound, want) in [
             (Sound::Play, "play"),
@@ -698,6 +732,7 @@ mod tests {
             (Sound::NotFinished, "not_finished"),
             (Sound::AlreadyFinished, "already_finished"),
             (Sound::Notice, "notice"),
+            (Sound::Start, "start"),
         ] {
             assert_eq!(sound.reason(), want, "{sound:?}");
         }
@@ -789,6 +824,15 @@ mod tests {
                 error: None,
             },
             Log::Sound {
+                trigger: "start",
+                phase: "recording",
+                previous: Some("idle"),
+                copy_sound: true,
+                reason: "start",
+                outcome: "played",
+                error: None,
+            },
+            Log::Sound {
                 trigger: "settings",
                 phase: "idle",
                 previous: None,
@@ -822,6 +866,7 @@ mod tests {
             r#"{"event":"shortcut","chord":"pause","trigger":"launch","accelerator":"","outcome":"skipped","error":null}"#,
             r#"{"event":"notify","phase":"finished","visible":false,"notice":"Copied to the clipboard.","outcome":"shown","error":null}"#,
             r#"{"event":"sound","trigger":"finish","phase":"finished","previous":"recording","copy_sound":true,"reason":"play","outcome":"played","error":null}"#,
+            r#"{"event":"sound","trigger":"start","phase":"recording","previous":"idle","copy_sound":true,"reason":"start","outcome":"played","error":null}"#,
             r#"{"event":"sound","trigger":"settings","phase":"idle","previous":null,"copy_sound":false,"reason":"cached","outcome":"cached","error":null}"#,
             r#"{"event":"pulse","phase":"transcribing","tick_ms":500,"frames":0,"last":"busy","outcome":"started","error":null}"#,
             r#"{"event":"pulse","phase":"finished","tick_ms":500,"frames":7,"last":"template","outcome":"stopped","error":null}"#,

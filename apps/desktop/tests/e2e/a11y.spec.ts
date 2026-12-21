@@ -252,7 +252,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
       await expect(page.getByRole('switch')).toHaveCount(4);
-      await expect(page.getByRole('switch', { name: 'Play a sound when the transcript is copied' })).toBeVisible();
+      await expect(page.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' })).toBeVisible();
       await expect(page.locator('#settings .settings-cols')).toHaveCSS('display', 'grid');
       await expect(page.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).toBeVisible();
       await expect(page.getByText('Scriber 0.0.0-mock')).toBeVisible();

@@ -1,8 +1,9 @@
 //! The menu bar's decisions, with no I/O: the tray menu's six items and which
 //! of them each phase enables, what a press of each of the two global
 //! shortcuts does in each phase, the three icons and the busy icon's pulse
-//! frames, the notification rule, the copy sound's rule, the shortcut grammar
-//! and the log line every decision writes. The desktop shell
+//! frames, the notification rule, the sound rule (the single pop on recording
+//! start and Pop on finish), the shortcut grammar and the log line every
+//! decision writes. The desktop shell
 //! (`apps/desktop/src-tauri`) only applies them; every rule lives here.
 //!
 //! A shortcut is Scriber's canonical form: `+`-joined tokens, zero to four
@@ -271,6 +272,12 @@ pub fn icon_at(phase: Phase, tick: u64) -> Option<Icon> {
 /// The soft system sound the shell plays once the finished transcript lands on the clipboard.
 pub const COPY_SOUND: &str = "/System/Library/Sounds/Pop.aiff";
 
+/// The system sound the shell plays once when recording starts: the first pop of [`COPY_SOUND`].
+pub const START_SOUND: &str = "/System/Library/Sounds/Pop.aiff";
+
+/// How much of [`START_SOUND`] the shell plays (`afplay -t`), long enough for its first pop and short of the second.
+pub const START_SOUND_DURATION: &str = "0.06";
+
 /// The sentence to notify when the session has just finished: the snapshot's
 /// own `notice`, and only on the transition into `finished` from another
 /// phase, so the later finished snapshots the encode and summary jobs report
@@ -284,24 +291,26 @@ pub fn notice(previous: Phase, now: &Snapshot) -> Option<&str> {
     }
 }
 
-/// What the copy sound should do, one variant per clause of the rule.
+/// What the sound should do, one variant per clause of the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sound {
-    /// The system sound is due.
+    /// The system sound is due once the transcript has been copied.
     Play,
     /// The setting is off.
     Off,
-    /// The snapshot is not finished.
+    /// The snapshot is not a moment that plays a sound (or is a resume).
     NotFinished,
     /// The finish transition already happened.
     AlreadyFinished,
     /// The notice is not a successful copy.
     Notice,
+    /// The single pop is due on the transition into recording.
+    Start,
 }
 
 impl Sound {
     /// The `menubar-log.jsonl` reason: `"play"`, `"off"`, `"not_finished"`,
-    /// `"already_finished"` or `"notice"`.
+    /// `"already_finished"`, `"notice"` or `"start"`.
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
@@ -310,16 +319,28 @@ impl Sound {
             Self::NotFinished => "not_finished",
             Self::AlreadyFinished => "already_finished",
             Self::Notice => "notice",
+            Self::Start => "start",
         }
     }
 }
 
-/// Whether the copy sound is due when `now` arrives after `previous`, with the
-/// setting at `copy_sound`: only on the transition into `finished` and only
-/// when the notice is a successful copy, so an empty transcript, a clipboard
-/// failure and a later Copy in finished stay silent.
+/// Whether a sound is due when `now` arrives after `previous`, with the
+/// setting at `copy_sound`. Entering `recording` from `idle`, `ready` or
+/// `finished` plays [`Sound::Start`] once (resuming from `paused` stays
+/// silent), and entering `finished` plays [`Sound::Play`] only when the notice
+/// is a successful copy, so an empty transcript, a clipboard failure and a
+/// later Copy in finished stay silent.
 #[must_use]
 pub fn sound(previous: Phase, now: &Snapshot, copy_sound: bool) -> Sound {
+    if now.phase == Phase::Recording {
+        return match previous {
+            Phase::Idle | Phase::Ready | Phase::Finished if copy_sound => Sound::Start,
+            Phase::Idle | Phase::Ready | Phase::Finished => Sound::Off,
+            Phase::Recording | Phase::Paused | Phase::Transcribing | Phase::Failed => {
+                Sound::NotFinished
+            }
+        };
+    }
     if now.phase != Phase::Finished {
         return Sound::NotFinished;
     }
@@ -600,13 +621,13 @@ pub enum Log<'a> {
         /// The plugin's error text, when the send failed.
         error: Option<&'a str>,
     },
-    /// One copy-sound decision, never carrying a notice text.
+    /// One sound decision (the start pop or the copy sound), never carrying a notice text.
     Sound {
-        /// `"finish"` in `refresh` or `"settings"` after a save.
+        /// `"start"` or `"finish"` in `refresh`, `"settings"` after a save.
         trigger: &'a str,
         /// The phase that produced the decision.
         phase: &'a str,
-        /// The phase before it, when the line comes from a finish.
+        /// The phase before it, when the line comes from a start or finish.
         previous: Option<&'a str>,
         /// The setting the decision read.
         copy_sound: bool,

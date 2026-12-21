@@ -102,13 +102,8 @@ mod commands {
 }
 
 /// The window's visibility (for the notification rule), the phase the tray last showed, the frames the pulse drew in this episode and the cached preferences and pending paste state.
-struct Shown {
-    visible: AtomicBool,
-    tray: Mutex<(Phase, menubar::PasteState)>,
-    pulse_frames: AtomicU64,
-    copy_sound: AtomicBool,
-    auto_paste: AtomicBool,
-}
+#[rustfmt::skip]
+struct Shown { visible: AtomicBool, tray: Mutex<(Phase, menubar::PasteState)>, pulse_frames: AtomicU64, copy_sound: AtomicBool, auto_paste: AtomicBool }
 
 fn tray_image(icon: menubar::Icon) -> Option<Image<'static>> {
     let bytes = match icon {
@@ -150,15 +145,15 @@ fn pulse_frame(app: &AppHandle, tick: u64) {
     if set_icon(&tray, icon).is_ok() { let _frames = shown.pulse_frames.fetch_add(1, Ordering::SeqCst); }
 }
 #[rustfmt::skip]
-fn play_copy_sound(engine: Engine, phase: String, previous: String) {
+fn play_sound(engine: Engine, trigger: &'static str, phase: String, previous: String, decision: menubar::Sound, copy_sound: bool) {
     on_tray_thread(move || {
-        let played = std::process::Command::new("afplay").arg(menubar::COPY_SOUND).status();
+        let played = if decision == menubar::Sound::Start { std::process::Command::new("afplay").args(["-t", menubar::START_SOUND_DURATION, menubar::START_SOUND]).status() } else { std::process::Command::new("afplay").arg(menubar::COPY_SOUND).status() };
         let (outcome, error) = match played {
             Ok(status) if status.success() => ("played", None),
             Ok(status) => ("failed", Some(format!("afplay exited with {:?}", status.code()))),
             Err(e) => ("failed", Some(e.to_string())),
         };
-        engine.log_menubar(&menubar::Log::Sound { trigger: "finish", phase: &phase, previous: Some(&previous), copy_sound: true, reason: "play", outcome, error: error.as_deref() });
+        engine.log_menubar(&menubar::Log::Sound { trigger, phase: &phase, previous: Some(&previous), copy_sound, reason: decision.reason(), outcome, error: error.as_deref() });
     });
 }
 #[rustfmt::skip]
@@ -316,13 +311,14 @@ fn refresh(app: &AppHandle, snapshot: &Snapshot, finish: Option<menubar::ToggleF
         let posted = if reason == menubar::PasteReason::Post { post_paste() } else { Ok(()) };
         engine.log_menubar(&menubar::paste_log(previous, auto_paste, reason, posted));
     }
-    if snapshot.phase == Phase::Finished && let Some(engine) = app.try_state::<Engine>() {
+    if matches!(snapshot.phase, Phase::Recording | Phase::Finished) && let Some(engine) = app.try_state::<Engine>() {
         let on = shown.copy_sound.load(Ordering::SeqCst);
         let decision = menubar::sound(previous, snapshot, on);
-        if decision == menubar::Sound::Play {
-            play_copy_sound(engine.inner().clone(), snapshot.phase.to_string(), previous.to_string());
+        let trigger = match snapshot.phase { Phase::Recording => "start", Phase::Finished => "finish", Phase::Idle | Phase::Ready | Phase::Paused | Phase::Transcribing | Phase::Failed => "" };
+        if matches!(decision, menubar::Sound::Start | menubar::Sound::Play) {
+            play_sound(engine.inner().clone(), trigger, snapshot.phase.to_string(), previous.to_string(), decision, on);
         } else {
-            engine.log_menubar(&menubar::Log::Sound { trigger: "finish", phase: &snapshot.phase.to_string(), previous: Some(&previous.to_string()), copy_sound: on, reason: decision.reason(), outcome: "skipped", error: None });
+            engine.log_menubar(&menubar::Log::Sound { trigger, phase: &snapshot.phase.to_string(), previous: Some(&previous.to_string()), copy_sound: on, reason: decision.reason(), outcome: "skipped", error: None });
         }
     }
     let Some(notice) = menubar::notice(previous, snapshot) else { return; };
