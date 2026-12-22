@@ -13,8 +13,13 @@
 //! `global-hotkey` plugin's form. [`DEFAULT_SHORTCUT`] is ⌥⌘D and
 //! [`DEFAULT_PAUSE_SHORTCUT`] is ⌥⌘P.
 
+use crate::audio::trim_aiff;
 use crate::model::{Action, Phase, Snapshot};
+use crate::ports::Files;
+use crate::store;
 use serde::Serialize;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// The shortcut a fresh install uses: ⌥⌘D. Also macOS's own Dock hide/show
 /// chord, which is exactly why Settings can change it.
@@ -272,11 +277,50 @@ pub fn icon_at(phase: Phase, tick: u64) -> Option<Icon> {
 /// The soft system sound the shell plays once the finished transcript lands on the clipboard.
 pub const COPY_SOUND: &str = "/System/Library/Sounds/Pop.aiff";
 
-/// The system sound the shell plays once when recording starts: the first pop of [`COPY_SOUND`].
+/// The system sound the recording-start sound is cut from: the file of [`COPY_SOUND`].
 pub const START_SOUND: &str = "/System/Library/Sounds/Pop.aiff";
 
-/// How much of [`START_SOUND`] the shell plays (`afplay -t`), long enough for its first pop and short of the second.
-pub const START_SOUND_DURATION: &str = "0.06";
+/// How much of [`START_SOUND`] the start sound keeps: long enough for its
+/// first pop and short of the second. The file itself is cut, because
+/// `afplay -t` plays whole half-second buffers.
+pub const START_SOUND_DURATION: Duration = Duration::from_millis(60);
+
+/// The start sound of one launch: cut at its first use, then reused.
+#[derive(Debug, Default)]
+pub struct StartSound(OnceLock<Result<(), String>>);
+
+impl StartSound {
+    /// Makes [`store::START_SOUND_FILE`] hold the start of the AIFF at
+    /// `source`. Only the first call does any work; every later one answers
+    /// what it did.
+    ///
+    /// # Errors
+    ///
+    /// Why `source` could not be read or cut, or the cut not written.
+    pub fn prepare(&self, files: &dyn Files, source: &str) -> Result<(), String> {
+        self.0
+            .get_or_init(|| {
+                let bytes = files.read(source).map_err(|e| format!("read: {e}"))?;
+                let cut =
+                    trim_aiff(&bytes, START_SOUND_DURATION).map_err(|e| format!("cut: {e}"))?;
+                store::save_start_sound(files, &cut).map_err(|e| format!("write: {e}"))
+            })
+            .clone()
+    }
+}
+
+/// Plays `file` when there is one, and answers the `sound` log line's
+/// `outcome` (`"played"` or `"failed"`) and `error`. A `file` that could not
+/// be prepared plays nothing.
+pub fn sound_outcome(
+    file: Result<String, String>,
+    play: impl FnOnce(&str) -> Result<(), String>,
+) -> (&'static str, Option<String>) {
+    match file.and_then(|file| play(&file)) {
+        Ok(()) => ("played", None),
+        Err(error) => ("failed", Some(error)),
+    }
+}
 
 /// The sentence to notify when the session has just finished: the snapshot's
 /// own `notice`, and only on the transition into `finished` from another

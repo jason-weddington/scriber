@@ -306,8 +306,12 @@ function assertStartSoundWiring(src: string): void {
   );
   const play = body('play_sound');
   expect(play).toMatch(
-    /on_tray_thread[\s\S]*decision == menubar::Sound::Start[\s\S]*"afplay"[\s\S]*\.args\(\["-t", menubar::START_SOUND_DURATION, menubar::START_SOUND\]\)[\s\S]*\.arg\(menubar::COPY_SOUND\)/,
+    /on_tray_thread[\s\S]*let file = if decision == menubar::Sound::Start \{ engine\.start_sound_path\(menubar::START_SOUND\) \} else \{ Ok\(menubar::COPY_SOUND\.to_string\(\)\) \};\s*let \(outcome, error\) = menubar::sound_outcome\(file, \|file\| match std::process::Command::new\("afplay"\)\.arg\(file\)\.status\(\)/,
   );
+  // One player for both sounds, with no `-t` and no other way to the uncut start sound.
+  expect(play.match(/Command::new\(/g)).toHaveLength(1);
+  expect(play.match(/\.args?\(/g)).toHaveLength(1);
+  expect(play.match(/menubar::START_SOUND\b/g)).toHaveLength(1);
   expect(play).toMatch(
     /Log::Sound \{ trigger, phase: &phase, previous: Some\(&previous\), copy_sound, reason: decision\.reason\(\), outcome, error: error\.as_deref\(\) \}/,
   );
@@ -450,12 +454,15 @@ test.describe('bridge.ts against the Rust command signatures', () => {
 
   test('recording starts play one pop and log the start decision alongside the finish sound', () => {
     assertStartSoundWiring(src);
-    const args = '"-t", menubar::START_SOUND_DURATION, menubar::START_SOUND';
+    const start = 'engine.start_sound_path(menubar::START_SOUND)';
     for (const mutated of [
-      src.replace(args, ''),
+      src.replace(start, 'Ok(menubar::START_SOUND.to_string())'),
+      src.replace(start, 'engine.start_sound_path(menubar::START_SOUND).or_else(|_| Ok(menubar::START_SOUND.to_string()))'),
+      src.replace('.arg(file)', '.args(["-t", "0.06", file])'),
+      src.replace('.arg(file)', ''),
       src.replace('menubar::Sound::Start | menubar::Sound::Play', 'menubar::Sound::Play'),
       src.replace('Phase::Recording => "start", ', ''),
-      src.replace('.arg(menubar::COPY_SOUND)', ''),
+      src.replace('Ok(menubar::COPY_SOUND.to_string())', 'Err(String::new())'),
     ]) {
       expect(mutated).not.toEqual(src);
       expect(() => {

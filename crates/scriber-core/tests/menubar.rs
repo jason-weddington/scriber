@@ -348,7 +348,11 @@ mod tests {
             START_SOUND, "/System/Library/Sounds/Pop.aiff",
             "the first pop of the same sound"
         );
-        assert_eq!(START_SOUND_DURATION, "0.06", "one pop, short of the second");
+        assert_eq!(
+            START_SOUND_DURATION,
+            std::time::Duration::from_millis(60),
+            "one pop, short of the second"
+        );
         for (icon, name, draws_as_template) in [
             (Icon::Template, "template", true),
             (Icon::Recording, "recording", false),
@@ -889,5 +893,109 @@ mod tests {
             r#"{"event":"menu","id":"done","phase":"idle","outcome":"refused","error":"Cannot done while idle."}"#,
             "an error sentence"
         );
+    }
+}
+
+#[cfg(test)]
+mod start_sound {
+    use super::common::FakeFiles;
+    use scriber_core::audio::trim_aiff;
+    use scriber_core::menubar::{START_SOUND_DURATION, StartSound, sound_outcome};
+    use scriber_core::ports::Files;
+    use scriber_core::store::START_SOUND_FILE;
+
+    /// Spoils the fake so one step of the preparation fails.
+    type Breakage = fn(&FakeFiles);
+
+    const SOURCE: &str = "/sounds/Pop.aiff";
+
+    /// Mono 8-bit, 1 kHz, 100 frames: 60 of them are kept.
+    fn source() -> Vec<u8> {
+        let mut bytes = b"FORM\0\0\0\x92AIFFCOMM\0\0\0\x12".to_vec();
+        bytes.extend_from_slice(&[0, 1, 0, 0, 0, 100, 0, 8]);
+        bytes.extend_from_slice(&[0x40, 0x08, 0xFA, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(b"SSND\0\0\0\x6C\0\0\0\0\0\0\0\0");
+        bytes.extend(0..100);
+        bytes
+    }
+
+    fn files() -> FakeFiles {
+        let files = FakeFiles::default();
+        files.write(SOURCE, &source()).unwrap();
+        files
+    }
+
+    /// One start: the line's outcome and error, and what was played.
+    fn start(
+        sound: &StartSound,
+        files: &FakeFiles,
+        play: Result<(), String>,
+    ) -> ((&'static str, Option<String>), Vec<Vec<u8>>) {
+        let mut played = Vec::new();
+        let file = sound
+            .prepare(files, SOURCE)
+            .map(|()| START_SOUND_FILE.to_string());
+        let line = sound_outcome(file, |file| {
+            played.push(files.read(file).unwrap());
+            play
+        });
+        (line, played)
+    }
+
+    #[test]
+    fn the_cut_is_written_once_a_launch_and_reused() {
+        let files = files();
+        let sound = StartSound::default();
+        let cut = trim_aiff(&source(), START_SOUND_DURATION).unwrap();
+        assert_ne!(cut, source());
+        for _ in 0..3 {
+            assert_eq!(
+                start(&sound, &files, Ok(())),
+                (("played", None), vec![cut.clone()])
+            );
+        }
+        let reads = files.reads.borrow().clone();
+        assert_eq!(reads.iter().filter(|path| *path == SOURCE).count(), 1);
+        let partial = format!("{START_SOUND_FILE}.partial");
+        assert!(files.read(&partial).is_err(), "renamed into place");
+    }
+
+    #[test]
+    fn a_failed_preparation_plays_nothing_and_says_why() {
+        let cases: [(&str, Breakage); 4] = [
+            ("read: permission denied", |f| f.fail_read.set(true)),
+            ("cut: not an AIFF file", |f| {
+                f.write(SOURCE, b"nope").unwrap();
+            }),
+            ("write: disk full", |f| f.fail_write.set(true)),
+            ("write: ", |f| f.fail_rename.set(true)),
+        ];
+        for (reason, break_it) in cases {
+            let files = files();
+            break_it(&files);
+            let sound = StartSound::default();
+            for _ in 0..2 {
+                let mut played = 0;
+                let file = sound
+                    .prepare(&files, SOURCE)
+                    .map(|()| START_SOUND_FILE.to_string());
+                let (outcome, error) = sound_outcome(file, |_| {
+                    played += 1;
+                    Ok(())
+                });
+                assert_eq!((outcome, played), ("failed", 0), "{reason}");
+                assert!(error.unwrap().starts_with(reason), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_player_that_fails_says_why() {
+        let (line, _) = start(
+            &StartSound::default(),
+            &files(),
+            Err("no device".to_string()),
+        );
+        assert_eq!(line, ("failed", Some("no device".to_string())));
     }
 }

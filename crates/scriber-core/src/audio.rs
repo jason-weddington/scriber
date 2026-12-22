@@ -1,7 +1,9 @@
 //! Sound in the form the transcriber wants: 16 kHz mono `f32`, and the WAV
-//! files a session keeps for Retry (16 kHz, mono, 16-bit PCM).
+//! files a session keeps for Retry (16 kHz, mono, 16-bit PCM). Also
+//! [`trim_aiff`], which cuts the recording-start sound out of a system AIFF.
 
 use crate::ports::Captured;
+use std::time::Duration;
 
 /// The transcriber's sample rate, in samples per second.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -159,4 +161,130 @@ pub fn duration_ms(samples: usize) -> u64 {
         .unwrap_or(u64::MAX)
         .saturating_mul(1_000)
         / RATE
+}
+
+/// Why an AIFF file could not be cut.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AiffError {
+    /// It does not start with a FORM AIFF header.
+    #[error("not an AIFF file")]
+    NotAiff,
+    /// The file or a chunk is shorter than its size says.
+    #[error("the AIFF file is truncated")]
+    Truncated,
+    /// There is no `COMM` chunk, or no `SSND` chunk.
+    #[error("the AIFF file has no {0} chunk")]
+    MissingChunk(&'static str),
+    /// A `COMM` chunk that names no channels, sample size or usable rate.
+    #[error("the AIFF file's format is not supported")]
+    Unsupported,
+}
+
+/// The exponent bias of an 80-bit float plus the 63 fraction bits of its
+/// mantissa: `value = mantissa * 2^(exponent - EXTENDED_SCALE)`.
+const EXTENDED_SCALE: u16 = 16_383 + 63;
+
+/// How many whole frames `duration` holds at the sample rate stored, as an
+/// 80-bit float, in `rate`.
+fn frames_in(rate: &[u8; 10], duration: Duration) -> Result<u128, AiffError> {
+    let [e0, e1, m @ ..] = *rate;
+    let exponent = u16::from_be_bytes([e0, e1]);
+    let mantissa = u64::from_be_bytes(m);
+    // A set sign bit puts the exponent above the scale, so it is refused too.
+    let shift = EXTENDED_SCALE
+        .checked_sub(exponent)
+        .ok_or(AiffError::Unsupported)?;
+    if mantissa == 0 {
+        return Err(AiffError::Unsupported);
+    }
+    let scaled = u128::from(mantissa).saturating_mul(duration.as_micros());
+    Ok(scaled.checked_shr(u32::from(shift)).unwrap_or(0) / 1_000_000)
+}
+
+/// The bytes of one AIFF chunk: its id, its big-endian size and its body,
+/// padded to an even length.
+fn put_chunk(out: &mut Vec<u8>, id: [u8; 4], body: &[u8]) {
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(body);
+    if !body.len().is_multiple_of(2) {
+        out.push(0);
+    }
+}
+
+/// The first `duration` of the AIFF file in `bytes`, as an AIFF file holding
+/// only a `COMM` and an `SSND` chunk. A sound shorter than that keeps every
+/// frame.
+///
+/// # Errors
+///
+/// The bytes are not such a file; see [`AiffError`].
+pub fn trim_aiff(bytes: &[u8], duration: Duration) -> Result<Vec<u8>, AiffError> {
+    if bytes.get(0..4) != Some(b"FORM".as_slice()) || bytes.get(8..12) != Some(b"AIFF".as_slice()) {
+        return Err(AiffError::NotAiff);
+    }
+    let form_len = bytes
+        .get(4..)
+        .and_then(|rest| rest.first_chunk())
+        .map(|size| u32::from_be_bytes(*size))
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or(AiffError::Truncated)?;
+    let mut rest = bytes
+        .get(8..form_len.saturating_add(8))
+        .and_then(|form| form.get(4..))
+        .ok_or(AiffError::Truncated)?;
+    let mut common = None;
+    let mut sound = None;
+    while !rest.is_empty() {
+        let (id, after) = rest.split_first_chunk::<4>().ok_or(AiffError::Truncated)?;
+        let (size, after) = after.split_first_chunk::<4>().ok_or(AiffError::Truncated)?;
+        let size = usize::try_from(u32::from_be_bytes(*size)).map_err(|_| AiffError::Truncated)?;
+        let (body, after) = after.split_at_checked(size).ok_or(AiffError::Truncated)?;
+        match id {
+            b"COMM" => common = Some(body),
+            b"SSND" => sound = Some(body),
+            _ => {}
+        }
+        // Chunks are padded to an even length; the last pad may be absent.
+        rest = after.get(size % 2..).unwrap_or_default();
+    }
+    let common: &[u8; 18] = common
+        .ok_or(AiffError::MissingChunk("COMM"))?
+        .first_chunk()
+        .ok_or(AiffError::Truncated)?;
+    let sound = sound.ok_or(AiffError::MissingChunk("SSND"))?;
+    let [c0, c1, f0, f1, f2, f3, b0, b1, rate @ ..] = *common;
+    let channels = u16::from_be_bytes([c0, c1]);
+    let frames = u32::from_be_bytes([f0, f1, f2, f3]);
+    let bits = u16::from_be_bytes([b0, b1]);
+    let frame_len = usize::from(channels).saturating_mul(usize::from(bits.div_ceil(8)));
+    if frame_len == 0 {
+        return Err(AiffError::Unsupported);
+    }
+    // SSND starts with the offset of the first frame and a block size.
+    let (offset, data) = sound.split_first_chunk::<4>().ok_or(AiffError::Truncated)?;
+    let offset = usize::try_from(u32::from_be_bytes(*offset)).map_err(|_| AiffError::Truncated)?;
+    let data = data
+        .get(4..)
+        .and_then(|data| data.get(offset..))
+        .ok_or(AiffError::Truncated)?;
+    let wanted = frames_in(&rate, duration)?;
+    let kept = u32::try_from(wanted).map_or(frames, |wanted| wanted.min(frames));
+    let kept_len = usize::try_from(kept)
+        .map_err(|_| AiffError::Truncated)?
+        .saturating_mul(frame_len);
+    let samples = data.get(..kept_len).ok_or(AiffError::Truncated)?;
+
+    let mut new_common = *common;
+    for (to, from) in new_common.iter_mut().skip(2).zip(kept.to_be_bytes()) {
+        *to = from;
+    }
+    let mut new_sound = vec![0; 8];
+    new_sound.extend_from_slice(samples);
+    let mut form = b"AIFF".to_vec();
+    put_chunk(&mut form, *b"COMM", &new_common);
+    put_chunk(&mut form, *b"SSND", &new_sound);
+    let mut out = Vec::new();
+    put_chunk(&mut out, *b"FORM", &form);
+    Ok(out)
 }

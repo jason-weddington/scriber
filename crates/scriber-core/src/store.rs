@@ -3,6 +3,7 @@
 //! ```text
 //! vocabulary.txt                 the user's glossary (optional; the default, overridable in settings.json)
 //! settings.json                  the user's settings (crate::settings)
+//! start-sound.aiff               the recording-start sound, cut from the system's at a launch's first start (crate::menubar)
 //! segments/segment-0000.wav      the current session's audio, one file per segment
 //! segments/transcript.txt        the session's transcript, once it has one
 //! segments/started.txt           the session's start, `2026-10-26 14:03:09`, with the library on
@@ -114,6 +115,21 @@ pub const VOCABULARY: &str = "vocabulary.txt";
 
 /// The default model folder, in the data folder.
 pub const MODEL_FOLDER: &str = "models";
+
+/// The recording-start sound, cut from the system sound.
+pub const START_SOUND_FILE: &str = "start-sound.aiff";
+
+/// Writes [`START_SOUND_FILE`] atomically, like [`save_transcript`], so a
+/// player never reads part of it.
+///
+/// # Errors
+///
+/// The file cannot be written or renamed into place.
+pub fn save_start_sound(files: &dyn Files, aiff: &[u8]) -> Result<(), PortError> {
+    let partial = format!("{START_SOUND_FILE}.partial");
+    files.write(&partial, aiff)?;
+    files.rename(&partial, START_SOUND_FILE)
+}
 
 /// The path of segment `index`: `segments/segment-0007.wav`.
 #[must_use]

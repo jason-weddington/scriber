@@ -1526,6 +1526,8 @@ struct Inner {
     default_model: String,
     /// Keeps the cleanup model loaded while the cleanup setting is on.
     keep_warm: KeepWarm,
+    /// This launch's recording-start sound, independent of `session`.
+    start_sound: menubar::StartSound,
     /// The ordinary-word dictionary consulted by context jargon extraction and
     /// vocabulary learning, resolved once at open; `None` leaves those checks
     /// off.
@@ -2102,7 +2104,6 @@ impl Engine {
             lexicon,
             vocabulary_order,
         } = config;
-        let can_download = matches!(model, ModelSource::Catalog);
         let is_runtime_managed = runtime_status.is_some();
         let files = Arc::new(files);
         adapters.encoder = Box::new(TrackedEncoder::new(adapters.encoder, Arc::clone(&files)));
@@ -2141,7 +2142,7 @@ impl Engine {
             shut: AtomicBool::new(false),
             speech_jobs: AtomicUsize::new(0),
             install_work: InstallWorkCounters::default(),
-            can_download,
+            can_download: matches!(model, ModelSource::Catalog),
             is_runtime_managed,
             published_status: Mutex::new(published),
             catalog,
@@ -2152,6 +2153,7 @@ impl Engine {
             ollama_cloud_key: Mutex::new(ollama_cloud_key),
             default_model: summary_model,
             keep_warm,
+            start_sound: menubar::StartSound::default(),
             lexicon,
         });
         inner
@@ -2709,6 +2711,24 @@ impl Engine {
     #[must_use]
     pub fn pause_accelerator(&self) -> Option<String> {
         menubar::accelerator(&self.settings().pause_shortcut)
+    }
+
+    /// The path of this launch's recording-start sound, `start-sound.aiff` in
+    /// the data folder: the start of the AIFF at `source`, cut and written at
+    /// the first call and reused afterwards. It plays nothing and takes no
+    /// session lock.
+    ///
+    /// # Errors
+    ///
+    /// Why the first call could not read, cut or write it.
+    pub fn start_sound_path(&self, source: &str) -> Result<String, String> {
+        let files = &self.0.files;
+        self.0.start_sound.prepare(&**files, source)?;
+        Ok(files
+            .root()
+            .join(scriber_core::store::START_SOUND_FILE)
+            .to_string_lossy()
+            .into_owned())
     }
 
     /// Writes one `menubar-log.jsonl` line, best effort, in the shape of the

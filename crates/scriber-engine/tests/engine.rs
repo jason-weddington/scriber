@@ -16,6 +16,7 @@ mod tests {
 
     use scriber_core::dictation::{DOWNLOADING, download_failed, model_missing};
     use scriber_core::ports::Lexicon as _;
+    use scriber_engine::menubar;
     use scriber_engine::{
         Action, Catalog, CatalogTestEnv, Clipboard, ComputeDevice, ComputeDeviceType,
         DEFAULT_OLLAMA_URL, DeviceSelection, DictationError, Download, Engine, EngineConfig,
@@ -9540,5 +9541,98 @@ mod tests {
             "cancel reopens admission"
         );
         let _rep = engine.shutdown();
+    }
+
+    /// Mono 8-bit, 1 kHz, 100 frames, of which the start sound keeps 60.
+    fn system_sound() -> Vec<u8> {
+        let mut bytes = b"FORM\0\0\0\x92AIFFCOMM\0\0\0\x12".to_vec();
+        bytes.extend_from_slice(&[0, 1, 0, 0, 0, 100, 0, 8]);
+        bytes.extend_from_slice(&[0x40, 0x08, 0xFA, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(b"SSND\0\0\0\x6C\0\0\0\0\0\0\0\0");
+        bytes.extend(0..100);
+        bytes
+    }
+
+    /// One start sound as the shell plays it, with its `sound` log line.
+    fn start_sound(engine: &Engine, source: &str, play: Result<(), &str>) -> Vec<String> {
+        let mut played = Vec::new();
+        let (outcome, error) = menubar::sound_outcome(engine.start_sound_path(source), |file| {
+            played.push(file.to_string());
+            play.map_err(str::to_string)
+        });
+        engine.log_menubar(&menubar::Log::Sound {
+            trigger: "start",
+            phase: "recording",
+            previous: Some("idle"),
+            copy_sound: true,
+            reason: "start",
+            outcome,
+            error: error.as_deref(),
+        });
+        played
+    }
+
+    #[test]
+    fn the_start_sound_is_cut_once_a_launch_and_reused() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "system.aiff", &system_sound());
+        let source = dir.path().join("system.aiff");
+        let source = source.to_str().unwrap();
+        let (engine, _rx) = Fakes::default().open(config(&dir));
+        let cut = dir.path().join("start-sound.aiff");
+        let played = vec![cut.to_str().unwrap().to_string()];
+        assert!(!cut.exists(), "not before the first start sound");
+        assert_eq!(start_sound(&engine, source, Ok(())), played);
+        let bytes = std::fs::read(&cut).unwrap();
+        let want = scriber_core::audio::trim_aiff(&system_sound(), menubar::START_SOUND_DURATION);
+        assert_eq!(Ok(bytes), want);
+        std::fs::remove_file(source).unwrap();
+        write(&dir, "start-sound.aiff", b"kept");
+        assert_eq!(start_sound(&engine, source, Ok(())), played);
+        assert_eq!(std::fs::read(&cut).unwrap(), b"kept", "not cut again");
+        assert!(menubar_log(&dir).iter().all(|l| l["outcome"] == "played"));
+    }
+
+    #[test]
+    fn a_start_sound_that_fails_is_logged_and_leaves_recording_alone() {
+        for (sound, blocked, play, reason, plays) in [
+            (None, false, Ok(()), "read: ", 0),
+            (
+                Some(&b"nope"[..]),
+                false,
+                Ok(()),
+                "cut: not an AIFF file",
+                0,
+            ),
+            (Some(&system_sound()[..]), true, Ok(()), "write: ", 0),
+            (
+                Some(&system_sound()[..]),
+                false,
+                Err("no device"),
+                "no device",
+                1,
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            if let Some(bytes) = sound {
+                write(&dir, "system.aiff", bytes);
+            }
+            if blocked {
+                std::fs::create_dir(dir.path().join("start-sound.aiff")).unwrap();
+            }
+            let source = dir.path().join("system.aiff");
+            let (engine, _rx) = Fakes::default().open(config(&dir));
+            let recording = engine.toggle().unwrap();
+            let played = start_sound(&engine, source.to_str().unwrap(), play);
+            assert_eq!(played.len(), plays, "{reason}");
+            assert_eq!(engine.state().phase, recording.phase, "{reason}");
+            assert_eq!(recording.phase, Phase::Recording);
+            let line = menubar_log(&dir).pop().unwrap();
+            assert_eq!(line["outcome"], "failed", "{reason}");
+            assert!(
+                line["error"].as_str().unwrap().starts_with(reason),
+                "{line}"
+            );
+        }
     }
 }

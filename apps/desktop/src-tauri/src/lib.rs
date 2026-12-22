@@ -147,12 +147,12 @@ fn pulse_frame(app: &AppHandle, tick: u64) {
 #[rustfmt::skip]
 fn play_sound(engine: Engine, trigger: &'static str, phase: String, previous: String, decision: menubar::Sound, copy_sound: bool) {
     on_tray_thread(move || {
-        let played = if decision == menubar::Sound::Start { std::process::Command::new("afplay").args(["-t", menubar::START_SOUND_DURATION, menubar::START_SOUND]).status() } else { std::process::Command::new("afplay").arg(menubar::COPY_SOUND).status() };
-        let (outcome, error) = match played {
-            Ok(status) if status.success() => ("played", None),
-            Ok(status) => ("failed", Some(format!("afplay exited with {:?}", status.code()))),
-            Err(e) => ("failed", Some(e.to_string())),
-        };
+        let file = if decision == menubar::Sound::Start { engine.start_sound_path(menubar::START_SOUND) } else { Ok(menubar::COPY_SOUND.to_string()) };
+        let (outcome, error) = menubar::sound_outcome(file, |file| match std::process::Command::new("afplay").arg(file).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("afplay exited with {:?}", status.code())),
+            Err(e) => Err(e.to_string()),
+        });
         engine.log_menubar(&menubar::Log::Sound { trigger, phase: &phase, previous: Some(&previous), copy_sound, reason: decision.reason(), outcome, error: error.as_deref() });
     });
 }

@@ -3,9 +3,11 @@
 #[cfg(test)]
 mod tests {
     use scriber_core::audio::{
-        SAMPLE_RATE, WavError, decode_wav, duration_ms, encode_wav, to_mono_16k,
+        AiffError, SAMPLE_RATE, WavError, decode_wav, duration_ms, encode_wav, to_mono_16k,
+        trim_aiff,
     };
     use scriber_core::ports::Captured;
+    use std::time::Duration;
 
     fn captured(samples: Vec<f32>, channels: u16, sample_rate: u32) -> Captured {
         Captured {
@@ -276,5 +278,207 @@ mod tests {
         assert_eq!(duration_ms(15), 0, "under a millisecond");
         assert_eq!(duration_ms(16), 1, "one");
         assert_eq!(duration_ms(24_000), 1_500, "a second and a half");
+    }
+
+    /// 48000 Hz as an 80-bit float.
+    const RATE_48K: [u8; 10] = [0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0];
+    const CUT: Duration = Duration::from_millis(60);
+
+    fn chunk(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn form(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = b"AIFF".to_vec();
+        for c in chunks {
+            body.extend_from_slice(c);
+        }
+        chunk(*b"FORM", &body)
+    }
+
+    fn comm(channels: u16, frames: u32, bits: u16, rate: [u8; 10]) -> Vec<u8> {
+        let mut body = channels.to_be_bytes().to_vec();
+        body.extend_from_slice(&frames.to_be_bytes());
+        body.extend_from_slice(&bits.to_be_bytes());
+        body.extend_from_slice(&rate);
+        chunk(*b"COMM", &body)
+    }
+
+    fn ssnd(offset: u32, samples: &[u8]) -> Vec<u8> {
+        let mut body = offset.to_be_bytes().to_vec();
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend(std::iter::repeat_n(0xEE, usize::try_from(offset).unwrap()));
+        body.extend_from_slice(samples);
+        chunk(*b"SSND", &body)
+    }
+
+    fn samples(len: usize) -> Vec<u8> {
+        (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+    }
+
+    /// Stereo 24-bit 48 kHz, as the system's Pop is, `frames` long.
+    fn pop(frames: u32) -> Vec<u8> {
+        let data = samples(usize::try_from(frames).unwrap().saturating_mul(6));
+        form(&[comm(2, frames, 24, RATE_48K), ssnd(0, &data)])
+    }
+
+    #[test]
+    fn a_cut_keeps_exactly_the_leading_frames_with_matching_sizes() {
+        let cut = trim_aiff(&pop(5000), CUT).unwrap();
+        assert_eq!(cut, pop(2880), "60 ms at 48 kHz is 2880 frames");
+        assert_eq!(
+            &cut[4..8],
+            &(u32::try_from(cut.len()).unwrap() - 8).to_be_bytes()
+        );
+        assert_eq!(&cut[22..26], &2880u32.to_be_bytes(), "COMM frame count");
+    }
+
+    #[test]
+    fn a_shorter_sound_keeps_every_frame() {
+        assert_eq!(trim_aiff(&pop(100), CUT), Ok(pop(100)));
+        assert_eq!(trim_aiff(&pop(2880), CUT), Ok(pop(2880)));
+        assert_eq!(trim_aiff(&pop(2881), CUT), Ok(pop(2880)));
+    }
+
+    #[test]
+    fn chunks_come_in_any_order_with_unknown_ones_and_an_offset() {
+        let data = samples(4000);
+        let input = form(&[
+            ssnd(3, &data),
+            chunk(*b"NAME", b"odd"),
+            comm(1, 4000, 8, RATE_48K),
+        ]);
+        let want = form(&[comm(1, 2880, 8, RATE_48K), ssnd(0, &data[..2880])]);
+        assert_eq!(trim_aiff(&input, CUT), Ok(want));
+    }
+
+    #[test]
+    fn an_odd_length_is_padded_and_sample_sizes_round_up_to_bytes() {
+        let data = samples(9);
+        let input = form(&[comm(1, 3, 20, RATE_48K), ssnd(0, &data)]);
+        assert_eq!(trim_aiff(&input, CUT), Ok(input.clone()), "3 bytes a frame");
+        let odd = form(&[comm(1, 3, 8, RATE_48K), ssnd(0, &data[..3])]);
+        let cut = trim_aiff(&odd, CUT).unwrap();
+        assert_eq!(cut, odd);
+        assert_eq!(cut.len() % 2, 0);
+        // The last chunk's pad byte may be missing.
+        let mut unpadded = odd.clone();
+        let _pad = unpadded.pop();
+        let size = u32::try_from(unpadded.len() - 8).unwrap();
+        unpadded[4..8].copy_from_slice(&size.to_be_bytes());
+        assert_eq!(trim_aiff(&unpadded, CUT), Ok(odd));
+    }
+
+    #[test]
+    fn what_is_not_an_aiff_is_refused() {
+        for bytes in [
+            &b""[..],
+            b"FORM",
+            b"RIFF\0\0\0\x04AIFF",
+            b"FORM\0\0\0\x04AIFC",
+        ] {
+            assert_eq!(trim_aiff(bytes, CUT), Err(AiffError::NotAiff), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let whole = pop(100);
+        for len in 12..whole.len() {
+            assert_eq!(
+                trim_aiff(&whole[..len], CUT),
+                Err(AiffError::Truncated),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_and_oversized_chunks_are_errors() {
+        let common = comm(1, 4, 8, RATE_48K);
+        let sound = ssnd(0, &[1, 2, 3, 4]);
+        assert_eq!(
+            trim_aiff(&form(std::slice::from_ref(&sound)), CUT),
+            Err(AiffError::MissingChunk("COMM"))
+        );
+        assert_eq!(
+            trim_aiff(&form(std::slice::from_ref(&common)), CUT),
+            Err(AiffError::MissingChunk("SSND"))
+        );
+        let mut oversized = sound.clone();
+        oversized[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        let cases = [
+            form(&[common.clone(), oversized]),
+            form(&[common.clone(), sound.clone(), b"JUN".to_vec()]),
+            form(&[common.clone(), sound.clone(), b"JUNK\0\0".to_vec()]),
+            form(&[chunk(*b"COMM", &[0; 17]), sound.clone()]),
+            form(&[common.clone(), chunk(*b"SSND", &[0; 3])]),
+            form(&[common.clone(), chunk(*b"SSND", &[0; 7])]),
+            form(&[common.clone(), chunk(*b"SSND", &[0, 0, 0, 9, 0, 0, 0, 0])]),
+            form(&[comm(1, 5, 8, RATE_48K), sound.clone()]),
+            chunk(*b"FORM", b"AIFF")[..8]
+                .iter()
+                .chain(b"AIFF")
+                .copied()
+                .enumerate()
+                .map(|(i, b)| if i == 7 { 2 } else { b })
+                .collect(),
+        ];
+        for (i, bytes) in cases.iter().enumerate() {
+            assert_eq!(trim_aiff(bytes, CUT), Err(AiffError::Truncated), "case {i}");
+        }
+    }
+
+    #[test]
+    fn a_format_with_nothing_to_cut_by_is_unsupported() {
+        let rate = |exponent: u16, mantissa: u64| {
+            let mut out = [0; 10];
+            out[..2].copy_from_slice(&exponent.to_be_bytes());
+            out[2..].copy_from_slice(&mantissa.to_be_bytes());
+            out
+        };
+        for common in [
+            comm(0, 4, 8, RATE_48K),
+            comm(1, 4, 0, RATE_48K),
+            comm(1, 4, 8, rate(0x400E, 0)),
+            comm(1, 4, 8, rate(0x4000 + 63, 1)),
+            comm(1, 4, 8, rate(0xC00E, 0xBB80 << 48)),
+        ] {
+            let input = form(&[common, ssnd(0, &[1, 2, 3, 4])]);
+            assert_eq!(trim_aiff(&input, CUT), Err(AiffError::Unsupported));
+        }
+        // A rate far below 1 Hz holds no frame, and one far above holds all.
+        let none = form(&[comm(1, 4, 8, rate(0, 1)), ssnd(0, &[1, 2, 3, 4])]);
+        let want = form(&[comm(1, 0, 8, rate(0, 1)), ssnd(0, &[])]);
+        assert_eq!(trim_aiff(&none, CUT), Ok(want));
+        let all = form(&[
+            comm(1, 4, 8, rate(16_446, u64::MAX)),
+            ssnd(0, &[1, 2, 3, 4]),
+        ]);
+        assert_eq!(trim_aiff(&all, CUT), Ok(all.clone()));
+    }
+
+    #[test]
+    fn errors_say_what_is_wrong() {
+        for (error, text) in [
+            (AiffError::NotAiff, "not an AIFF file"),
+            (AiffError::Truncated, "the AIFF file is truncated"),
+            (
+                AiffError::MissingChunk("COMM"),
+                "the AIFF file has no COMM chunk",
+            ),
+            (
+                AiffError::Unsupported,
+                "the AIFF file's format is not supported",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 }
