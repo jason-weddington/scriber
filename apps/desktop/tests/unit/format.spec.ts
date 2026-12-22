@@ -476,3 +476,12 @@ test('capturing a shortcut reads the key code, not the character', () => {
   expect(capture({}, '')).toEqual({ kind: 'badKey' });
   expect(capture({ altKey: true }, 'ArrowLeft')).toEqual({ kind: 'badKey' });
 });
+
+test('capturing a shortcut ignores a modifier pressed on its own', () => {
+  for (const name of ['Alt', 'Meta', 'Control', 'Shift']) {
+    for (const code of [`${name}Left`, `${name}Right`]) {
+      const held = { ...press(name, { altKey: name === 'Alt', metaKey: name === 'Meta' }), code };
+      expect(captureShortcut(held), code).toEqual({ kind: 'ignore' });
+    }
+  }
+});

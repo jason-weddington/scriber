@@ -167,9 +167,16 @@
     summaryDropdown?.dismiss();
   }
 
+  /** Ends a shortcut capture with nothing saved. */
+  function disarm(): void {
+    armed = null;
+    refusal = null;
+  }
+
   /** Synchronously closes the native modal without firing the user-dismissal callback. */
   export function closeDialog(): void {
     wasOpen = false;
+    disarm();
     showNotices = false;
     pendingFallbackFocus = false;
     closeDropdowns();
@@ -215,6 +222,7 @@
 
   function handleDialogClose(): void {
     wasOpen = false;
+    disarm();
     showNotices = false;
     pendingFallbackFocus = false;
     closeDropdowns();
@@ -355,9 +363,15 @@
               aria-label={`Toggle dictation shortcut: ${shown}`}
               aria-keyshortcuts={shortcutAria(settings.toggleShortcut)}
               title={shortcutAria(settings.toggleShortcut)}
-              onclick={() => {
+              onclick={(e) => {
+                // WebKit on macOS does not focus a clicked button, and the
+                // keys are read from the focused one.
+                e.currentTarget.focus();
                 armed = 'toggle';
                 refusal = null;
+              }}
+              onblur={() => {
+                if (armed === 'toggle') disarm();
               }}
               onkeydown={(e) => {
                 if (armed !== 'toggle') return;
@@ -366,9 +380,9 @@
                 // the button again.
                 e.preventDefault();
                 const capture = captureShortcut(e);
+                if (capture.kind === 'ignore') return;
                 if (capture.kind === 'cancel') {
-                  armed = null;
-                  refusal = null;
+                  disarm();
                 } else if (capture.kind === 'needsModifier') {
                   refusal = 'A shortcut needs ⌥ or ⌘.';
                 } else if (capture.kind === 'badKey') {
@@ -394,17 +408,23 @@
               aria-label={`Pause shortcut: ${pauseShown}`}
               aria-keyshortcuts={shortcutAria(settings.pauseShortcut) || undefined}
               title={shortcutAria(settings.pauseShortcut) || undefined}
-              onclick={() => {
+              onclick={(e) => {
+                // WebKit on macOS does not focus a clicked button, and the
+                // keys are read from the focused one.
+                e.currentTarget.focus();
                 armed = 'pause';
                 refusal = null;
+              }}
+              onblur={() => {
+                if (armed === 'pause') disarm();
               }}
               onkeydown={(e) => {
                 if (armed !== 'pause') return;
                 e.preventDefault();
                 const capture = captureShortcut(e);
+                if (capture.kind === 'ignore') return;
                 if (capture.kind === 'cancel') {
-                  armed = null;
-                  refusal = null;
+                  disarm();
                 } else if (capture.kind === 'needsModifier') {
                   refusal = 'A shortcut needs ⌥ or ⌘.';
                 } else if (capture.kind === 'badKey') {

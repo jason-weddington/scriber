@@ -1405,6 +1405,90 @@ test('capturing the toggle adopts the pause shortcut the engine answered', async
   await expect(pauseButton(page)).toHaveAttribute('aria-keyshortcuts', 'Alt+Meta+P');
 });
 
+const CAPTURES = [
+  { name: 'toggle', find: shortcutButton, saved: '⌥⌘D', field: 'toggleShortcut' },
+  { name: 'pause', find: pauseButton, saved: '⌥⌘P', field: 'pauseShortcut' },
+] as const;
+
+for (const { name, find, saved: shortcut, field } of CAPTURES) {
+  test(`the ${name} capture reads keys when a click does not focus the button, as in WebKit`, async ({ page }) => {
+    await openSettings(page);
+    const target = find(page);
+    await target.evaluate((el) => {
+      el.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+      });
+    });
+    await target.click();
+    await expect(target).toBeFocused();
+    await page.keyboard.press('Meta+Alt+KeyK');
+    await expect(target).toHaveText('⌥⌘K');
+    await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ [field]: 'Opt+Cmd+K' });
+  });
+
+  test(`modifiers pressed one at a time leave the ${name} capture armed without an alert`, async ({ page }) => {
+    await openSettings(page);
+    const target = find(page);
+    await target.click();
+    for (const modifier of ['Alt', 'Meta', 'Control', 'Shift']) {
+      await page.keyboard.down(modifier);
+      await nextFrame(page);
+      await expect(alert(page)).toHaveCount(0);
+      await expect(target).toHaveText('Press a shortcut…');
+      expect(await saved(page)).toEqual([]);
+    }
+    await page.keyboard.press('KeyK');
+    await expect(target).toHaveText('⌃⌥⇧⌘K');
+    await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ [field]: 'Ctrl+Opt+Shift+Cmd+K' });
+    for (const modifier of ['Shift', 'Control', 'Meta', 'Alt']) await page.keyboard.up(modifier);
+    await expect(alert(page)).toHaveCount(0);
+  });
+
+  test(`the ${name} capture ends when its button loses focus`, async ({ page }) => {
+    await openSettings(page);
+    const target = find(page);
+    await target.click();
+    await page.keyboard.press('d');
+    await expect(alert(page)).toBeVisible();
+    await target.blur();
+    await expect(target).toHaveText(shortcut);
+    await expect(alert(page)).toHaveCount(0);
+    await page.keyboard.press('Meta+Alt+KeyK');
+    expect(await saved(page)).toEqual([]);
+  });
+
+  for (const dismissal of ['the Close button', 'an overlay click']) {
+    test(`closing Settings with ${dismissal} ends the ${name} capture`, async ({ page }) => {
+      await openSettings(page);
+      await find(page).click();
+      await expect(find(page)).toHaveText('Press a shortcut…');
+      if (dismissal === 'the Close button') await modal(page).getByRole('button', { name: 'Close' }).click();
+      else await page.mouse.click(5, await backdropY(page));
+      await expect(modal(page)).toBeHidden();
+      await button(page, 'Settings').click();
+      await expect(find(page)).toHaveText(shortcut);
+      expect(await saved(page)).toEqual([]);
+    });
+  }
+}
+
+test('clicking the other shortcut button moves the capture to it', async ({ page }) => {
+  await openSettings(page);
+  await shortcutButton(page).click();
+  await page.keyboard.press('d');
+  await expect(alert(page)).toBeVisible();
+  await pauseButton(page).click();
+  await expect(pauseButton(page)).toBeFocused();
+  await expect(pauseButton(page)).toHaveText('Press a shortcut…');
+  await expect(shortcutButton(page)).toHaveText('⌥⌘D');
+  await expect(alert(page)).toHaveCount(0);
+  await shortcutButton(page).click();
+  await expect(shortcutButton(page)).toBeFocused();
+  await expect(shortcutButton(page)).toHaveText('Press a shortcut…');
+  await expect(pauseButton(page)).toHaveText('⌥⌘P');
+  expect(await saved(page)).toEqual([]);
+});
+
 // ---- multi-engine speech model cards ---------------------------------------
 
 function speechGroup(page: Page) {

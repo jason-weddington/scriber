@@ -286,7 +286,11 @@ export type Capture =
   | { kind: 'shortcut'; value: string }
   | { kind: 'cancel' }
   | { kind: 'needsModifier' }
-  | { kind: 'badKey' };
+  | { kind: 'badKey' }
+  | { kind: 'ignore' };
+
+/** The codes of the modifier keys, which never make or refuse a shortcut alone. */
+const MODIFIER_CODES = /^(Alt|Meta|Control|Shift)(Left|Right)$/;
 
 /** The key `code` stands for, or null when it cannot be a shortcut's key. */
 function keyFromCode(code: string): string | null {
@@ -300,10 +304,12 @@ function keyFromCode(code: string): string | null {
  * The shortcut a key press captures. It reads `press.code`, never `press.key`,
  * so macOS's Option-chord characters cannot leak in: Escape cancels whatever
  * is held, a letter, F1..F19, Space, Tab or Return is the key (with ⌥ or ⌘
- * held), and anything else is refused.
+ * held), a modifier pressed on its own is ignored, and anything else is
+ * refused.
  */
 export function captureShortcut(press: KeyPress): Capture {
   if (press.code === 'Escape') return { kind: 'cancel' };
+  if (MODIFIER_CODES.test(press.code)) return { kind: 'ignore' };
   const key = keyFromCode(press.code);
   if (key === null) return { kind: 'badKey' };
   if (!press.altKey && !press.metaKey) return { kind: 'needsModifier' };
