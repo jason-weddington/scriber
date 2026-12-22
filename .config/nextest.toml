@@ -2,4 +2,7 @@
 # fakes), so a test still running after two minutes is hung or looping. Kill
 # it rather than let an unattended mutation run grow it without bound.
 [profile.default]
+# Several checks share a build machine; more tests at once than this overloads
+# it and unrelated tests time out.
+test-threads = 4
 slow-timeout = { period = "30s", terminate-after = 4 }

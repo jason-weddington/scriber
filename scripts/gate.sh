@@ -79,7 +79,7 @@ step mac-updates-test scripts/test-mac-updates.sh
 step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 step clippy-app in_app cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step no-allow-updater bash -c 'if hits=$(grep -rnE --include="*.rs" "#!?\\[allow\\(" apps/desktop/scriber-updater); then echo "use #[expect(lint, reason = \"...\")], not #[allow]:"$'\''\n'\''"$hits" >&2; exit 1; fi'
-step tests-updater in_app cargo test -p scriber-updater --locked
+step tests-updater in_app cargo test -p scriber-updater --locked -- --test-threads=4
 # One instrumented build serves every Rust test step below, so the core is
 # compiled once, not once per step.
 step tests cargo llvm-cov nextest --workspace --locked --no-report
@@ -103,7 +103,7 @@ step coverage cargo llvm-cov nextest --workspace --locked \
   --ignore-filename-regex 'crates/scriber-engine/(src/(device\.rs|speech_runtime/native\.rs)|examples/)' \
   --fail-under-lines "$RUST_COVERAGE_FLOOR"
 # nextest does not run doctests; without this they silently never run.
-step doctests cargo test --doc --workspace --locked
+step doctests cargo test --doc --workspace --locked -- --test-threads=4
 
 # Mutation testing runs only in release mode, over the whole core, engine and
 # server production source, with zero survivors required. The copies cargo-mutants
