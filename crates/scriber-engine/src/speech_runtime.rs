@@ -491,20 +491,33 @@ pub(crate) fn qualify_backend(
 /// - Whisper: initial prompt via `RunExtension::Whisper(WhisperRunOptions)`,
 ///   never combining `initial_prompt` with `vocabulary` or `prompt`.
 #[must_use]
-pub(crate) fn run_options_for(model: SpeechModel, hint: &TranscribeHint) -> RunOptions {
-    build_run_options(model, hint, false)
+pub(crate) fn run_options_for(
+    model: SpeechModel,
+    hint: &TranscribeHint,
+    language: &str,
+) -> RunOptions {
+    build_run_options(model, hint, language, false)
 }
 
 /// Like [`run_options_for`], requesting finest available token timestamps on
 /// families that support them (Parakeet) for offline detailed extraction.
 #[must_use]
-pub(crate) fn detailed_run_options_for(model: SpeechModel, hint: &TranscribeHint) -> RunOptions {
-    build_run_options(model, hint, true)
+pub(crate) fn detailed_run_options_for(
+    model: SpeechModel,
+    hint: &TranscribeHint,
+    language: &str,
+) -> RunOptions {
+    build_run_options(model, hint, language, true)
 }
 
-fn build_run_options(model: SpeechModel, hint: &TranscribeHint, detailed: bool) -> RunOptions {
+fn build_run_options(
+    model: SpeechModel,
+    hint: &TranscribeHint,
+    language: &str,
+    detailed: bool,
+) -> RunOptions {
     let base = RunOptions {
-        language: Some("en".to_string()),
+        language: Some(language.to_string()),
         ..RunOptions::default()
     };
     match model {
@@ -801,6 +814,8 @@ struct LoadedEntry {
 /// released via [`Transcriber::unload`] or when dropped.
 pub struct SpeechRuntime {
     loader: Arc<dyn NativeLoader>,
+    /// Spoken language passed to every transcription.
+    language: String,
     target: Mutex<Target>,
     active_model_code: AtomicU8,
     target_gen: AtomicU64,
@@ -853,6 +868,17 @@ impl SpeechRuntime {
         )
     }
 
+    /// Sets the spoken language that is transcribed, as a short language code
+    /// such as `"ja"`. The default is `"en"`.
+    ///
+    /// The code is not checked here: transcribing returns an error when the
+    /// model doesn't support the language.
+    #[must_use]
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.language = language.into();
+        self
+    }
+
     #[must_use]
     fn with_loader(
         loader: Arc<dyn NativeLoader>,
@@ -863,6 +889,7 @@ impl SpeechRuntime {
     ) -> Self {
         Self {
             loader,
+            language: "en".to_string(),
             target: Mutex::new(Target {
                 model,
                 path,
@@ -1008,7 +1035,7 @@ impl SpeechRuntime {
     ) -> Result<Vec<DetailedPhrase>, PortError> {
         let mut guard = lock(&self.slot);
         let entry = self.ensure_loaded(&mut guard)?;
-        let options = detailed_run_options_for(entry.model, hint);
+        let options = detailed_run_options_for(entry.model, hint, &self.language);
         let transcript = entry.session.run(samples, &options)?;
         Ok(map_detailed_phrases(&transcript))
     }
@@ -1046,7 +1073,7 @@ impl Transcriber for SpeechRuntime {
     ) -> Result<Transcription, PortError> {
         let mut guard = lock(&self.slot);
         let entry = self.ensure_loaded(&mut guard)?;
-        let options = run_options_for(entry.model, hint);
+        let options = run_options_for(entry.model, hint, &self.language);
         let transcript = entry.session.run(samples, &options)?;
         Ok(map_transcription(entry.model, &transcript))
     }
@@ -1060,7 +1087,7 @@ impl Transcriber for SpeechRuntime {
         let Some(entry) = guard.as_mut() else {
             return Err(PortError("The speech model is not loaded.".to_string()));
         };
-        let options = run_options_for(entry.model, hint);
+        let options = run_options_for(entry.model, hint, &self.language);
         let transcript = entry.session.run(samples, &options)?;
         Ok(map_transcription(entry.model, &transcript))
     }
@@ -1686,7 +1713,7 @@ mod tests {
         };
 
         // Parakeet: ranked vocabulary only, Segment timestamps (Token for detailed).
-        let parakeet = run_options_for(SpeechModel::ParakeetTdt06bV3, &full_hint);
+        let parakeet = run_options_for(SpeechModel::ParakeetTdt06bV3, &full_hint, "en");
         assert_eq!(parakeet.task, Task::Transcribe, "Parakeet task");
         assert_eq!(
             parakeet.language.as_deref(),
@@ -1705,7 +1732,8 @@ mod tests {
         assert_eq!(parakeet.prompt, None, "Parakeet receives no prompt");
         assert_eq!(parakeet.family, None, "Parakeet receives no family ext");
 
-        let parakeet_detailed = detailed_run_options_for(SpeechModel::ParakeetTdt06bV3, &full_hint);
+        let parakeet_detailed =
+            detailed_run_options_for(SpeechModel::ParakeetTdt06bV3, &full_hint, "en");
         assert_eq!(
             parakeet_detailed.timestamps,
             TimestampKind::Token,
@@ -1713,7 +1741,7 @@ mod tests {
         );
 
         // Qwen: vocabulary + context via RunOptions::prompt, TimestampKind::None.
-        let qwen = run_options_for(SpeechModel::Qwen3Asr17b, &full_hint);
+        let qwen = run_options_for(SpeechModel::Qwen3Asr17b, &full_hint, "en");
         assert_eq!(qwen.task, Task::Transcribe, "Qwen task");
         assert_eq!(qwen.language.as_deref(), Some("en"), "Qwen language");
         assert_eq!(qwen.timestamps, TimestampKind::None, "Qwen is untimed");
@@ -1736,11 +1764,12 @@ mod tests {
                 prompt: None,
                 context: Some(String::new()),
             },
+            "en",
         );
         assert_eq!(qwen_empty.prompt, None, "empty Qwen context maps to None");
 
         // Whisper: initial_prompt via WhisperRunOptions only, never vocabulary/prompt.
-        let whisper = run_options_for(SpeechModel::WhisperLargeV3Turbo, &full_hint);
+        let whisper = run_options_for(SpeechModel::WhisperLargeV3Turbo, &full_hint, "en");
         assert_eq!(whisper.task, Task::Transcribe, "Whisper task");
         assert_eq!(whisper.language.as_deref(), Some("en"), "Whisper language");
         assert_eq!(
@@ -1765,7 +1794,7 @@ mod tests {
             "Whisper maps prompt into WhisperRunOptions::initial_prompt"
         );
         assert_eq!(
-            detailed_run_options_for(SpeechModel::WhisperLargeV3Turbo, &full_hint).timestamps,
+            detailed_run_options_for(SpeechModel::WhisperLargeV3Turbo, &full_hint, "en").timestamps,
             TimestampKind::Segment,
             "Whisper detailed keeps Segment timestamps (Word/Token rejected by Whisper)"
         );
@@ -1778,11 +1807,40 @@ mod tests {
                 prompt: Some(String::new()),
                 context: Some("ignored".to_string()),
             },
+            "en",
         );
         assert_eq!(
             whisper_empty.family, None,
             "empty Whisper prompt emits no WhisperRunOptions extension"
         );
+    }
+
+    #[test]
+    fn run_options_carry_the_language_and_nothing_else_changes_with_it() {
+        let hint = TranscribeHint {
+            terms: vec!["Vortac".to_string()],
+            prompt: Some("Glossary: Vortac.".to_string()),
+            context: Some("Recent conversation.".to_string()),
+        };
+        for model in [
+            SpeechModel::ParakeetTdt06bV3,
+            SpeechModel::Qwen3Asr17b,
+            SpeechModel::WhisperLargeV3Turbo,
+        ] {
+            for options_for in [run_options_for, detailed_run_options_for] {
+                let english = options_for(model, &hint, "en");
+                let japanese = options_for(model, &hint, "ja");
+                assert_eq!(japanese.language.as_deref(), Some("ja"), "{model:?}");
+                assert_eq!(
+                    japanese,
+                    RunOptions {
+                        language: Some("ja".to_string()),
+                        ..english
+                    },
+                    "{model:?}: only the language differs"
+                );
+            }
+        }
     }
 
     fn sample_transcript() -> Transcript {
@@ -2104,6 +2162,7 @@ mod tests {
     struct FakeSession {
         backend: String,
         transcript: Transcript,
+        run_error: Option<String>,
         last_options: Arc<Mutex<Option<RunOptions>>>,
         drops: Arc<AtomicUsize>,
     }
@@ -2117,7 +2176,10 @@ mod tests {
     impl LoadedSession for FakeSession {
         fn run(&mut self, _samples: &[f32], options: &RunOptions) -> Result<Transcript, PortError> {
             *lock(&self.last_options) = Some(options.clone());
-            Ok(self.transcript.clone())
+            match &self.run_error {
+                Some(message) => Err(PortError(message.clone())),
+                None => Ok(self.transcript.clone()),
+            }
         }
 
         fn backend(&self) -> &str {
@@ -2130,6 +2192,7 @@ mod tests {
         drops: Arc<AtomicUsize>,
         last_options: Arc<Mutex<Option<RunOptions>>>,
         transcript: Transcript,
+        run_error: Option<String>,
     }
 
     impl FakeLoader {
@@ -2139,6 +2202,7 @@ mod tests {
                 drops: Arc::new(AtomicUsize::new(0)),
                 last_options: Arc::new(Mutex::new(None)),
                 transcript,
+                run_error: None,
             }
         }
     }
@@ -2153,6 +2217,7 @@ mod tests {
             Ok(Box::new(FakeSession {
                 backend: "metal".to_string(),
                 transcript: self.transcript.clone(),
+                run_error: self.run_error.clone(),
                 last_options: Arc::clone(&self.last_options),
                 drops: Arc::clone(&self.drops),
             }))
@@ -2348,5 +2413,57 @@ mod tests {
         rt.warm().unwrap();
         assert!(rt.unload(), "explicit unload returns true when loaded");
         assert!(!rt.is_loaded(), "cold after unload");
+    }
+
+    fn assert_every_method_sends(language: &str, configure: fn(SpeechRuntime) -> SpeechRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let (loader, rt, path_a, _path_b) = fake_catalog_runtime(&dir);
+        let rt = configure(rt);
+        let _verified = rt.mark_catalog_verified(SpeechModel::ParakeetTdt06bV3, &path_a);
+        rt.warm().unwrap();
+        let hint = TranscribeHint::default();
+        let sent = || {
+            lock(&loader.last_options)
+                .take()
+                .and_then(|options| options.language)
+        };
+        let expected = Some(language.to_string());
+
+        let _lazy = rt.transcribe(&[0.0; 160], &hint).unwrap();
+        assert_eq!(sent(), expected, "transcribe");
+        let _loaded = rt.transcribe_loaded(&[0.0; 160], &hint).unwrap();
+        assert_eq!(sent(), expected, "transcribe_loaded");
+        let _phrases = rt.transcribe_detailed(&[0.0; 160], &hint).unwrap();
+        assert_eq!(sent(), expected, "transcribe_detailed");
+    }
+
+    #[test]
+    fn every_transcribe_method_sends_english_by_default() {
+        assert_every_method_sends("en", |rt| rt);
+    }
+
+    #[test]
+    fn every_transcribe_method_sends_the_language_set_with_with_language() {
+        assert_every_method_sends("ja", |rt| rt.with_language("ja"));
+    }
+
+    #[test]
+    fn transcribe_returns_the_session_error_for_an_unsupported_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut loader = FakeLoader::new(sample_transcript());
+        loader.run_error = Some("unsupported language (status 10)".to_string());
+        let rt = SpeechRuntime::with_catalog_loader(
+            Arc::new(loader),
+            SpeechModel::ParakeetTdt06bV3,
+            dir.path().join("a.gguf"),
+            true,
+            None,
+        )
+        .with_language("ja");
+
+        assert_eq!(
+            rt.transcribe(&[0.0; 160], &TranscribeHint::default()),
+            Err(PortError("unsupported language (status 10)".to_string()))
+        );
     }
 }
