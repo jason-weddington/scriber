@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Scriber Settings: turn off the copied notification</title><style>
+html[data-vortac-theme="light"]{--bg:#f4f4f2;--surface:#fbfbfa;--text:#1d1d1b;--muted:#5d5d58;--line:#d9d9d4}
+html[data-vortac-theme="dark"]{--bg:#0b0c0e;--surface:#141518;--text:#e6e6e3;--muted:#9a9a95;--line:#2a2b2f}
+@media (prefers-color-scheme: dark){html:not([data-vortac-theme]){--bg:#0b0c0e;--surface:#141518;--text:#e6e6e3;--muted:#9a9a95;--line:#2a2b2f} html:not([data-vortac-theme]) img.light{display:none}}
+@media (prefers-color-scheme: light){html:not([data-vortac-theme]){--bg:#f4f4f2;--surface:#fbfbfa;--text:#1d1d1b;--muted:#5d5d58;--line:#d9d9d4} html:not([data-vortac-theme]) img.dark{display:none}}
+html[data-vortac-theme="light"] img.dark,html[data-vortac-theme="dark"] img.light{display:none}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Instrument Sans",system-ui,sans-serif}
+main{max-width:1700px;margin:0 auto;padding:24px} h1{font-size:20px;margin:0 0 6px} .lede{color:var(--muted);max-width:1000px}
+section{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:14px 16px;margin:0 0 16px}
+h2{font-size:16px;margin:0 0 4px} p.copy{margin:0 0 10px;max-width:1100px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:0 0 12px;align-items:start}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:0 0 12px;align-items:start} .trio.phone{grid-template-columns:repeat(3,minmax(0,393px))} .pair.phone{grid-template-columns:420px 420px} .pair.mixed{grid-template-columns:minmax(0,1fr) 420px}
+@media (max-width:900px){.trio,.trio.phone{grid-template-columns:1fr!important}.pair,.pair.phone,.pair.mixed{grid-template-columns:1fr}}
+figure{margin:0} figcaption{font-size:12px;color:var(--muted);margin:0 0 4px} img{max-width:100%;border:1px solid var(--line)}
+.notes li{margin:0 0 6px;max-width:1100px}
+</style></head><body><main><h1>Scriber Settings: turn off the copied notification</h1><p class="lede">The real Scriber app with sample data, on wide and narrow windows.</p><section><h2>1. A switch in Recording</h2><p class="copy">“Show a notification when the transcript is copied” sits just under the sound switch. It’s on by default.</p><div class="pair"><figure><figcaption>Today</figcaption><img class="light" alt="" src="today-wide-light.png"><img class="dark" alt="" src="today-wide-dark.png"></figure><figure><figcaption>Proposed: on</figcaption><img class="light" alt="" src="on-wide-light.png"><img class="dark" alt="" src="on-wide-dark.png"></figure></div><div class="pair"><figure><figcaption>Proposed: off</figcaption><img class="light" alt="" src="off-wide-light.png"><img class="dark" alt="" src="off-wide-dark.png"></figure></div></section><section><h2>2. Narrow window</h2><p class="copy"></p><div class="pair"><figure><figcaption>Today</figcaption><img class="light" alt="" src="today-narrow-light.png"><img class="dark" alt="" src="today-narrow-dark.png"></figure><figure><figcaption>Proposed: on</figcaption><img class="light" alt="" src="on-narrow-light.png"><img class="dark" alt="" src="on-narrow-dark.png"></figure></div><div class="pair"><figure><figcaption>Proposed: off</figcaption><img class="light" alt="" src="off-narrow-light.png"><img class="dark" alt="" src="off-narrow-dark.png"></figure></div></section><section class="notes"><h2>Notes</h2><ul>
+<li><b>String.</b> “Show a notification when the transcript is copied”. It’s the only new text.</li>
+<li><b>Off.</b> The “Copied to the clipboard.” notification no longer slides in. The transcript is still copied, and the sound follows its own switch.</li>
+<li><b>Problems still show.</b> With the switch off you still get “No speech was heard…”, a failed copy, and a copy that came with a problem, such as “Copied to the clipboard. Could not archive the recording.” The label names only the copied notification, so the row has no description.</li>
+<li><b>When it applies.</b> From the next dictation. No restart.</li>
+<li><b>If saving fails.</b> The reason shows in the existing status row, as for the sound switch.</li>
+<li><b>Layout.</b> One line at both sizes. Turning it on or off moves nothing.</li>
+<li><b>Unchanged.</b> Everything else in Settings, and the web version, which doesn’t get the switch.</li>
+<li><b>This page</b> shows the scheme your Vortac theme is in.</li></ul></section></main></body></html>
