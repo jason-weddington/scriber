@@ -293,6 +293,16 @@ function assertAutoPasteWiring(src: string): void {
   expect(code.match(/CGEvent::post_to_pid\(/g)).toHaveLength(2);
 }
 
+function assertCopyNotificationWiring(src: string): void {
+  const code = stripRustComments(src);
+  const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
+  expect(body('run')).toContain('copy_notification: AtomicBool::new(settings.copy_notification)');
+  expect(body('settings_set')).toContain('shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst)');
+  expect(body('refresh')).toMatch(
+    /let wanted = menubar::notice\(previous, snapshot, shown\.copy_notification\.load\(Ordering::SeqCst\)\);\s*let Some\(notice\) = wanted\.or_else\(\|\| menubar::notice\(previous, snapshot, true\)\) else \{ return; \};[\s\S]*if wanted\.is_none\(\) \{\s*\("off", None\)\s*\} else if visible \{\s*\("skipped", None\)[\s\S]*Log::Notify \{[^}]*outcome/,
+  );
+}
+
 function assertStartSoundWiring(src: string): void {
   const code = stripRustComments(src);
   const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
@@ -437,7 +447,7 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     assertAutoPasteWiring(src);
     assertStartSoundWiring(src);
     const log = 'engine.log_menubar(&menubar::paste_log(previous, auto_paste, reason, posted));';
-    const notice = 'let Some(notice) = menubar::notice(previous, snapshot) else { return; };';
+    const notice = 'let Some(notice) = wanted.or_else(|| menubar::notice(previous, snapshot, true)) else { return; };';
     for (const mutated of [
       src.replace('?Privacy_Accessibility', '?Privacy_Microphone'),
       src.replace('if reason == menubar::PasteReason::Post { post_paste()', 'if true { post_paste()'),
@@ -448,6 +458,21 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     ]) {
       expect(() => {
         assertAutoPasteWiring(mutated);
+      }).toThrow();
+    }
+  });
+
+  test('the copied-notification setting is cached and a suppressed notification is logged as off', () => {
+    assertCopyNotificationWiring(src);
+    for (const mutated of [
+      src.replace('shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst); ', ''),
+      src.replace('AtomicBool::new(settings.copy_notification)', 'AtomicBool::new(true)'),
+      src.replace('shown.copy_notification.load(Ordering::SeqCst)', 'true'),
+      src.replace('("off", None)', '("skipped", None)'),
+    ]) {
+      expect(mutated).not.toEqual(src);
+      expect(() => {
+        assertCopyNotificationWiring(mutated);
       }).toThrow();
     }
   });

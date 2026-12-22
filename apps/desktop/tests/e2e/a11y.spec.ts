@@ -251,7 +251,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(4);
+      await expect(page.getByRole('switch')).toHaveCount(5);
+      await expect(page.getByRole('switch', { name: 'Show a notification when the transcript is copied' })).toBeVisible();
       await expect(page.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' })).toBeVisible();
       await expect(page.locator('#settings .settings-cols')).toHaveCSS('display', 'grid');
       await expect(page.getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).toBeVisible();
@@ -419,7 +420,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await open(page);
       await press(page, 'New', 'Record');
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await expect(page.getByRole('switch')).toHaveCount(4);
+      await expect(page.getByRole('switch')).toHaveCount(5);
+      await expect(page.getByRole('switch', { name: 'Show a notification when the transcript is copied' })).toBeVisible();
       await expectNoViolations(page);
     });
 
@@ -469,6 +471,20 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await visitUpdateState(page, row);
         await expectNoViolations(page);
       });
+    }
+  });
+}
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  test(`the copied-notification switch toggled off and on has no violations (${colorScheme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await open(page);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const control = page.getByRole('switch', { name: 'Show a notification when the transcript is copied' });
+    for (const on of [false, true]) {
+      await control.click();
+      await expect(control).toBeChecked({ checked: on });
+      await expectNoViolations(page);
     }
   });
 }

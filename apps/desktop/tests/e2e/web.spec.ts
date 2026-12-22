@@ -3128,6 +3128,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     toggleShortcut: 'Opt+Cmd+K',
     pauseShortcut: 'Opt+Cmd+J',
     copySound: false,
+    copyNotification: true,
     speechModel: 'parakeet-tdt-0.6b-v3',
     autoCheckUpdates: true,
     autoPaste: false,
@@ -3179,6 +3180,7 @@ test('Web Settings hides Mac-only controls, preserves shared settings + hidden f
     await expect(dialog.getByRole('group', { name: 'Toggle dictation shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('group', { name: 'Pause shortcut' })).toHaveCount(0);
     await expect(dialog.getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' })).toHaveCount(0);
+    await expect(dialog.getByRole('switch', { name: 'Show a notification when the transcript is copied' })).toHaveCount(0);
     await expect(dialog.getByRole('switch')).toHaveCount(2);
 
     const splitButton = dialog.getByRole('button', { name: 'Split into parts at a pause' });
@@ -3877,6 +3879,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     toggleShortcut: 'Opt+Cmd+A',
     pauseShortcut: 'Opt+Cmd+B',
     copySound: true,
+    copyNotification: true,
     speechModel: 'parakeet-tdt-0.6b-v3',
     autoCheckUpdates: false,
     autoPaste: false,
@@ -3897,6 +3900,7 @@ test('changing normalized origin clears prior server data, blocks stale completi
     toggleShortcut: 'Opt+Cmd+X',
     pauseShortcut: 'Opt+Cmd+Y',
     copySound: false,
+    copyNotification: true,
     speechModel: 'qwen3-asr-1.7b',
     autoCheckUpdates: true,
     autoPaste: false,

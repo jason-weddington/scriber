@@ -72,6 +72,7 @@
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
     oncopysound: (on: boolean) => void;
+    oncopynotification: (on: boolean) => void;
     committedToggleShortcut: string;
     pasteAccessNeeded: boolean;
     onautopaste: (on: boolean) => void;
@@ -119,6 +120,7 @@
     onshortcut,
     onpauseshortcut,
     oncopysound,
+    oncopynotification,
     committedToggleShortcut,
     pasteAccessNeeded,
     onautopaste,
@@ -474,6 +476,17 @@
             }}
           />
           Play a sound when recording starts and when the transcript is copied
+        </label>
+        <label class="switch">
+          <input
+            type="checkbox"
+            role="switch"
+            checked={settings.copyNotification}
+            onchange={(e) => {
+              oncopynotification(e.currentTarget.checked);
+            }}
+          />
+          Show a notification when the transcript is copied
         </label>
       {/if}
       <h3 class="section">Local AI</h3>

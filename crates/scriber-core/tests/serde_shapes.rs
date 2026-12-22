@@ -208,6 +208,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: "parakeet-tdt-0.6b-v3".to_string(),
                 auto_check_updates: false,
                 auto_paste: true,
@@ -231,6 +232,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
                 auto_paste: false,
@@ -252,6 +254,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
             auto_check_updates: true,
             auto_paste: false,
@@ -259,7 +262,7 @@ mod tests {
         assert!(
             serde_json::to_string(&settings)
                 .unwrap()
-                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"speechModel":"parakeet-tdt-0.6b-v3","autoCheckUpdates":true,"autoPaste":false}"#),
+                .ends_with(r#""keepSegments":true,"learnedVocabulary":"/data/learned.txt","modelFolder":"/data/models","toggleShortcut":"Opt+Cmd+D","pauseShortcut":"Opt+Cmd+P","copySound":true,"copyNotification":true,"speechModel":"parakeet-tdt-0.6b-v3","autoCheckUpdates":true,"autoPaste":false}"#),
             "camelCase, last key"
         );
     }

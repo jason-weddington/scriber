@@ -224,6 +224,8 @@ pub struct Settings {
     pub pause_shortcut: String,
     /// Whether the menu bar plays the system's soft sound once the finished transcript lands on the clipboard; on by default. Read leniently from disk and read by [`crate::menubar::sound`]; the shell caches it.
     pub copy_sound: bool,
+    /// Whether the menu bar app notifies that the transcript was copied; on by default. Read by [`crate::menubar::notice`]; the shell caches it. Notices that report a problem are shown whatever it says.
+    pub copy_notification: bool,
     /// The user's saved speech model preference, as an exact catalog ID, or
     /// `""` for Automatic. Missing on bridge input defaults to `""` while
     /// unrelated unknown fields are still refused.

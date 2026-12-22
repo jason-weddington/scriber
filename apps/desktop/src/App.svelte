@@ -116,6 +116,7 @@
     toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
     pauseShortcut: DEFAULT_PAUSE_SHORTCUT,
     copySound: true,
+    copyNotification: true,
     speechModel: '',
     autoCheckUpdates: false,
     autoPaste: false,
@@ -652,6 +653,10 @@
 
   function setCopySound(on: boolean): void {
     enqueueSettingsWrite({ copySound: on });
+  }
+
+  function setCopyNotification(on: boolean): void {
+    enqueueSettingsWrite({ copyNotification: on });
   }
 
   function setSilenceSplit(ms: number): void {
@@ -1767,6 +1772,7 @@
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
     oncopysound={setCopySound}
+    oncopynotification={setCopyNotification}
     committedToggleShortcut={acceptedSettings.toggleShortcut}
     pasteAccessNeeded={pasteAccess === false}
     onautopaste={setAutoPaste}

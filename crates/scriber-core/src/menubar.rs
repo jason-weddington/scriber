@@ -14,6 +14,7 @@
 //! [`DEFAULT_PAUSE_SHORTCUT`] is ⌥⌘P.
 
 use crate::audio::trim_aiff;
+use crate::dictation::COPIED;
 use crate::model::{Action, Phase, Snapshot};
 use crate::ports::Files;
 use crate::store;
@@ -325,11 +326,14 @@ pub fn sound_outcome(
 /// The sentence to notify when the session has just finished: the snapshot's
 /// own `notice`, and only on the transition into `finished` from another
 /// phase, so the later finished snapshots the encode and summary jobs report
-/// notify nothing.
+/// notify nothing. With `copy_notification` off, a notice that is exactly
+/// [`COPIED`] is nothing too; one that goes on to report a problem still shows.
 #[must_use]
-pub fn notice(previous: Phase, now: &Snapshot) -> Option<&str> {
+pub fn notice(previous: Phase, now: &Snapshot, copy_notification: bool) -> Option<&str> {
     if now.phase == Phase::Finished && previous != Phase::Finished {
-        now.notice.as_deref()
+        now.notice
+            .as_deref()
+            .filter(|&notice| copy_notification || notice != COPIED)
     } else {
         None
     }
@@ -660,7 +664,8 @@ pub enum Log<'a> {
         visible: bool,
         /// The sentence that was (or would have been) shown.
         notice: Option<&'a str>,
-        /// `"shown"`, `"skipped"` or `"failed"`.
+        /// `"shown"`, `"skipped"` (the window was visible), `"off"` (the
+        /// `copy_notification` setting suppressed it) or `"failed"`.
         outcome: &'a str,
         /// The plugin's error text, when the send failed.
         error: Option<&'a str>,

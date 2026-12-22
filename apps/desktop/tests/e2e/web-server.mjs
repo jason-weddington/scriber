@@ -259,6 +259,7 @@ export function makeDefaultSettings() {
     toggleShortcut: 'Opt+Cmd+D',
     pauseShortcut: 'Opt+Cmd+P',
     copySound: true,
+    copyNotification: true,
     speechModel: '',
     autoCheckUpdates: false,
     autoPaste: false,

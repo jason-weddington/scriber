@@ -62,7 +62,7 @@ mod commands {
     pub(crate) async fn settings_set(app: AppHandle, engine: State<'_, Engine>, settings: Settings) -> Result<Settings, String> {
         let saved = engine.set_settings(settings).map_err(|e| e.to_string())?;
         let (outcome, error) = match app.try_state::<Shown>() {
-            Some(shown) => { shown.copy_sound.store(saved.copy_sound, Ordering::SeqCst); shown.auto_paste.store(saved.auto_paste, Ordering::SeqCst); ("cached", None) }
+            Some(shown) => { shown.copy_sound.store(saved.copy_sound, Ordering::SeqCst); shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst); shown.auto_paste.store(saved.auto_paste, Ordering::SeqCst); ("cached", None) }
             None => ("failed", Some("no cached setting")),
         };
         engine.log_menubar(&menubar::Log::Sound { trigger: "settings", phase: &engine.state().phase.to_string(), previous: None, copy_sound: saved.copy_sound, reason: "cached", outcome, error });
@@ -103,7 +103,7 @@ mod commands {
 
 /// The window's visibility (for the notification rule), the phase the tray last showed, the frames the pulse drew in this episode and the cached preferences and pending paste state.
 #[rustfmt::skip]
-struct Shown { visible: AtomicBool, tray: Mutex<(Phase, menubar::PasteState)>, pulse_frames: AtomicU64, copy_sound: AtomicBool, auto_paste: AtomicBool }
+struct Shown { visible: AtomicBool, tray: Mutex<(Phase, menubar::PasteState)>, pulse_frames: AtomicU64, copy_sound: AtomicBool, copy_notification: AtomicBool, auto_paste: AtomicBool }
 
 fn tray_image(icon: menubar::Icon) -> Option<Image<'static>> {
     let bytes = match icon {
@@ -321,9 +321,12 @@ fn refresh(app: &AppHandle, snapshot: &Snapshot, finish: Option<menubar::ToggleF
             engine.log_menubar(&menubar::Log::Sound { trigger, phase: &snapshot.phase.to_string(), previous: Some(&previous.to_string()), copy_sound: on, reason: decision.reason(), outcome: "skipped", error: None });
         }
     }
-    let Some(notice) = menubar::notice(previous, snapshot) else { return; };
+    let wanted = menubar::notice(previous, snapshot, shown.copy_notification.load(Ordering::SeqCst));
+    let Some(notice) = wanted.or_else(|| menubar::notice(previous, snapshot, true)) else { return; };
     let visible = shown.visible.load(Ordering::SeqCst);
-    let (outcome, error) = if visible {
+    let (outcome, error) = if wanted.is_none() {
+        ("off", None)
+    } else if visible {
         ("skipped", None)
     } else {
         match app.notification().builder().title("Scriber").body(notice).show() {
@@ -462,7 +465,7 @@ pub fn run() -> Result<(), tauri::Error> {
             let phase = engine.state().phase;
             let _first = app.manage(engine.clone());
             let settings = engine.settings();
-            let _shown = app.manage(Shown { visible: AtomicBool::new(true), tray: Mutex::new((phase, menubar::PasteState::default())), pulse_frames: AtomicU64::new(0), copy_sound: AtomicBool::new(settings.copy_sound), auto_paste: AtomicBool::new(settings.auto_paste) });
+            let _shown = app.manage(Shown { visible: AtomicBool::new(true), tray: Mutex::new((phase, menubar::PasteState::default())), pulse_frames: AtomicU64::new(0), copy_sound: AtomicBool::new(settings.copy_sound), copy_notification: AtomicBool::new(settings.copy_notification), auto_paste: AtomicBool::new(settings.auto_paste) });
             let emit_app = app.handle().clone();
             let quit_app = app.handle().clone();
             let updater = Updater::start(

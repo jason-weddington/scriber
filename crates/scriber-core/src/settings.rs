@@ -4,13 +4,14 @@
 //! `library_open`, `vocabulary`, `cleanup`, `summary_model`,
 //! `cleanup_model`, `library_width`, `input_device`, `silence_split_ms`,
 //! `keep_segments`, `learned_vocabulary`, `model_folder`, `toggle_shortcut`,
-//! `pause_shortcut`, `copy_sound`, `speech_model` `auto_check_updates` and `auto_paste`. Reading is lenient: a missing, unreadable or invalid file
+//! `pause_shortcut`, `copy_sound`, `copy_notification`, `speech_model` `auto_check_updates` and `auto_paste`. Reading is lenient: a missing, unreadable or invalid file
 //! means the defaults (`summaries` and `library_open` true, `vocabulary`
 //! empty, `cleanup` false, both models `""` (unset unless an embedder sets an
 //! explicit fallback), `library_width` 220, `input_device` `""`, meaning the Mac's default
 //! input device, `silence_split_ms` 0, meaning no split, `keep_segments` false,
 //! `learned_vocabulary` empty, meaning `learned.txt` in the data folder,
-//! `model_folder` empty, meaning `models` in the data folder, `copy_sound` true,
+//! `model_folder` empty, meaning `models` in the data folder, `copy_sound` and
+//! `copy_notification` true,
 //! `speech_model` `""`, meaning Automatic, `auto_check_updates` and `auto_paste` false),
 //! and each key is taken on its own, so a missing key or one of another type
 //! takes its default and unknown keys are ignored. `vocabulary` is kept only
@@ -75,6 +76,7 @@ struct Disk {
     toggle_shortcut: String,
     pause_shortcut: String,
     copy_sound: bool,
+    copy_notification: bool,
     speech_model: String,
     auto_check_updates: bool,
     auto_paste: bool,
@@ -197,6 +199,7 @@ pub fn load_with_speech_model(files: &dyn Files) -> (Settings, SpeechModelInput)
             toggle_shortcut,
             pause_shortcut,
             copy_sound: flag("copy_sound", true),
+            copy_notification: flag("copy_notification", true),
             speech_model,
             auto_check_updates: flag("auto_check_updates", false),
             auto_paste: flag("auto_paste", false),
@@ -233,6 +236,7 @@ pub fn save(files: &dyn Files, s: &Settings) -> Result<(), PortError> {
         toggle_shortcut: s.toggle_shortcut.clone(),
         pause_shortcut: s.pause_shortcut.clone(),
         copy_sound: s.copy_sound,
+        copy_notification: s.copy_notification,
         speech_model: s.speech_model.clone(),
         auto_check_updates: s.auto_check_updates,
         auto_paste: s.auto_paste,

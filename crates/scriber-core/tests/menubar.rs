@@ -745,28 +745,56 @@ mod tests {
     #[test]
     fn the_notice_is_the_transition_into_finished() {
         assert_eq!(
-            notice(Phase::Recording, &finished(Some(COPIED), 1)),
+            notice(Phase::Recording, &finished(Some(COPIED), 1), true),
             Some(COPIED),
             "recording to finished"
         );
         assert_eq!(
-            notice(Phase::Paused, &finished(Some(COPIED), 2)),
+            notice(Phase::Paused, &finished(Some(COPIED), 2), true),
             Some(COPIED),
             "paused to finished"
         );
         assert_eq!(
-            notice(Phase::Finished, &finished(Some(COPIED), 3)),
+            notice(Phase::Finished, &finished(Some(COPIED), 3), true),
             None,
             "a later encode or summary job's snapshot"
         );
         let mut failed = finished(Some(COPIED), 4);
         failed.phase = Phase::Failed;
-        assert_eq!(notice(Phase::Recording, &failed), None, "failed");
+        assert_eq!(notice(Phase::Recording, &failed, true), None, "failed");
         assert_eq!(
-            notice(Phase::Recording, &finished(None, 5)),
+            notice(Phase::Recording, &finished(None, 5), true),
             None,
             "no notice"
         );
+    }
+
+    #[test]
+    fn copy_notification_off_drops_only_the_exact_copied_notice() {
+        let suffixed = format!("{COPIED} Could not archive the recording.");
+        assert_eq!(
+            notice(Phase::Recording, &finished(Some(COPIED), 1), false),
+            None,
+            "exactly copied"
+        );
+        for kept in [
+            suffixed.as_str(),
+            NOTHING_HEARD,
+            "Could not copy to the clipboard.",
+        ] {
+            for on in [false, true] {
+                assert_eq!(
+                    notice(Phase::Recording, &finished(Some(kept), 2), on),
+                    Some(kept),
+                    "{kept}, {on}"
+                );
+                assert_eq!(
+                    notice(Phase::Finished, &finished(Some(kept), 3), on),
+                    None,
+                    "{kept}, {on}: not a transition"
+                );
+            }
+        }
     }
 
     #[test]
@@ -816,6 +844,13 @@ mod tests {
                 visible: false,
                 notice: Some(COPIED),
                 outcome: "shown",
+                error: None,
+            },
+            Log::Notify {
+                phase: "finished",
+                visible: false,
+                notice: Some(COPIED),
+                outcome: "off",
                 error: None,
             },
             Log::Sound {
@@ -869,6 +904,7 @@ mod tests {
             r#"{"event":"shortcut","chord":"toggle","trigger":"launch","accelerator":"Alt+Super+KeyD","outcome":"registered","error":null}"#,
             r#"{"event":"shortcut","chord":"pause","trigger":"launch","accelerator":"","outcome":"skipped","error":null}"#,
             r#"{"event":"notify","phase":"finished","visible":false,"notice":"Copied to the clipboard.","outcome":"shown","error":null}"#,
+            r#"{"event":"notify","phase":"finished","visible":false,"notice":"Copied to the clipboard.","outcome":"off","error":null}"#,
             r#"{"event":"sound","trigger":"finish","phase":"finished","previous":"recording","copy_sound":true,"reason":"play","outcome":"played","error":null}"#,
             r#"{"event":"sound","trigger":"start","phase":"recording","previous":"idle","copy_sound":true,"reason":"start","outcome":"played","error":null}"#,
             r#"{"event":"sound","trigger":"settings","phase":"idle","previous":null,"copy_sound":false,"reason":"cached","outcome":"cached","error":null}"#,

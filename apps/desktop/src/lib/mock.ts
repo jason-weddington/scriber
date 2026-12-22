@@ -39,6 +39,7 @@
 //   ?silenceSplitMs=<n>   the silence split starts as n ms in the settings (else 0, off)
 //   ?keepSegments=1       the hidden keep_segments setting starts true (else false)
 //   ?copySound=off        the menu bar's copy sound starts off (else it is on)
+//   ?copyNotification=off the menu bar's copied notification starts off (else it is on)
 //   ?autoCheckUpdates=on  automatic Mac update checks start on in the settings (else false)
 //   ?learnedVocabulary=<path>  the learned list starts at that absolute path (else DEFAULT_LEARNED_VOCABULARY)
 //   ?modelFolder=<path>   the model folder starts at that absolute path (else DEFAULT_MODEL_FOLDER)
@@ -916,6 +917,7 @@ export class Mock {
       // Raw; the read rule is applied in resolved(), like the core's load.
       pauseShortcut: (params.get('pauseShortcut') ?? '').replaceAll(' ', '+'),
       copySound: params.get('copySound') !== 'off',
+      copyNotification: params.get('copyNotification') !== 'off',
       speechModel: initialSpeechModel ?? '',
       autoCheckUpdates: params.get('autoCheckUpdates') === 'on',
       autoPaste: params.get('autoPaste') === 'on',

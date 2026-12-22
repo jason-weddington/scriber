@@ -2273,6 +2273,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,
@@ -2286,7 +2287,7 @@ mod tests {
         assert_eq!(engine.settings(), off, "read back");
         assert_eq!(
             saved(&dir),
-            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            r#"{"summaries":false,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "snake_case on disk, the default glossary as empty"
         );
         let _report = engine.shutdown();
@@ -2314,7 +2315,7 @@ mod tests {
         assert!(!back.summaries, "the other keys are saved");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
+                .ends_with(r#""keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2331,7 +2332,7 @@ mod tests {
         assert!(!engine.settings().keep_segments, "read back");
         assert!(
             saved(&dir)
-                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
+                .ends_with(r#""keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "on disk, before the learned list's default"
         );
     }
@@ -2342,13 +2343,14 @@ mod tests {
         let (engine, _rx) = Fakes::default().open(config(&dir));
         let off = Settings {
             copy_sound: false,
+            copy_notification: true,
             ..engine.settings()
         };
         let _saved = engine.set_settings(off).unwrap();
         assert!(!engine.settings().copy_sound, "read back");
         assert!(
             saved(&dir).ends_with(
-                ",\"copy_sound\":false,\"speech_model\":\"\",\"auto_check_updates\":false,\"auto_paste\":false}"
+                ",\"copy_sound\":false,\"copy_notification\":true,\"speech_model\":\"\",\"auto_check_updates\":false,\"auto_paste\":false}"
             ),
             "stored false: {}",
             saved(&dir)
@@ -2417,6 +2419,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: "parakeet-tdt-0.6b-v3".to_string(),
             auto_check_updates: false,
             auto_paste: false,
@@ -2467,6 +2470,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,
@@ -2497,6 +2501,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,
@@ -2531,6 +2536,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
                 auto_paste: false,
@@ -2553,6 +2559,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
                 auto_paste: false,
@@ -2595,6 +2602,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
                 auto_paste: false,
@@ -3000,6 +3008,7 @@ mod tests {
                 toggle_shortcut: "Opt+Cmd+D".to_string(),
                 pause_shortcut: "Opt+Cmd+P".to_string(),
                 copy_sound: true,
+                copy_notification: true,
                 speech_model: String::new(),
                 auto_check_updates: false,
                 auto_paste: false,
@@ -3134,6 +3143,7 @@ mod tests {
             toggle_shortcut: "Opt+Cmd+D".to_string(),
             pause_shortcut: "Opt+Cmd+P".to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,

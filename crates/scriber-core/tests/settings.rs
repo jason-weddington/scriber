@@ -37,6 +37,7 @@ mod tests {
             toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
             pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,
@@ -130,6 +131,7 @@ mod tests {
             toggle_shortcut: DEFAULT_SHORTCUT.to_string(),
             pause_shortcut: DEFAULT_PAUSE_SHORTCUT.to_string(),
             copy_sound: true,
+            copy_notification: true,
             speech_model: String::new(),
             auto_check_updates: false,
             auto_paste: false,
@@ -155,6 +157,7 @@ mod tests {
                 "toggle_shortcut": "Opt+Cmd+D",
                 "pause_shortcut": "Opt+Cmd+P",
                 "copy_sound": true,
+                "copy_notification": true,
                 "speech_model": "",
                 "auto_check_updates": false,
                 "auto_paste": false
@@ -163,7 +166,7 @@ mod tests {
         );
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":false,"library_open":false,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":false,"library_open":false,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "compact"
         );
         assert!(
@@ -228,7 +231,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"/x/learned.txt","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"/x/learned.txt","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -266,7 +269,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"/x/models","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"/x/models","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -363,7 +366,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert!(
             files.read(SETTINGS).unwrap().ends_with(
-                br#","pause_shortcut":"Opt+Shift+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
+                br#","pause_shortcut":"Opt+Shift+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
             ),
             "the last key"
         );
@@ -380,7 +383,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert!(
             files.read(SETTINGS).unwrap().ends_with(
-                br#"","toggle_shortcut":"Opt+Shift+Cmd+K","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
+                br#"","toggle_shortcut":"Opt+Shift+Cmd+K","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
             ),
             "the last key"
         );
@@ -397,7 +400,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"/x/terms.txt","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"/x/terms.txt","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -435,7 +438,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":true,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":true,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -473,7 +476,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"gemma3:4b","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"gemma3:4b","cleanup_model":"","library_width":220,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -524,7 +527,7 @@ mod tests {
         save(&files, &s).unwrap();
         let bytes = files.read(SETTINGS).unwrap();
         assert!(
-            bytes.ends_with(br#","library_width":300,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
+            bytes.ends_with(br#","library_width":300,"input_device":"","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "{}",
             String::from_utf8_lossy(&bytes)
         );
@@ -567,7 +570,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert_eq!(
             files.read(SETTINGS).unwrap(),
-            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"AirPods Pro","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            br#"{"summaries":true,"library_open":true,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":220,"input_device":"AirPods Pro","silence_split_ms":0,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
             "bytes"
         );
         assert_eq!(load(&files), s, "read back");
@@ -613,7 +616,7 @@ mod tests {
             files
                 .read(SETTINGS)
                 .unwrap()
-                .ends_with(br#","input_device":"","silence_split_ms":2500,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
+                .ends_with(br#","input_device":"","silence_split_ms":2500,"keep_segments":false,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "saved before the learned vocabulary"
         );
         assert_eq!(load(&files), s, "read back");
@@ -649,7 +652,7 @@ mod tests {
         save(&files, &s).unwrap();
         assert!(
             files.read(SETTINGS).unwrap().ends_with(
-                br#","silence_split_ms":0,"keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
+                br#","silence_split_ms":0,"keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#
             ),
             "saved before the learned vocabulary"
         );
@@ -662,6 +665,40 @@ mod tests {
             },
             "no other key is affected"
         );
+    }
+
+    #[test]
+    fn copy_notification_is_on_unless_it_is_the_boolean_false() {
+        assert!(
+            !load(&with(br#"{"copy_notification":false}"#)).copy_notification,
+            "false"
+        );
+        for bytes in [
+            br#"{"copy_notification":true}"#.as_slice(),
+            br#"{"copy_notification":"no"}"#,
+            br#"{"copy_notification":0}"#,
+            br#"{"copy_notification":null}"#,
+            b"{}",
+            b"not json",
+        ] {
+            assert!(load(&with(bytes)).copy_notification, "{bytes:?}");
+        }
+        assert!(load(&FakeFiles::default()).copy_notification, "no file");
+    }
+
+    #[test]
+    fn copy_notification_round_trips_without_touching_copy_sound() {
+        for on in [false, true] {
+            let files = FakeFiles::default();
+            let settings = Settings {
+                copy_notification: on,
+                ..load(&files)
+            };
+            save(&files, &settings).expect("saved");
+            let loaded = load(&files);
+            assert_eq!(loaded.copy_notification, on, "{on}");
+            assert!(loaded.copy_sound, "{on}");
+        }
     }
 
     #[test]
@@ -680,6 +717,7 @@ mod tests {
         let files = FakeFiles::default();
         let off = Settings {
             copy_sound: false,
+            copy_notification: true,
             ..defaults()
         };
         save(&files, &off).unwrap();
@@ -687,7 +725,7 @@ mod tests {
             files
                 .read(SETTINGS)
                 .unwrap()
-                .ends_with(br#","copy_sound":false,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
+                .ends_with(br#","copy_sound":false,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#),
             "before speech_model"
         );
         assert_eq!(load(&files), off, "read back");
@@ -721,7 +759,7 @@ mod tests {
             assert!(
                 files.read(SETTINGS).unwrap().ends_with(
                     format!(
-                        r#","copy_sound":true,"speech_model":"{id}","auto_check_updates":false,"auto_paste":false}}"#
+                        r#","copy_sound":true,"copy_notification":true,"speech_model":"{id}","auto_check_updates":false,"auto_paste":false}}"#
                     )
                     .as_bytes()
                 ),
@@ -878,7 +916,7 @@ mod tests {
             files
                 .read(SETTINGS)
                 .unwrap()
-                .ends_with(br#","copy_sound":true,"speech_model":"","auto_check_updates":true,"auto_paste":false}"#),
+                .ends_with(br#","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":true,"auto_paste":false}"#),
             "saved last in snake_case"
         );
         assert!(

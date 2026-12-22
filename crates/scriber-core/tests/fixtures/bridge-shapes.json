@@ -124,6 +124,7 @@
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
+    "copyNotification": true,
     "speechModel": "parakeet-tdt-0.6b-v3",
     "autoCheckUpdates": false,
     "autoPaste": true
@@ -144,6 +145,7 @@
     "toggleShortcut": "Opt+Cmd+D",
     "pauseShortcut": "Opt+Cmd+P",
     "copySound": true,
+    "copyNotification": true,
     "speechModel": "",
     "autoCheckUpdates": false,
     "autoPaste": false

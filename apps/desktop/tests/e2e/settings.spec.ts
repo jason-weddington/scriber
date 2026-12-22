@@ -112,7 +112,7 @@ test('Browse picks another file and saves it', async ({ page }) => {
   await expect(path(page)).toHaveValue(PICKED_NAME);
   await expect(path(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current file').toEqual([DEFAULT]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: PICKED, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -161,7 +161,7 @@ test('Browse picks another learned vocabulary file and saves it', async ({ page 
   await expect(learnedPath(page)).toHaveValue(PICKED_NAME);
   await expect(learnedPath(page)).toHaveAttribute('title', PICKED);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current learned file').toEqual([DEFAULT_LEARNED]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: PICKED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -209,7 +209,7 @@ test('Browse picks another model folder and saves it', async ({ page }) => {
   await expect(modelPath(page)).toHaveValue('Models');
   await expect(modelPath(page)).toHaveAttribute('title', PICKED_MODEL);
   expect(await page.evaluate(() => [...(window.__mockBridge?.browsed ?? [])]), 'the panel starts at the current folder').toEqual([DEFAULT_MODEL]);
-  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+  await expect.poll(async () => (await saved(page)).at(-1)).toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: PICKED_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -267,7 +267,7 @@ test('post-processing starts off and turning it on saves it', async ({ page }) =
   await expect(cleanupSwitch(page)).toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: true, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -288,7 +288,7 @@ test('the copy sound starts on and turning it off saves it', async ({ page }) =>
   await expect(copySoundSwitch(page)).not.toBeChecked();
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: '', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: false, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 });
 
@@ -301,6 +301,47 @@ test('a copy-sound switch that cannot be saved says why', async ({ page }) => {
 test('?copySound=off starts the copy-sound switch unchecked', async ({ page }) => {
   await openSettings(page, { copySound: 'off' });
   await expect(copySoundSwitch(page)).not.toBeChecked();
+});
+
+function copiedNotificationSwitch(page: Page) {
+  return page.getByRole('switch', { name: 'Show a notification when the transcript is copied', exact: true });
+}
+
+test('the copied-notification switch sits directly after the copy-sound switch', async ({ page }) => {
+  await openSettings(page);
+  const labels = await page.getByRole('dialog', { name: 'Settings' }).locator('label.switch').allInnerTexts();
+  const sound = labels.indexOf('Play a sound when recording starts and when the transcript is copied');
+  expect(sound).toBeGreaterThanOrEqual(0);
+  expect(labels[sound + 1]).toBe('Show a notification when the transcript is copied');
+});
+
+test('the copied notification starts on, and off and on again save at once without moving the rows', async ({ page }) => {
+  await openSettings(page);
+  const row = page.locator('label.switch', { has: copiedNotificationSwitch(page) });
+  const soundRow = page.locator('label.switch', { has: copySoundSwitch(page) });
+  await expect(copiedNotificationSwitch(page)).toBeChecked();
+  for (const on of [false, true]) {
+    await expectNoShift(page, soundRow, () =>
+      expectNoShift(page, row, async () => {
+        await copiedNotificationSwitch(page).click();
+        await expect(copiedNotificationSwitch(page)).toBeChecked({ checked: on });
+        await expect.poll(async () => (await saved(page)).at(-1)).toMatchObject({ copyNotification: on, copySound: true });
+      }),
+    );
+  }
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test('a copied-notification switch that cannot be saved says why', async ({ page }) => {
+  await openSettings(page, { fail: 'settings_set' });
+  await copiedNotificationSwitch(page).click();
+  await expect(alert(page)).toHaveText('Mock failure: settings_set');
+});
+
+test('?copyNotification=off starts the copied-notification switch unchecked', async ({ page }) => {
+  await openSettings(page, { copyNotification: 'off' });
+  await expect(copiedNotificationSwitch(page)).not.toBeChecked();
+  await expect(copySoundSwitch(page)).toBeChecked();
 });
 
 test('an ordinary settings edit preserves an already-true autoCheckUpdates preference', async ({ page }) => {
@@ -326,6 +367,7 @@ test('an ordinary settings edit preserves an already-true autoCheckUpdates prefe
       toggleShortcut: 'Opt+Cmd+D',
       pauseShortcut: 'Opt+Cmd+P',
       copySound: true,
+      copyNotification: true,
       speechModel: '',
       autoCheckUpdates: true,
       autoPaste: false,
@@ -435,12 +477,12 @@ test('choosing a model saves it, persists across reopen, and displays its checkm
   await expect(summaryModel(page).locator('.dropdown-value')).not.toHaveClass(/\bplaceholder\b/);
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: '', libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await chooseDropdownOption(page, cleanupModel(page), 'Post-processing model', SAMPLE_MODEL);
   await expect(cleanupModel(page)).toHaveText(SAMPLE_MODEL);
   await expect
     .poll(async () => (await saved(page)).at(-1))
-    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: SAMPLE_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
+    .toEqual({ summaries: true, libraryOpen: true, vocabulary: DEFAULT, cleanup: false, summaryModel: 'gemma3:4b', cleanupModel: SAMPLE_MODEL, libraryWidth: 220, inputDevice: '', silenceSplitMs: 0, keepSegments: false, learnedVocabulary: DEFAULT_LEARNED, modelFolder: DEFAULT_MODEL, toggleShortcut: 'Opt+Cmd+D', pauseShortcut: 'Opt+Cmd+P', copySound: true, copyNotification: true, speechModel: '', autoCheckUpdates: false, autoPaste: false });
   await expect(alert(page)).toHaveCount(0);
 
   // Close and reopen Settings: saved selections persist with ✓ in each open list.

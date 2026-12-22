@@ -97,6 +97,8 @@ export interface Settings {
   pauseShortcut: string;
   /** Whether the menu bar plays the system's soft Pop once the finished transcript lands on the clipboard. */
   copySound: boolean;
+  /** Whether the "Copied to the clipboard." notification shows; problems always show. On by default. */
+  copyNotification: boolean;
   /** The user's saved speech model preference, as a catalog ID, or '' for Automatic. */
   speechModel: string;
   /** Whether Scriber checks for Mac app updates automatically every 24 hours; opt-in (false by default). */
