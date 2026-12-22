@@ -2,6 +2,30 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.23.0 - 2026-12-22
+#### Features
+- SpeechRuntime::with_language sets the spoken language an embedding app transcribes - (bca04d1) - Jason Weddington
+- Reset to defaults in Settings puts every setting back in one save - (5911c1c) - Jason Weddington
+- A Settings switch turns off the notification shown when a transcript is copied - (ca3b243) - Jason Weddington
+- Play a single pop when recording starts in the menu bar app - (968fdc2) - Jason Weddington
+- Connect menu bar auto-paste to macOS and the approved Recording settings - (f0c322f) - vortac-dispatch
+- Define auto-paste preferences, shortcut finish attribution and the menu bar paste rule - (cc20d81) - vortac-dispatch
+#### Bug Fixes
+- Pressing the current shortcut while changing it sets it instead of starting a recording - (fab6d11) - Jason Weddington
+- The recording-start sound is one pop, not the whole two-pop copy sound - (9327940) - Jason Weddington
+- Changing a shortcut in Settings captures the keys you press on the Mac - (1c67949) - Jason Weddington
+- Keep top bar draggable while Settings modal is open on desktop - (b3fe4be) - vortac-dispatch
+#### Documentation
+- (**mockups**) Reset to defaults in Settings (approved r1) - (405b93a) - Jason Weddington, *Claude Opus 5.6*
+- (**mockups**) a Settings switch for the copied notification (approved r1) - (90363de) - Jason Weddington, *Claude Opus 5.6*
+- start the friction log with the decision that blocked a build - (e187250) - Jason Weddington, *Claude Opus 5.6*
+#### Tests
+- toggle_hook_runs_once_before_the_accepted_done_state passes every time - (bb343cf) - Jason Weddington
+#### Miscellaneous Chores
+- Scriber's Rust checks run at most 4 tests at once - (acdbc08) - Jason Weddington
+
+- - -
+
 ## v0.22.0 - 2026-12-16
 #### Features
 - Add persistent streaming VadRuntime and verify_artifact APIs to scriber-engine - (a58e297) - vortac-dispatch
