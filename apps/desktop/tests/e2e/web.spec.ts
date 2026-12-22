@@ -5590,6 +5590,7 @@ test('Web Recording settings omit auto-paste even when the saved preference is o
     distDir: testDistDir,
     initialSettings: { ...makeDefaultSettings(), autoPaste: true },
   });
+  await attachWebTestHook(page);
   try {
     await openWeb(page, server.url);
     await button(page, 'Settings').click();
@@ -5599,6 +5600,13 @@ test('Web Recording settings omit auto-paste even when the saved preference is o
     await expect(dialog.getByRole('button', { name: 'Open Accessibility…' })).toHaveCount(0);
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     expect(server.log.some((entry) => entry.kind === 'rpc' && entry.call.startsWith('accessibility_'))).toBe(false);
+    // The web build has no shortcut buttons, and the bridge itself sends nothing.
+    await page.evaluate(async () => {
+      const bridge = window.__scriberWebTest?.bridge as { shortcutsCapture: (active: boolean) => Promise<void> };
+      await bridge.shortcutsCapture(true);
+      await bridge.shortcutsCapture(false);
+    });
+    expect(server.log.some((entry) => entry.kind === 'rpc' && entry.call.startsWith('shortcuts_'))).toBe(false);
   } finally {
     await server.close();
   }

@@ -1936,6 +1936,22 @@ test('mock updater enforces action matrix, due triggers, saved opt-in sync, bloc
   unsub();
 });
 
+test('mock records each shortcut capture call and can hold or fail it', async () => {
+  const mock = new Mock('?fail=shortcuts_capture');
+  await expect(mock.shortcutsCapture(true)).rejects.toThrow('Mock failure: shortcuts_capture');
+  mock.handle.setFail(null);
+  mock.handle.hold('shortcuts_capture');
+  let done = false;
+  const held = mock.shortcutsCapture(false).then(() => {
+    done = true;
+  });
+  await Promise.resolve();
+  expect(done).toBe(false);
+  mock.handle.release('shortcuts_capture');
+  await held;
+  expect(mock.handle.shortcutCaptures).toEqual([true, false]);
+});
+
 test('mock checks paste access silently and opens Accessibility only on request', async () => {
   const mock = new Mock('?fail=accessibility_open');
   await expect(mock.accessibilityStatus()).resolves.toBe(false);

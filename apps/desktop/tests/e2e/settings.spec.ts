@@ -1531,6 +1531,82 @@ test('clicking the other shortcut button moves the capture to it', async ({ page
   expect(await saved(page)).toEqual([]);
 });
 
+// ---- global shortcuts off while capturing ----------------------------------
+
+function captureCalls(page: Page) {
+  return page.evaluate(() => window.__mockBridge?.shortcutCaptures ?? []);
+}
+
+for (const { name, find, saved: shortcut } of CAPTURES) {
+  test(`the ${name} capture turns the global shortcuts off, and back on once a key is captured`, async ({ page }) => {
+    await openSettings(page);
+    expect(await captureCalls(page)).toEqual([]);
+    await find(page).click();
+    await expect.poll(() => captureCalls(page)).toEqual([true]);
+    await page.keyboard.press('Meta+Alt+KeyK');
+    await expect.poll(() => captureCalls(page)).toEqual([true, false]);
+  });
+
+  test(`capturing the current ${name} shortcut ends the capture and turns the shortcuts back on`, async ({ page }) => {
+    await openSettings(page);
+    await find(page).click();
+    await page.keyboard.press(`Meta+Alt+Key${shortcut.slice(-1)}`);
+    await expect(find(page)).toHaveText(shortcut);
+    await expect(alert(page)).toHaveCount(0);
+    await expect.poll(() => captureCalls(page)).toEqual([true, false]);
+  });
+
+  test(`a refused key keeps the shortcuts off until Escape ends the ${name} capture`, async ({ page }) => {
+    await openSettings(page);
+    await find(page).click();
+    await page.keyboard.press('d');
+    await expect(alert(page)).toBeVisible();
+    await expect.poll(() => captureCalls(page)).toEqual([true]);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => captureCalls(page)).toEqual([true, false]);
+  });
+
+  test(`blurring the ${name} capture turns the shortcuts back on`, async ({ page }) => {
+    await openSettings(page);
+    await find(page).click();
+    await find(page).blur();
+    await expect.poll(() => captureCalls(page)).toEqual([true, false]);
+  });
+
+  for (const dismissal of ['the Close button', 'an overlay click']) {
+    test(`closing Settings with ${dismissal} during the ${name} capture turns the shortcuts back on`, async ({ page }) => {
+      await openSettings(page);
+      await find(page).click();
+      if (dismissal === 'the Close button') await modal(page).getByRole('button', { name: 'Close' }).click();
+      else await page.mouse.click(5, await backdropY(page));
+      await expect(modal(page)).toBeHidden();
+      await expect.poll(() => captureCalls(page)).toEqual([true, false]);
+    });
+  }
+}
+
+for (const webkit of [false, true]) {
+  test(`moving between the shortcut buttons leaves the shortcuts on after the last capture${webkit ? ', as in WebKit' : ''}`, async ({ page }) => {
+    await openSettings(page);
+    if (webkit) {
+      for (const target of [shortcutButton(page), pauseButton(page)]) {
+        await target.evaluate((el) => {
+          el.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+          });
+        });
+      }
+    }
+    await shortcutButton(page).click();
+    await pauseButton(page).click();
+    await expect.poll(() => captureCalls(page)).toEqual([true, false, true]);
+    await shortcutButton(page).click();
+    await expect.poll(() => captureCalls(page)).toEqual([true, false, true, false, true]);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => captureCalls(page)).toEqual([true, false, true, false, true, false]);
+  });
+}
+
 // ---- multi-engine speech model cards ---------------------------------------
 
 function speechGroup(page: Page) {

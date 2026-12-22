@@ -647,7 +647,8 @@ pub enum Log<'a> {
     Shortcut {
         /// `"toggle"`, `"pause"` or `"both"`.
         chord: &'a str,
-        /// `"launch"` in `setup`, `"settings"` after a save.
+        /// `"launch"` in `setup`, `"settings"` after a save, `"capture"` when
+        /// Settings starts or ends capturing a shortcut.
         trigger: &'a str,
         /// The accelerator string handed to the plugin.
         accelerator: &'a str,

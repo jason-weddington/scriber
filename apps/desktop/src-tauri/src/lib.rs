@@ -32,6 +32,7 @@ const TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
 const RECORDING_PNG: &[u8] = include_bytes!("../icons/tray-recording.png");
 const BUSY_PNG: &[u8] = include_bytes!("../icons/tray-busy.png");
 
+static SHORTCUTS: Mutex<()> = Mutex::new(());
 struct SystemClipboard(AppHandle);
 
 impl Clipboard for SystemClipboard {
@@ -70,6 +71,8 @@ mod commands {
         if let Some(updater) = app.try_state::<Updater>() { updater.on_settings_saved(); }
         Ok(saved)
     }
+    #[tauri::command]
+    pub(crate) async fn shortcuts_capture(app: AppHandle, engine: State<'_, Engine>, active: bool) -> Result<(), String> { if active { let _lock = super::SHORTCUTS.lock().unwrap_or_else(super::PoisonError::into_inner); super::unregister_shortcuts(&app, engine.inner(), "capture"); } else { super::register_shortcuts(&app, engine.inner(), "capture"); } Ok(()) }
     #[tauri::command]
     pub(crate) fn accessibility_status() -> bool { super::paste_trusted() }
     #[tauri::command]
@@ -172,16 +175,18 @@ fn on_tray_thread(work: impl FnOnce() + Send + 'static) {
     let _spawned = std::thread::Builder::new().name("scriber-tray".to_string()).spawn(work);
 }
 #[rustfmt::skip]
+fn unregister_shortcuts(app: &AppHandle, engine: &Engine, trigger: &'static str) {
+    let error = app.global_shortcut().unregister_all().err().map(|e| e.to_string());
+    log_shortcut(engine, "both", trigger, "", if error.is_none() { "unregistered" } else { "failed" }, error.as_deref());
+}
+#[rustfmt::skip]
 fn register_shortcuts(app: &AppHandle, engine: &Engine, trigger: &'static str) {
+    // Held while reading the saved chords, so the last registration has the newest ones.
+    let _lock = SHORTCUTS.lock().unwrap_or_else(PoisonError::into_inner);
     let shortcuts = app.global_shortcut();
     let toggle = engine.toggle_accelerator();
     let pause = engine.pause_accelerator();
-    if trigger == "settings" {
-        match shortcuts.unregister_all() {
-            Ok(()) => log_shortcut(engine, "both", trigger, "", "unregistered", None),
-            Err(e) => log_shortcut(engine, "both", trigger, "", "failed", Some(&e.to_string())),
-        }
-    }
+    if trigger != "launch" { unregister_shortcuts(app, engine, trigger); }
     match shortcuts.on_shortcut(toggle.as_str(), |handle, _shortcut, event| on_shortcut(handle, event, true)) {
         Ok(()) => log_shortcut(engine, "toggle", trigger, &toggle, "registered", None),
         Err(e) => log_shortcut(engine, "toggle", trigger, &toggle, "failed", Some(&e.to_string())),
@@ -440,7 +445,7 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 )]
 #[rustfmt::skip]
 pub fn run() -> Result<(), tauri::Error> {
-    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::accessibility_status, commands::accessibility_open, commands::vocabulary_open, commands::learned_vocabulary_open, commands::speech_models, commands::ollama_models, commands::input_devices, commands::updater_state, commands::updater_act];
+    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::shortcuts_capture, commands::accessibility_status, commands::accessibility_open, commands::vocabulary_open, commands::learned_vocabulary_open, commands::speech_models, commands::ollama_models, commands::input_devices, commands::updater_state, commands::updater_act];
     let mut builder = tauri::Builder::default()
         // First, so a second launch focuses the open window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| reveal(app)))

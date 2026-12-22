@@ -35,6 +35,7 @@
     retryWebConnection,
     settingsGet,
     settingsSet,
+    shortcutsCapture,
     speechModels,
     vocabularyOpen,
     WebCopyError,
@@ -99,6 +100,13 @@
   // Where Space and Return type rather than act (a switch toggles on Space).
   const TEXT_FIELDS =
     'textarea, select, input:not([type=button], [type=checkbox], [type=radio], [type=submit], [type=reset]), input[role=switch]';
+
+  // One capture call at a time: two sent back to back (moving between the
+  // shortcut buttons) must reach the shell in order.
+  let captureCalls = Promise.resolve();
+  function setShortcutCapture(active: boolean): void {
+    captureCalls = captureCalls.then(() => shortcutsCapture(active)).catch(() => undefined);
+  }
 
   const DEFAULT_SETTINGS: Settings = {
     summaries: true,
@@ -1771,6 +1779,7 @@
     onsilencesplit={setSilenceSplit}
     onshortcut={setShortcut}
     onpauseshortcut={setPauseShortcut}
+    onshortcutcapture={webBackend ? undefined : setShortcutCapture}
     oncopysound={setCopySound}
     oncopynotification={setCopyNotification}
     committedToggleShortcut={acceptedSettings.toggleShortcut}

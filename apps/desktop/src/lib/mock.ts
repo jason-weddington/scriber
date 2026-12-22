@@ -742,6 +742,8 @@ export interface MockHandle {
   setAccessibility(granted: boolean): void;
   readonly accessibilityReads: number;
   readonly accessibilityOpens: number;
+  /** Every `shortcuts_capture` call's `active`, in order. */
+  readonly shortcutCaptures: boolean[];
   /** Replaces the other input devices for later listings and Records. */
   setInputs(others: string[]): void;
   /** Replaces the verified installed speech models (filtered to catalog IDs). */
@@ -877,6 +879,7 @@ export class Mock {
   private accessibilityGranted: boolean;
   private accessibilityReads = 0;
   private accessibilityOpens = 0;
+  private readonly shortcutCaptures: boolean[] = [];
 
   constructor(search: string, lexicon?: string | Lexicon) {
     this.lexicon = typeof lexicon === 'string' ? wordList(lexicon) : lexicon;
@@ -978,6 +981,7 @@ export class Mock {
       copied: this.copied,
       acts: this.acts,
       saved: this.saved,
+      shortcutCaptures: this.shortcutCaptures,
       opened: this.opened,
       browsed: this.browsed,
       setFullscreen: (on) => {
@@ -1175,6 +1179,12 @@ export class Mock {
     await this.gate('accessibility_status');
     this.check('accessibility_status');
     return granted;
+  }
+
+  async shortcutsCapture(active: boolean): Promise<void> {
+    this.shortcutCaptures.push(active);
+    await this.gate('shortcuts_capture');
+    this.check('shortcuts_capture');
   }
 
   async accessibilityOpen(): Promise<void> {

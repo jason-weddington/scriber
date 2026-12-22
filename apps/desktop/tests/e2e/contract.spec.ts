@@ -327,6 +327,28 @@ function assertStartSoundWiring(src: string): void {
   );
 }
 
+// The global shortcuts are off during a capture, and a save that lands around
+// its end still leaves the newest chords registered.
+function assertShortcutsCaptureWiring(src: string): void {
+  const code = stripRustComments(src);
+  const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
+  const lock = 'SHORTCUTS.lock().unwrap_or_else(';
+  expect(code).toContain('static SHORTCUTS: Mutex<()>');
+  expect(code).toMatch(/generate_handler!\[[^\]]*commands::shortcuts_capture\b/);
+  expect(body('shortcuts_capture')).toMatch(
+    /if active \{ let _lock = super::SHORTCUTS\.lock\(\)\.unwrap_or_else\([^)]*\); super::unregister_shortcuts\(&app, engine\.inner\(\), "capture"\); \} else \{ super::register_shortcuts\(&app, engine\.inner\(\), "capture"\); \}/,
+  );
+  const register = body('register_shortcuts');
+  const steps = [`let _lock = ${lock}`, 'engine.toggle_accelerator()', 'engine.pause_accelerator()', 'if trigger != "launch" { unregister_shortcuts(app, engine, trigger); }', '.on_shortcut('];
+  const at = steps.map((step) => register.indexOf(step));
+  expect(at).not.toContain(-1);
+  // The lock comes first, and the old chords go before the new ones register.
+  expect(at[0]).toBe(Math.min(...at));
+  expect(at[3]).toBeLessThan(at[4] ?? -1);
+  expect(body('unregister_shortcuts')).toContain('unregister_all()');
+  expect(body('settings_set')).toContain('register_shortcuts(&app, engine.inner(), "settings")');
+}
+
 interface Call {
   fn: string;
   args: unknown[];
@@ -365,6 +387,8 @@ const CALLS: Call[] = [
   { fn: 'inputDevices', args: [], command: 'input_devices', sent: {} },
   { fn: 'accessibilityStatus', args: [], command: 'accessibility_status', sent: {} },
   { fn: 'accessibilityOpen', args: [], command: 'accessibility_open', sent: {} },
+  { fn: 'shortcutsCapture', args: [true], command: 'shortcuts_capture', sent: { active: true } },
+  { fn: 'shortcutsCapture', args: [false], command: 'shortcuts_capture', sent: { active: false } },
   { fn: 'updaterState', args: [], command: 'updater_state', sent: {} },
   { fn: 'updaterAct', args: ['check'], command: 'updater_act', sent: { action: 'check' } },
   { fn: 'updaterAct', args: ['download'], command: 'updater_act', sent: { action: 'download' } },
@@ -458,6 +482,22 @@ test.describe('bridge.ts against the Rust command signatures', () => {
     ]) {
       expect(() => {
         assertAutoPasteWiring(mutated);
+      }).toThrow();
+    }
+  });
+
+  test('a shortcut capture turns the global shortcuts off and back on, in one order with a save', () => {
+    assertShortcutsCaptureWiring(src);
+    for (const mutated of [
+      src.replace('let _lock = SHORTCUTS.lock()', 'let _lock = OTHER.lock()'),
+      src.replace('let _lock = super::SHORTCUTS.lock().unwrap_or_else(super::PoisonError::into_inner); ', ''),
+      src.replace('if trigger != "launch" { unregister_shortcuts(app, engine, trigger); }', ''),
+      src.replace('super::register_shortcuts(&app, engine.inner(), "capture")', 'super::register_shortcuts(&app, engine.inner(), "launch")'),
+      src.replace('commands::shortcuts_capture, ', ''),
+    ]) {
+      expect(mutated).not.toEqual(src);
+      expect(() => {
+        assertShortcutsCaptureWiring(mutated);
       }).toThrow();
     }
   });

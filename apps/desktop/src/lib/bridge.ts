@@ -143,6 +143,7 @@ export function identify(): void {
         updaterState,
         updaterAct,
         onUpdaterChanged,
+        shortcutsCapture,
         configureWebConnection,
         retryWebConnection,
         normalizeOrigin,
@@ -328,6 +329,13 @@ export async function accessibilityOpen(): Promise<void> {
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return;
   if (!underTauri()) return mock().accessibilityOpen();
   return invoke<undefined>('accessibility_open');
+}
+
+/** Turns the global shortcuts off (`true`) while Settings captures a new one, and back on (`false`). */
+export async function shortcutsCapture(active: boolean): Promise<void> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return;
+  if (!underTauri()) return mock().shortcutsCapture(active);
+  return invoke<undefined>('shortcuts_capture', { active });
 }
 
 /** The Mac updater envelope (`status` and retained `offer`). Inert `unconfigured` on Web. */

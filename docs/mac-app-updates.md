@@ -8,7 +8,7 @@ Keep `crates/scriber-core` pure Rust with zero I/O, Tauri, or AppKit dependencie
 
 Keep `crates/scriber-engine` platform-neutral and Sparkle-free so `scriber-server` and non-desktop Rust embedders on Linux and macOS stay unaffected; add in-flight tracking for library `Encode` and `Summary` jobs plus an atomic install-readiness gate (`try_begin_update_install` / `cancel_update_install`).
 
-Isolate the macOS-only Objective-C/Sparkle FFI (`SPUUpdater`, custom `SPUUserDriver`, `Info.plist` reader, and native wake/foreground observers) in a small macOS-only crate under `apps/desktop` depended on only by `apps/desktop/src-tauri`, keeping `apps/desktop/src-tauri/src/lib.rs` thin and within `scripts/check-architecture.sh`’s 500-line ceiling.
+Isolate the macOS-only Objective-C/Sparkle FFI (`SPUUpdater`, custom `SPUUserDriver`, `Info.plist` reader, and native wake/foreground observers) in a small macOS-only crate under `apps/desktop` depended on only by `apps/desktop/src-tauri`, keeping `apps/desktop/src-tauri/src/lib.rs` thin and within `scripts/check-architecture.sh`’s 520-line ceiling.
 
 Scriber Web (`VITE_SCRIBER_BACKEND=web`) hides Updates entirely; local and open-source desktop builds without embedded feed metadata disable update controls and never self-enroll.
 

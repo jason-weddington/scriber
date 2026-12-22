@@ -71,6 +71,7 @@
     onsilencesplit: (ms: number) => void;
     onshortcut: (value: string) => void;
     onpauseshortcut: (value: string) => void;
+    onshortcutcapture?: ((active: boolean) => void) | undefined;
     oncopysound: (on: boolean) => void;
     oncopynotification: (on: boolean) => void;
     committedToggleShortcut: string;
@@ -119,6 +120,7 @@
     onsilencesplit,
     onshortcut,
     onpauseshortcut,
+    onshortcutcapture,
     oncopysound,
     oncopynotification,
     committedToggleShortcut,
@@ -169,10 +171,20 @@
     summaryDropdown?.dismiss();
   }
 
+  /**
+   * The only writer of `armed`. The window is told when a capture starts and
+   * ends, not when it moves from one button to the other.
+   */
+  function setArmed(next: 'toggle' | 'pause' | null): void {
+    const was = armed !== null;
+    armed = next;
+    refusal = null;
+    if (was !== (next !== null)) onshortcutcapture?.(next !== null);
+  }
+
   /** Ends a shortcut capture with nothing saved. */
   function disarm(): void {
-    armed = null;
-    refusal = null;
+    setArmed(null);
   }
 
   /** Synchronously closes the native modal without firing the user-dismissal callback. */
@@ -369,8 +381,7 @@
                 // WebKit on macOS does not focus a clicked button, and the
                 // keys are read from the focused one.
                 e.currentTarget.focus();
-                armed = 'toggle';
-                refusal = null;
+                setArmed('toggle');
               }}
               onblur={() => {
                 if (armed === 'toggle') disarm();
@@ -392,8 +403,7 @@
                 } else if (capture.value === settings.pauseShortcut) {
                   refusal = 'That shortcut is the pause shortcut.';
                 } else {
-                  armed = null;
-                  refusal = null;
+                  disarm();
                   onshortcut(capture.value);
                 }
               }}
@@ -414,8 +424,7 @@
                 // WebKit on macOS does not focus a clicked button, and the
                 // keys are read from the focused one.
                 e.currentTarget.focus();
-                armed = 'pause';
-                refusal = null;
+                setArmed('pause');
               }}
               onblur={() => {
                 if (armed === 'pause') disarm();
@@ -434,8 +443,7 @@
                 } else if (capture.value === settings.toggleShortcut) {
                   refusal = 'That shortcut is the toggle shortcut.';
                 } else {
-                  armed = null;
-                  refusal = null;
+                  disarm();
                   onpauseshortcut(capture.value);
                 }
               }}
