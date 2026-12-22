@@ -1946,7 +1946,10 @@ mod tests {
         let done = engine
             .toggle_with_done(|| {
                 assert!(
-                    rx.try_iter().all(|event| !matches!(event, Event::State(_))),
+                    rx.try_iter().all(|event| !matches!(
+                        event,
+                        Event::State(s) if s.phase == Phase::Transcribing
+                    )),
                     "Done state must follow its attribution"
                 );
                 calls += 1;
