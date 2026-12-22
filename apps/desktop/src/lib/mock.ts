@@ -1233,12 +1233,7 @@ export class Mock {
           ? ''
           : normalizedInput.modelFolder;
     const nextRequested = parseSpeechModel(settings.speechModel);
-    const prevRequested = this.requestedModel;
-    const prevEffective = this.effectiveModel();
-    const prevFolder = this.resolved().modelFolder;
-    if (nextRequested !== prevRequested && this.isBusy()) throw new Error(MODEL_BUSY);
-    this.requestedModel = nextRequested;
-    this.settings = {
+    return this.save(nextRequested, {
       ...normalizedInput,
       vocabulary,
       learnedVocabulary,
@@ -1250,7 +1245,44 @@ export class Mock {
       speechModel: nextRequested ?? '',
       autoCheckUpdates,
       autoPaste,
-    };
+    });
+  }
+
+  /** The engine's reset rule: every default, keeping what is set outside the Settings window. */
+  async settingsReset(): Promise<Settings> {
+    await this.gate('settings_reset');
+    this.check('settings_reset');
+    return this.save(null, {
+      summaries: true,
+      libraryOpen: this.settings.libraryOpen,
+      vocabulary: '',
+      cleanup: false,
+      summaryModel: '',
+      cleanupModel: '',
+      libraryWidth: this.settings.libraryWidth,
+      inputDevice: this.settings.inputDevice,
+      silenceSplitMs: 0,
+      keepSegments: this.settings.keepSegments,
+      learnedVocabulary: '',
+      modelFolder: '',
+      toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
+      pauseShortcut: DEFAULT_PAUSE_SHORTCUT,
+      copySound: true,
+      copyNotification: true,
+      speechModel: '',
+      autoCheckUpdates: false,
+      autoPaste: false,
+    });
+  }
+
+  /** What follows every settings write: the busy rule, the model folder and speech model, the updater's opt-in. */
+  private save(nextRequested: SpeechModelId | null, next: Settings): Settings {
+    const prevRequested = this.requestedModel;
+    const prevEffective = this.effectiveModel();
+    const prevFolder = this.resolved().modelFolder;
+    if (nextRequested !== prevRequested && this.isBusy()) throw new Error(MODEL_BUSY);
+    this.requestedModel = nextRequested;
+    this.settings = next;
     const answered = this.resolved();
     if (answered.modelFolder !== prevFolder && this.folderModels.has(answered.modelFolder)) {
       this.installedModels = new Set(this.folderModels.get(answered.modelFolder));

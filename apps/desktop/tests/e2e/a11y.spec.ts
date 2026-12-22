@@ -272,6 +272,18 @@ for (const colorScheme of ['light', 'dark'] as const) {
       });
     }
 
+    test('the reset to defaults confirmation, then refused', async ({ page }) => {
+      await open(page, { fail: 'settings_reset' });
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('dialog', { name: 'Settings' }).getByRole('button', { name: 'Reset to defaults', exact: true }).click();
+      const confirmation = page.getByRole('dialog', { name: 'Reset settings to defaults?' });
+      await expect(confirmation).toBeVisible();
+      await expectNoViolations(page);
+      await confirmation.getByRole('button', { name: 'Reset', exact: true }).click();
+      await expect(confirmation.getByRole('alert')).toHaveText('Mock failure: settings_reset');
+      await expectNoViolations(page);
+    });
+
     test('the notices view in settings', async ({ page }) => {
       await open(page, { library: '3' });
       await page.getByRole('button', { name: 'Settings', exact: true }).click();

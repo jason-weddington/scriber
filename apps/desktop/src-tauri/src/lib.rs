@@ -45,7 +45,7 @@ impl Clipboard for SystemClipboard {
 #[expect(clippy::unreachable, reason = "macro expansion")]
 #[rustfmt::skip]
 mod commands {
-    use super::{Action, AppHandle, Engine, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown, Snapshot, SpeechModelsInfo, State, Updater, UpdaterAction, UpdaterSnapshot, menubar};
+    use super::{Action, AppHandle, Engine, EngineError, InputDevices, LibraryEntry, Manager, Ordering, Settings, Shown, Snapshot, SpeechModelsInfo, State, Updater, UpdaterAction, UpdaterSnapshot, menubar};
 
     #[tauri::command]
     pub(crate) async fn dictation_state(engine: State<'_, Engine>) -> Result<Snapshot, String> { Ok(engine.state()) }
@@ -60,14 +60,17 @@ mod commands {
     #[tauri::command]
     pub(crate) async fn settings_get(engine: State<'_, Engine>) -> Result<Settings, String> { Ok(engine.settings()) }
     #[tauri::command]
-    pub(crate) async fn settings_set(app: AppHandle, engine: State<'_, Engine>, settings: Settings) -> Result<Settings, String> {
-        let saved = engine.set_settings(settings).map_err(|e| e.to_string())?;
+    pub(crate) async fn settings_set(app: AppHandle, engine: State<'_, Engine>, settings: Settings) -> Result<Settings, String> { after_settings_saved(&app, engine.inner(), engine.set_settings(settings)) }
+    #[tauri::command]
+    pub(crate) async fn settings_reset(app: AppHandle, engine: State<'_, Engine>) -> Result<Settings, String> { after_settings_saved(&app, engine.inner(), engine.reset_settings()) }
+    fn after_settings_saved(app: &AppHandle, engine: &Engine, result: Result<Settings, EngineError>) -> Result<Settings, String> {
+        let saved = result.map_err(|e| e.to_string())?;
         let (outcome, error) = match app.try_state::<Shown>() {
             Some(shown) => { shown.copy_sound.store(saved.copy_sound, Ordering::SeqCst); shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst); shown.auto_paste.store(saved.auto_paste, Ordering::SeqCst); ("cached", None) }
             None => ("failed", Some("no cached setting")),
         };
         engine.log_menubar(&menubar::Log::Sound { trigger: "settings", phase: &engine.state().phase.to_string(), previous: None, copy_sound: saved.copy_sound, reason: "cached", outcome, error });
-        super::register_shortcuts(&app, engine.inner(), "settings");
+        super::register_shortcuts(app, engine, "settings");
         if let Some(updater) = app.try_state::<Updater>() { updater.on_settings_saved(); }
         Ok(saved)
     }
@@ -445,7 +448,7 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 )]
 #[rustfmt::skip]
 pub fn run() -> Result<(), tauri::Error> {
-    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::shortcuts_capture, commands::accessibility_status, commands::accessibility_open, commands::vocabulary_open, commands::learned_vocabulary_open, commands::speech_models, commands::ollama_models, commands::input_devices, commands::updater_state, commands::updater_act];
+    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![commands::dictation_state, commands::dictation_act, commands::library_list, commands::library_get, commands::library_copy, commands::settings_get, commands::settings_set, commands::settings_reset, commands::shortcuts_capture, commands::accessibility_status, commands::accessibility_open, commands::vocabulary_open, commands::learned_vocabulary_open, commands::speech_models, commands::ollama_models, commands::input_devices, commands::updater_state, commands::updater_act];
     let mut builder = tauri::Builder::default()
         // First, so a second launch focuses the open window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| reveal(app)))

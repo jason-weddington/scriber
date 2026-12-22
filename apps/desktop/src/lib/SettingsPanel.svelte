@@ -29,6 +29,7 @@
   import EngineChoice from './EngineChoice.svelte';
   import { captureShortcut, fileName, shortcutAria, shortcutGlyphs } from './format';
   import Icon from './Icon.svelte';
+  import ResetConfirm from './ResetConfirm.svelte';
   import Notices from './Notices.svelte';
   import UpdatesSection from './UpdatesSection.svelte';
   import type { Download, Settings, SpeechModelId, SpeechModelSpec } from './types';
@@ -79,6 +80,8 @@
     onautopaste: (on: boolean) => void;
     onaccessibilityopen: () => void;
     onautocheck: (on: boolean) => void;
+    /** Puts every setting back to its default in one save; resolves to the refusal to show, or null once saved. */
+    onreset: () => Promise<string | null>;
     onclose: () => void;
   }
 
@@ -128,6 +131,7 @@
     onautopaste,
     onaccessibilityopen,
     onautocheck,
+    onreset,
     onclose,
   }: Props = $props();
 
@@ -144,6 +148,32 @@
   let armed = $state<'toggle' | 'pause' | null>(null);
   let refusal = $state<string | null>(null);
   let showNotices = $state(false);
+  // Reset to defaults: the button, its confirmation (ResetConfirm) and the 2 s check after a reset.
+  const RESET_MS = 2000;
+  let resetButton = $state<HTMLButtonElement>();
+  let resetConfirm = $state<{ ask: () => void; close: () => void }>();
+  let resetDone = $state(false);
+  let resetTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => () => {
+    clearTimeout(resetTimer);
+  });
+
+  function askReset(): void {
+    disarm();
+    closeDropdowns();
+    pendingFallbackFocus = false;
+    resetDone = false;
+    clearTimeout(resetTimer);
+    resetConfirm?.ask();
+  }
+
+  function showResetDone(): void {
+    resetDone = true;
+    resetTimer = setTimeout(() => {
+      resetDone = false;
+    }, RESET_MS);
+  }
+
   // True only after an ordinary open fell back to the header Close button while
   // fresh speech-model data was still loading, until focus leaves or data arrives.
   let pendingFallbackFocus = $state(false);
@@ -194,6 +224,9 @@
     showNotices = false;
     pendingFallbackFocus = false;
     closeDropdowns();
+    clearTimeout(resetTimer);
+    resetDone = false;
+    resetConfirm?.close();
     if (dialog?.open) {
       closingProgrammatically = true;
       dialog.close();
@@ -569,7 +602,13 @@
       {/if}
       <h3 class="section">About</h3>
       <div class="about">
-        <span class="version">{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>
+        <span class="version" title={version !== '' ? `Scriber ${version}` : undefined}>{version !== '' ? `Scriber ${version}` : 'Scriber'}</span>
+        {#if !web}
+          <button type="button" class="quiet reset" class:done={resetDone} bind:this={resetButton} aria-haspopup="dialog" onclick={askReset}>
+            <span class="reset-label" aria-hidden={resetDone}>Reset to defaults</span>
+            <span class="reset-done" role="status">{#if resetDone}<Icon name="check" />Reset{/if}</span>
+          </button>
+        {/if}
         <button
           type="button"
           bind:this={noticesButton}
@@ -586,3 +625,45 @@
   {/if}
   </div>
 </dialog>
+
+<ResetConfirm bind:this={resetConfirm} {web} {onreset} ondone={showResetDone} onclosed={() => { if (dialog?.open) resetButton?.focus(); }} />
+
+<style>
+  .about {
+    gap: 8px;
+  }
+
+  .about .version {
+    margin-right: auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .about button {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  /* The label keeps its box while the check shows over it, so nothing in the row moves. */
+  .reset {
+    position: relative;
+    padding-inline: 8px;
+  }
+
+  .reset.done .reset-label {
+    visibility: hidden;
+  }
+
+  .reset-done {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--success);
+    pointer-events: none;
+  }
+</style>

@@ -3071,11 +3071,64 @@ impl Engine {
     /// job (`Warm` / `Segment`) is queued or running;
     /// [`EngineError::Settings`]: the file cannot be written;
     /// [`EngineError::ShutDown`]: the engine has shut down.
+    pub fn set_settings(&self, mut s: Settings) -> Result<Settings, EngineError> {
+        let requested = s.model_folder.clone();
+        self.write_settings(&requested, move |saved| {
+            if s.vocabulary.is_empty() {
+                s.vocabulary = saved.vocabulary;
+            } else if s.vocabulary == self.default_vocabulary() {
+                s.vocabulary = String::new();
+            }
+            if s.learned_vocabulary.is_empty() {
+                s.learned_vocabulary = saved.learned_vocabulary;
+            } else if s.learned_vocabulary == self.default_learned_vocabulary() {
+                s.learned_vocabulary = String::new();
+            }
+            if s.model_folder.is_empty() {
+                s.model_folder.clone_from(&saved.model_folder);
+            } else if s.model_folder == self.default_model_folder() {
+                s.model_folder = String::new();
+            }
+            s.keep_segments = saved.keep_segments;
+            for (model, kept) in [
+                (&mut s.summary_model, saved.summary_model),
+                (&mut s.cleanup_model, saved.cleanup_model),
+            ] {
+                if model.is_empty() {
+                    *model = kept;
+                } else if *model == self.0.default_model {
+                    model.clear();
+                }
+            }
+            s
+        })
+    }
+
+    /// Puts every setting the Settings window shows back to its default in one
+    /// save ([`settings::reset_defaults`]) and answers like
+    /// [`Self::set_settings`], whose busy rule, speech-model switch, folder
+    /// rescan, `model-log.jsonl` line and [`Event::State`] it shares. It deletes
+    /// no file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_settings`]; a refused or failed reset changes nothing.
+    pub fn reset_settings(&self) -> Result<Settings, EngineError> {
+        self.write_settings("", |saved| settings::reset_defaults(&saved))
+    }
+
+    /// The one settings write: `build` turns the saved settings into the ones
+    /// to store, under the session lock; `requested` is the model folder as the
+    /// caller sent it, for the log.
     #[expect(
         clippy::too_many_lines,
         reason = "serializes busy checks, settings persistence, unlocked native release/verification, and ordered state publishing"
     )]
-    pub fn set_settings(&self, mut s: Settings) -> Result<Settings, EngineError> {
+    fn write_settings(
+        &self,
+        requested: &str,
+        build: impl FnOnce(Settings) -> Settings,
+    ) -> Result<Settings, EngineError> {
         let mut session = lock(&self.0.session);
         while session.switching {
             self.0.check_admission(&session)?;
@@ -3086,34 +3139,9 @@ impl Engine {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         self.0.check_admission(&session)?;
-        let requested = s.model_folder.clone();
         let saved = settings::load(&*self.0.files);
-        if s.vocabulary.is_empty() {
-            s.vocabulary = saved.vocabulary;
-        } else if s.vocabulary == self.default_vocabulary() {
-            s.vocabulary = String::new();
-        }
-        if s.learned_vocabulary.is_empty() {
-            s.learned_vocabulary = saved.learned_vocabulary;
-        } else if s.learned_vocabulary == self.default_learned_vocabulary() {
-            s.learned_vocabulary = String::new();
-        }
-        if s.model_folder.is_empty() {
-            s.model_folder = saved.model_folder.clone();
-        } else if s.model_folder == self.default_model_folder() {
-            s.model_folder = String::new();
-        }
-        s.keep_segments = saved.keep_segments;
-        for (model, kept) in [
-            (&mut s.summary_model, saved.summary_model),
-            (&mut s.cleanup_model, saved.cleanup_model),
-        ] {
-            if model.is_empty() {
-                *model = kept;
-            } else if *model == self.0.default_model {
-                model.clear();
-            }
-        }
+        let saved_folder = saved.model_folder.clone();
+        let mut s = build(saved);
         let speech_input = settings::classify_speech_model(&s.speech_model);
         let requested_model = match speech_input {
             settings::SpeechModelInput::Recognized(model) => Some(model),
@@ -3134,7 +3162,7 @@ impl Engine {
         } else {
             String::new()
         };
-        let folder_changed = new_effective_folder != saved.model_folder;
+        let folder_changed = new_effective_folder != saved_folder;
 
         if let Err(e) = settings::save(&*self.0.files, &s) {
             return Err(EngineError::Settings(e.to_string()));
@@ -3142,7 +3170,7 @@ impl Engine {
         let answered = self.settings();
         let line = SettingsLine {
             event: "settings",
-            requested: &requested,
+            requested,
             stored: &s.model_folder,
             answered: &answered.model_folder,
             dropped: !s.model_folder.is_empty() && answered.model_folder != s.model_folder,

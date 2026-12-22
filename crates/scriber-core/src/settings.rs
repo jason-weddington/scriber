@@ -214,6 +214,34 @@ pub fn load(files: &dyn Files) -> Settings {
     load_with_speech_model(files).0
 }
 
+/// Every setting back at its default, except the four that are set outside the
+/// Settings window, taken from `saved`: `input_device`, `library_open`,
+/// `library_width` and the hidden `keep_segments`.
+#[must_use]
+pub fn reset_defaults(saved: &Settings) -> Settings {
+    Settings {
+        summaries: true,
+        library_open: saved.library_open,
+        vocabulary: String::new(),
+        cleanup: false,
+        summary_model: String::new(),
+        cleanup_model: String::new(),
+        library_width: saved.library_width,
+        input_device: saved.input_device.clone(),
+        silence_split_ms: 0,
+        keep_segments: saved.keep_segments,
+        learned_vocabulary: String::new(),
+        model_folder: String::new(),
+        toggle_shortcut: crate::menubar::DEFAULT_SHORTCUT.to_string(),
+        pause_shortcut: crate::menubar::DEFAULT_PAUSE_SHORTCUT.to_string(),
+        copy_sound: true,
+        copy_notification: true,
+        speech_model: String::new(),
+        auto_check_updates: false,
+        auto_paste: false,
+    }
+}
+
 /// Keeps `s`, atomically.
 ///
 /// # Errors

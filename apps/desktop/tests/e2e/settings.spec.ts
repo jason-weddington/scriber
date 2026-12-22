@@ -1035,7 +1035,6 @@ test('Notices opens from About with the seven third-party rows and restores focu
 
   await page.keyboard.press('Enter');
   await expect(modal(page).locator('h3.section')).toHaveCount(6);
-  await expect(settingsBody(page).locator(':scope > .settings-cols .about button')).toBeFocused();
   await expect(noticesBtn).toBeFocused();
 });
 
@@ -1285,6 +1284,156 @@ test('long dropdown values truncate with ellipsis inside trigger and listbox wit
     };
   });
   expect(optMetrics).toEqual({ truncated: true, ellipsis: true, fitsPopover: true });
+});
+
+function resetOpener(page: Page) {
+  return modal(page).getByRole('button', { name: 'Reset to defaults', exact: true });
+}
+
+function confirmation(page: Page) {
+  return page.getByRole('dialog', { name: 'Reset settings to defaults?' });
+}
+
+function confirmButton(page: Page, name: 'Cancel' | 'Reset') {
+  return confirmation(page).getByRole('button', { name, exact: true });
+}
+
+/** Changes settings of several kinds with the window's own controls. */
+async function changeSettings(page: Page): Promise<void> {
+  await browse(page).click();
+  await learnedBrowse(page).click();
+  await modelBrowse(page).click();
+  await modal(page).getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' }).click();
+  await modal(page).getByRole('switch', { name: 'Show a notification when the transcript is copied' }).click();
+  await modal(page).getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' }).click();
+  await modal(page).getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' }).click();
+  await modal(page).getByRole('checkbox', { name: 'Paste automatically' }).click();
+  await modal(page).getByRole('button', { name: 'Split into parts at a pause' }).click();
+  await page.getByRole('option', { name: '4 s', exact: true }).click();
+  await modal(page).getByRole('button', { name: 'Post-processing model' }).click();
+  await page.getByRole('option', { name: 'gemma3:4b', exact: true }).click();
+  await shortcutButton(page).click();
+  await page.keyboard.press('Meta+Alt+KeyK');
+  await modal(page).getByRole('button', { name: /^Pause shortcut/ }).click();
+  await page.keyboard.press('Meta+Alt+KeyJ');
+  await expect(shortcutButton(page)).toHaveText('⌥⌘K');
+  await expect(path(page)).toHaveValue(PICKED_NAME);
+}
+
+async function expectEveryDefault(page: Page): Promise<void> {
+  await expect(path(page)).toHaveValue(DEFAULT_NAME);
+  await expect(learnedPath(page)).toHaveValue(DEFAULT_LEARNED_NAME);
+  await expect(modelPath(page)).toHaveValue(DEFAULT_MODEL_NAME);
+  await expect(modal(page).getByRole('switch', { name: 'Play a sound when recording starts and when the transcript is copied' })).toBeChecked();
+  await expect(modal(page).getByRole('switch', { name: 'Show a notification when the transcript is copied' })).toBeChecked();
+  await expect(modal(page).getByRole('switch', { name: 'Enable post-processing with local AI (Ollama)' })).not.toBeChecked();
+  await expect(modal(page).getByRole('switch', { name: 'Generate library titles with local AI (Ollama)' })).toBeChecked();
+  await expect(modal(page).getByRole('checkbox', { name: 'Paste automatically' })).not.toBeChecked();
+  await expect(modal(page).getByRole('button', { name: 'Split into parts at a pause' })).toHaveText('Off');
+  await expect(modal(page).getByRole('button', { name: 'Post-processing model' })).not.toContainText('gemma3:4b');
+  await expect(shortcutButton(page)).toHaveText('⌥⌘D');
+  await expect(modal(page).getByRole('button', { name: /^Pause shortcut/ })).toHaveText('⌥⌘P');
+}
+
+test('Reset to defaults puts every control back after asking', async ({ page }) => {
+  await openSettings(page, { pick: PICKED });
+  await changeSettings(page);
+  await resetOpener(page).click();
+  await expect(confirmation(page)).toContainText(
+    'Every setting goes back to its default, including the shortcuts, speech model and file locations. Recordings, vocabulary files and downloaded models aren’t deleted.',
+  );
+  await expect(confirmButton(page, 'Cancel')).toBeFocused();
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmation(page)).toBeHidden();
+  await expect(modal(page).locator('.about').getByRole('status')).toHaveText('Reset');
+  await expect(modal(page).locator('.about .reset')).toBeFocused();
+  await expectEveryDefault(page);
+  await expect(modal(page).locator('.about').getByRole('status')).toHaveText('', { timeout: 4000 });
+  // The reset is what was saved: it survives reopening.
+  await modal(page).getByRole('button', { name: 'Close', exact: true }).click();
+  await button(page, 'Settings').click();
+  await expectEveryDefault(page);
+});
+
+test('a reset puts another chosen speech model back to Automatic', async ({ page }) => {
+  await openSettings(page);
+  const automatic = modal(page).getByRole('radio', { name: /Whisper large-v3-turbo/ });
+  const parakeet = modal(page).getByRole('radio', { name: /Parakeet/ });
+  await expect(automatic).toBeChecked();
+  await modal(page).locator('.engine', { hasText: 'Parakeet' }).click();
+  await expect(parakeet).toBeChecked();
+  await resetOpener(page).click();
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmation(page)).toBeHidden();
+  await expect(automatic).toBeChecked();
+});
+
+test('a reset that saved says when the session cannot be read afterwards', async ({ page }) => {
+  await openSettings(page);
+  await page.evaluate(() => window.__mockBridge?.setFail('dictation_state'));
+  await resetOpener(page).click();
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmation(page)).toBeHidden();
+  await expect(alert(page)).toHaveText('Mock failure: dictation_state');
+});
+
+test('Cancel and Escape change nothing and give the button its focus back', async ({ page }) => {
+  await openSettings(page, { pick: PICKED });
+  await changeSettings(page);
+  const before = await saved(page);
+  for (const dismiss of [() => confirmButton(page, 'Cancel').click(), () => page.keyboard.press('Escape')]) {
+    await resetOpener(page).click();
+    await expect(confirmation(page)).toBeVisible();
+    await dismiss();
+    await expect(confirmation(page)).toBeHidden();
+    await expect(resetOpener(page)).toBeFocused();
+    await expect(modal(page)).toBeVisible();
+    await expect(shortcutButton(page)).toHaveText('⌥⌘K');
+    await expect(path(page)).toHaveValue(PICKED_NAME);
+  }
+  expect(await saved(page)).toEqual(before);
+});
+
+test('a refused reset says why in the confirmation, changes nothing, and Reset tries again', async ({ page }) => {
+  await openSettings(page, { pick: PICKED });
+  await changeSettings(page);
+  await page.evaluate(() => window.__mockBridge?.setFail('settings_reset'));
+  await resetOpener(page).click();
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmation(page).getByRole('alert')).toHaveText('Mock failure: settings_reset');
+  await expect(shortcutButton(page)).toHaveText('⌥⌘K');
+  await expect(path(page)).toHaveValue(PICKED_NAME);
+  await expect(alert(page)).toHaveCount(1);
+  await page.evaluate(() => window.__mockBridge?.setFail(null));
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmation(page)).toBeHidden();
+  await expectEveryDefault(page);
+});
+
+test('while the reset saves, both buttons are disabled and Escape does nothing', async ({ page }) => {
+  await openSettings(page);
+  await resetOpener(page).click();
+  await hold(page, 'settings_reset');
+  await confirmButton(page, 'Reset').click();
+  await expect(confirmButton(page, 'Reset')).toBeDisabled();
+  await expect(confirmButton(page, 'Reset')).toHaveAttribute('aria-busy', 'true');
+  await expect(confirmButton(page, 'Cancel')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await nextFrame(page);
+  await expect(confirmation(page)).toBeVisible();
+  await release(page, 'settings_reset');
+  await expect(confirmation(page)).toBeHidden();
+});
+
+test('opening the confirmation stops a shortcut capture and turns the global shortcuts back on', async ({ page }) => {
+  await openSettings(page);
+  await shortcutButton(page).click();
+  await expect(shortcutButton(page)).toHaveText('Press a shortcut…');
+  await resetOpener(page).click();
+  await expect(confirmation(page)).toBeVisible();
+  await expect(page.getByText('Press a shortcut…')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.__mockBridge?.shortcutCaptures)).toEqual([true, false]);
 });
 
 function shortcutButton(page: Page) {
@@ -2262,4 +2411,21 @@ test('a permission reply after disabling auto-paste leaves the reserved row empt
   await paste.uncheck();
   await release(page, 'accessibility_status');
   await expect(access).toHaveCount(0);
+});
+
+test('a paste permission that cannot be read offers nothing to open', async ({ page }) => {
+  await openSettings(page, { autoPaste: 'on', fail: 'accessibility_status' });
+  await expect.poll(() => page.evaluate(() => window.__mockBridge?.accessibilityReads)).toBeGreaterThan(0);
+  await expect(modal(page).getByRole('checkbox', { name: 'Paste automatically' })).toBeChecked();
+  await expect(modal(page).getByRole('button', { name: 'Open Accessibility…' })).toHaveCount(0);
+});
+
+test('a shortcut button that is not capturing saves nothing for a key press', async ({ page }) => {
+  await openSettings(page);
+  for (const name of [/^Toggle dictation shortcut/, /^Pause shortcut/]) {
+    await modal(page).getByRole('button', { name }).focus();
+    await page.keyboard.press('Meta+Alt+KeyK');
+  }
+  await expect(shortcutButton(page)).toHaveText('⌥⌘D');
+  expect(await saved(page)).toEqual([]);
 });

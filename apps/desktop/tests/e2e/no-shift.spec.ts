@@ -329,6 +329,48 @@ for (const colorScheme of ['light', 'dark'] as const) {
           await rowHeight(page);
         });
 
+        test('reset to defaults', async ({ page }) => {
+          await page.setViewportSize(size);
+          await open(page);
+          await button(page, 'Settings').click();
+          const dialog = page.locator('#settings');
+          const about = dialog.locator('.about');
+          const version = about.locator('.version');
+          const reset = about.locator('.reset');
+          const notices = about.getByRole('button', { name: 'Notices', exact: true });
+          const confirmation = page.getByRole('dialog', { name: 'Reset settings to defaults?' });
+          const confirm = confirmation.getByRole('button', { name: 'Reset', exact: true });
+          await reset.scrollIntoViewIfNeeded();
+          await nextFrame(page);
+          /** The About row's three boxes are the same after `action`. */
+          const still = (action: () => Promise<void>) =>
+            expectNoShift(page, version, () => expectNoShift(page, reset, () => expectNoShift(page, notices, action)));
+          await still(async () => {
+            await reset.click();
+            await expect(confirmation).toBeVisible();
+          });
+          await expectNoShift(page, confirmation, async () => {
+            await page.evaluate(() => window.__mockBridge?.setFail('settings_reset'));
+            await hold(page, 'settings_reset');
+            await still(async () => {
+              await confirm.click();
+              await expect(confirm).toBeDisabled();
+            });
+          });
+          await expectNoShift(page, confirmation, async () => {
+            await release(page, 'settings_reset');
+            await expect(confirmation.getByRole('alert')).toHaveText('Mock failure: settings_reset');
+          });
+          await page.evaluate(() => window.__mockBridge?.setFail(null));
+          await still(async () => {
+            await confirm.click();
+            await expect(about.getByRole('status')).toHaveText('Reset');
+          });
+          await still(async () => {
+            await expect(about.getByRole('status')).toHaveText('', { timeout: 4000 });
+          });
+        });
+
         test('settings and notices', async ({ page }) => {
           await page.setViewportSize(size);
           await open(page);

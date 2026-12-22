@@ -1977,3 +1977,67 @@ test('the copied notification starts on, ?copyNotification=off turns it off, and
   }
   expect(mock.handle.saved.map((s) => s.copyNotification), 'saved as sent').toEqual([false, true]);
 });
+
+const CHANGED = {
+  summaries: false,
+  libraryOpen: false,
+  vocabulary: '/x/terms.txt',
+  cleanup: true,
+  summaryModel: 'summary:1',
+  cleanupModel: 'cleanup:1',
+  libraryWidth: 300,
+  inputDevice: 'USB mic',
+  silenceSplitMs: 2000,
+  keepSegments: true,
+  learnedVocabulary: '/x/learned.txt',
+  modelFolder: '/x/models',
+  toggleShortcut: 'Opt+Cmd+K',
+  pauseShortcut: 'Opt+Cmd+J',
+  copySound: false,
+  copyNotification: false,
+  speechModel: 'parakeet-tdt-0.6b-v3',
+  autoCheckUpdates: true,
+  autoPaste: true,
+} as const;
+
+test('settingsReset defaults every setting but the four set elsewhere', async () => {
+  const mock = new Mock('?keepSegments=1&updater=stable');
+  expect(await mock.settingsSet(CHANGED)).toEqual(CHANGED);
+  expect(await mock.settingsReset()).toEqual({
+    summaries: true,
+    libraryOpen: false,
+    vocabulary: MOCK_VOCABULARY,
+    cleanup: false,
+    summaryModel: '',
+    cleanupModel: '',
+    libraryWidth: 300,
+    inputDevice: 'USB mic',
+    silenceSplitMs: 0,
+    keepSegments: true,
+    learnedVocabulary: DEFAULT_LEARNED_VOCABULARY,
+    modelFolder: DEFAULT_MODEL_FOLDER,
+    toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
+    pauseShortcut: DEFAULT_PAUSE_SHORTCUT,
+    copySound: true,
+    copyNotification: true,
+    speechModel: '',
+    autoCheckUpdates: false,
+    autoPaste: false,
+  });
+  expect((await mock.state()).requestedModel, 'Automatic again').toBeNull();
+  expect(mock.handle.updaterEffects.filter((e) => e.startsWith('optIn:')).at(-1)).toBe('optIn:off');
+});
+
+test('settingsReset is refused while the speech model is busy, and can fail, changing nothing', async () => {
+  const mock = new Mock('');
+  const chosen = await mock.settingsSet({ ...(await mock.settingsGet()), speechModel: 'parakeet-tdt-0.6b-v3', copySound: false });
+  await mock.act('new', '');
+  await mock.act('record', '');
+  await expect(mock.settingsReset()).rejects.toThrow(MODEL_BUSY);
+  expect(await mock.settingsGet()).toEqual(chosen);
+
+  const failing = new Mock('?fail=settings_reset&silenceSplitMs=2000');
+  const before = await failing.settingsGet();
+  await expect(failing.settingsReset()).rejects.toThrow('Mock failure: settings_reset');
+  expect(await failing.settingsGet()).toEqual(before);
+});

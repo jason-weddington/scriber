@@ -236,11 +236,29 @@ function assertUpdaterQuitWiring(src: string): void {
   if (!appMenuBody.includes('PredefinedMenuItem::quit')) {
     throw new Error('app_menu is missing PredefinedMenuItem::quit for the native Cmd-Q AppKit path');
   }
-  const settingsSetBody = extractFnBody(code, /\bpub\(crate\)\s+async\s+fn\s+settings_set\s*\([^)]*\)\s*->[^{]*\{/);
-  const saveIdx = settingsSetBody.indexOf('engine.set_settings(');
-  const notifyIdx = settingsSetBody.indexOf('updater.on_settings_saved()');
-  if (saveIdx === -1 || notifyIdx === -1 || notifyIdx < saveIdx) {
-    throw new Error('settings_set does not notify updater.on_settings_saved() after engine.set_settings succeeds');
+  for (const [command, save] of [
+    ['settings_set', 'engine.set_settings(settings)'],
+    ['settings_reset', 'engine.reset_settings()'],
+  ] as const) {
+    const body = extractFnBody(code, new RegExp(String.raw`\bpub\(crate\)\s+async\s+fn\s+${command}\s*\([^)]*\)\s*->[^{]*\{`));
+    if (body.replace(/\s+/g, ' ').trim().replace(/^\{ ?| ?\}$/g, '') !== `after_settings_saved(&app, engine.inner(), ${save})`) {
+      throw new Error(`${command} does not hand ${save} to after_settings_saved`);
+    }
+  }
+  const saved = extractFnBody(code, /\bfn\s+after_settings_saved\s*\([^)]*\)\s*->[^{]*\{/);
+  const order = [
+    'result.map_err(|e| e.to_string())?',
+    'shown.copy_sound.store(saved.copy_sound',
+    'shown.auto_paste.store(saved.auto_paste',
+    'menubar::Log::Sound',
+    'register_shortcuts(app, engine, "settings")',
+    'updater.on_settings_saved()',
+  ].map((step) => saved.indexOf(step));
+  if (order.some((at, i) => at === -1 || at < (order[i - 1] ?? 0))) {
+    throw new Error('after_settings_saved does not, only on success, cache, log, re-register and call updater.on_settings_saved()');
+  }
+  if (!/generate_handler!\[[^\]]*commands::settings_set,[^\]]*commands::settings_reset\b/.test(code)) {
+    throw new Error('settings_set and settings_reset are not both registered');
   }
   const runBody = extractFnBody(code, /\bpub\s+fn\s+run\s*\([^)]*\)\s*->[^{]*\{/);
   if (!runBody.includes('Updater::start(') || !runBody.includes('UPDATER_EVENT') || !runBody.includes('.exit(0)')) {
@@ -297,7 +315,7 @@ function assertCopyNotificationWiring(src: string): void {
   const code = stripRustComments(src);
   const body = (name: string) => extractFnBody(code, new RegExp(String.raw`\bfn ${name}\([^)]*\)[^{]*\{`));
   expect(body('run')).toContain('copy_notification: AtomicBool::new(settings.copy_notification)');
-  expect(body('settings_set')).toContain('shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst)');
+  expect(body('after_settings_saved')).toContain('shown.copy_notification.store(saved.copy_notification, Ordering::SeqCst)');
   expect(body('refresh')).toMatch(
     /let wanted = menubar::notice\(previous, snapshot, shown\.copy_notification\.load\(Ordering::SeqCst\)\);\s*let Some\(notice\) = wanted\.or_else\(\|\| menubar::notice\(previous, snapshot, true\)\) else \{ return; \};[\s\S]*if wanted\.is_none\(\) \{\s*\("off", None\)\s*\} else if visible \{\s*\("skipped", None\)[\s\S]*Log::Notify \{[^}]*outcome/,
   );
@@ -346,7 +364,7 @@ function assertShortcutsCaptureWiring(src: string): void {
   expect(at[0]).toBe(Math.min(...at));
   expect(at[3]).toBeLessThan(at[4] ?? -1);
   expect(body('unregister_shortcuts')).toContain('unregister_all()');
-  expect(body('settings_set')).toContain('register_shortcuts(&app, engine.inner(), "settings")');
+  expect(body('after_settings_saved')).toContain('register_shortcuts(app, engine, "settings")');
 }
 
 interface Call {
@@ -368,6 +386,12 @@ const CALLS: Call[] = [
   { fn: 'libraryGet', args: ['20261026-140309'], command: 'library_get', sent: { id: '20261026-140309' } },
   { fn: 'libraryCopy', args: ['20261026-140309'], command: 'library_copy', sent: { id: '20261026-140309' } },
   { fn: 'settingsGet', args: [], command: 'settings_get', sent: {} },
+  {
+    fn: 'settingsReset',
+    args: [],
+    command: 'settings_reset',
+    sent: {},
+  },
   {
     fn: 'settingsSet',
     args: [SHAPES.settings],

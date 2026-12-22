@@ -240,6 +240,13 @@ export async function settingsSet(settings: Settings): Promise<Settings> {
   return invoke<Settings>('settings_set', { settings });
 }
 
+/** Puts every setting back to its default in one save; resolves to what was saved. Mac app only. */
+export async function settingsReset(): Promise<Settings> {
+  if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') throw new Error('Reset to defaults is only in the Mac app.');
+  if (!underTauri()) return mock().settingsReset();
+  return invoke<Settings>('settings_reset');
+}
+
 /** Opens the glossary in the default text editor, creating it empty first. */
 export async function vocabularyOpen(): Promise<void> {
   if (import.meta.env.VITE_SCRIBER_BACKEND === 'web') return web().vocabularyOpen();

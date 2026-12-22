@@ -34,6 +34,7 @@
     projectWebSnapshot,
     retryWebConnection,
     settingsGet,
+    settingsReset,
     settingsSet,
     shortcutsCapture,
     speechModels,
@@ -139,6 +140,8 @@
     errorTarget: 'settings' | 'toggle';
     rollbackOnFailure: boolean;
     onAccepted?: ((saved: Settings, previous: Settings) => void) | undefined;
+    /** Set for Reset to defaults, which sends no patch: told the refusal, or null once saved. */
+    onReset?: (refused: string | null) => void;
   }
 
   interface PendingSpeechSwitch {
@@ -494,6 +497,10 @@
     if (pendingSpeechSwitch !== null && pendingSpeechSwitch.opId === nextOp.id && snapshot !== null) {
       pendingSpeechSwitch.baseRevision = snapshot.revision;
     }
+    if (nextOp.onReset !== undefined) {
+      drainReset(nextOp.onReset);
+      return;
+    }
     const payload: Settings = { ...acceptedSettings, ...nextOp.patch };
     settingsSet(payload).then(
       (saved) => {
@@ -548,6 +555,56 @@
         drainSettingsQueue();
       },
     );
+  }
+
+  /**
+   * The queued Reset to defaults: a refusal goes to its dialog and leaves the window as it was. Only the Mac app
+   * has it, and the Mac app never changes session generation, so its replies are never stale.
+   */
+  function drainReset(onReset: (refused: string | null) => void): void {
+    settingsReset().then(
+      (saved) => {
+        activeSettingsWrite = null;
+        // A switch still waiting for its confirmation is over: the reset chose Automatic.
+        speechReconcileSeq += 1;
+        pendingSpeechSwitch = null;
+        pendingSpeechModel = null;
+        pendingReplySpeechRevision = null;
+        acceptedSettings = saved;
+        settingsError = null;
+        settings = applyQueuedPatches(acceptedSettings);
+        invalidateSpeechCatalog(false);
+        refreshSpeechModels(true);
+        dictationState().then(accept, (e: unknown) => {
+          settingsError = errorText(e);
+        });
+        onReset(null);
+        drainSettingsQueue();
+      },
+      (e: unknown) => {
+        activeSettingsWrite = null;
+        onReset(errorText(e));
+        drainSettingsQueue();
+      },
+    );
+  }
+
+  /** Reset to defaults, behind any settings write already waiting; resolves to the refusal, or null. */
+  function resetSettings(): Promise<string | null> {
+    return new Promise((resolve) => {
+      settingsWriteSeq += 1;
+      settingsWriteQueue.push({
+        id: settingsWriteSeq,
+        gen: sessionGeneration,
+        patch: {},
+        isModelAction: false,
+        optimisticSpeechModel: null,
+        errorTarget: 'settings',
+        rollbackOnFailure: false,
+        onReset: resolve,
+      });
+      drainSettingsQueue();
+    });
   }
 
   function enqueueSettingsWrite(
@@ -1786,6 +1843,7 @@
     pasteAccessNeeded={pasteAccess === false}
     onautopaste={setAutoPaste}
     onaccessibilityopen={openPasteAccessibility}
+    onreset={resetSettings}
     onautocheck={(on: boolean) => {
       enqueueSettingsWrite({ autoCheckUpdates: on }, { rollbackOnFailure: true });
     }}

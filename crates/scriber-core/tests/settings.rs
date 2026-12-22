@@ -11,7 +11,7 @@ mod tests {
     use scriber_core::settings::{
         LIBRARY_WIDTH_DEFAULT, LIBRARY_WIDTH_MAX, LIBRARY_WIDTH_MIN, SETTINGS,
         SILENCE_SPLIT_MAX_MS, SILENCE_SPLIT_MIN_MS, SpeechModelInput, classify_speech_model, load,
-        load_with_speech_model, save,
+        load_with_speech_model, reset_defaults, save,
     };
     use scriber_core::speech::SpeechModel;
     use serde_json::{Value, json};
@@ -48,6 +48,42 @@ mod tests {
         let files = FakeFiles::default();
         files.write(SETTINGS, bytes).unwrap();
         files
+    }
+
+    #[test]
+    fn a_reset_defaults_every_setting_but_the_four_set_elsewhere() {
+        let saved = Settings {
+            summaries: false,
+            library_open: false,
+            vocabulary: "/x/terms.txt".to_string(),
+            cleanup: true,
+            summary_model: "summary:1".to_string(),
+            cleanup_model: "cleanup:1".to_string(),
+            library_width: 300,
+            input_device: "USB mic".to_string(),
+            silence_split_ms: 2_000,
+            keep_segments: true,
+            learned_vocabulary: "/x/learned.txt".to_string(),
+            model_folder: "/x/models".to_string(),
+            toggle_shortcut: "Opt+Cmd+K".to_string(),
+            pause_shortcut: "Opt+Cmd+J".to_string(),
+            copy_sound: false,
+            copy_notification: false,
+            speech_model: "parakeet-tdt-0.6b-v3".to_string(),
+            auto_check_updates: true,
+            auto_paste: true,
+        };
+        assert_eq!(
+            reset_defaults(&saved),
+            Settings {
+                library_open: false,
+                library_width: 300,
+                input_device: "USB mic".to_string(),
+                keep_segments: true,
+                ..defaults()
+            },
+            "the window's settings are the defaults; the other four are kept"
+        );
     }
 
     #[test]

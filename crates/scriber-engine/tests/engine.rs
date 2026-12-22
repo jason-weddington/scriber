@@ -2443,6 +2443,141 @@ mod tests {
         }
     }
 
+    /// A `settings.json` in which every field differs from its default.
+    fn all_changed(dir: &TempDir) -> String {
+        let root = dir.path().display();
+        format!(
+            r#"{{"summaries":false,"library_open":false,"vocabulary":"{root}/mine/terms.txt","cleanup":true,"summary_model":"summary:1","cleanup_model":"cleanup:1","library_width":300,"input_device":"USB mic","silence_split_ms":2000,"keep_segments":true,"learned_vocabulary":"{root}/mine/learned.txt","model_folder":"{root}/mine/models","toggle_shortcut":"Opt+Cmd+K","pause_shortcut":"Opt+Cmd+J","copy_sound":false,"copy_notification":false,"speech_model":"parakeet-tdt-0.6b-v3","auto_check_updates":true,"auto_paste":true}}"#
+        )
+    }
+
+    #[test]
+    fn a_reset_saves_the_defaults_and_keeps_what_is_set_elsewhere() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", all_changed(&dir).as_bytes());
+        let (engine, _rx) = Fakes::default().open(managed_config(&dir));
+        let before = engine.state().revision;
+        let want = Settings {
+            summaries: true,
+            library_open: false,
+            vocabulary: default_vocabulary(&dir),
+            cleanup: false,
+            summary_model: String::new(),
+            cleanup_model: String::new(),
+            library_width: 300,
+            input_device: "USB mic".to_string(),
+            silence_split_ms: 0,
+            keep_segments: true,
+            learned_vocabulary: default_learned(&dir),
+            model_folder: default_model(&dir),
+            toggle_shortcut: "Opt+Cmd+D".to_string(),
+            pause_shortcut: "Opt+Cmd+P".to_string(),
+            copy_sound: true,
+            copy_notification: true,
+            speech_model: String::new(),
+            auto_check_updates: false,
+            auto_paste: false,
+        };
+        assert_eq!(engine.reset_settings(), Ok(want.clone()), "answered");
+        assert_eq!(engine.settings(), want, "read back");
+        assert_eq!(
+            saved(&dir),
+            r#"{"summaries":true,"library_open":false,"vocabulary":"","cleanup":false,"summary_model":"","cleanup_model":"","library_width":300,"input_device":"USB mic","silence_split_ms":0,"keep_segments":true,"learned_vocabulary":"","model_folder":"","toggle_shortcut":"Opt+Cmd+D","pause_shortcut":"Opt+Cmd+P","copy_sound":true,"copy_notification":true,"speech_model":"","auto_check_updates":false,"auto_paste":false}"#,
+            "on disk"
+        );
+        assert_eq!(
+            (engine.state().requested_model, engine.state().revision),
+            (None, before + 1),
+            "the speech model choice is published as Automatic"
+        );
+        assert_eq!(
+            model_log(&dir)
+                .iter()
+                .rfind(|v| v.get("event") == Some(&json!("settings")))
+                .cloned(),
+            Some(json!({
+                "event": "settings",
+                "requested": "",
+                "stored": "",
+                "answered": default_model(&dir),
+                "dropped": false
+            })),
+            "logged like any other save"
+        );
+        let _report = engine.shutdown();
+        assert_eq!(
+            engine.reset_settings(),
+            Err(EngineError::ShutDown),
+            "refused after shutdown"
+        );
+    }
+
+    #[test]
+    fn a_reset_that_would_change_a_busy_speech_model_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let file = all_changed(&dir);
+        write(&dir, "settings.json", file.as_bytes());
+        let (engine, _rx) = Fakes::default().open(config(&dir));
+        let _recording = engine.record().unwrap();
+        let before = engine.state();
+        assert_eq!(
+            engine.reset_settings(),
+            Err(EngineError::ModelBusy),
+            "refused"
+        );
+        assert_eq!(saved(&dir), file, "settings.json is untouched");
+        assert_eq!(engine.state(), before, "published state is untouched");
+    }
+
+    #[test]
+    fn a_reset_that_cannot_be_saved_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let file = all_changed(&dir);
+        write(&dir, "settings.json", file.as_bytes());
+        let (engine, _rx) = Fakes::default().open(managed_config(&dir));
+        let before = engine.state();
+        std::fs::create_dir_all(dir.path().join("settings.json.partial")).unwrap();
+        let reset = engine.reset_settings();
+        assert!(
+            matches!(&reset, Err(EngineError::Settings(_))),
+            "an error: {reset:?}"
+        );
+        assert_eq!(saved(&dir), file, "settings.json is untouched");
+        assert_eq!(engine.state(), before, "published state is untouched");
+    }
+
+    #[test]
+    fn a_reset_deletes_no_file() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "settings.json", all_changed(&dir).as_bytes());
+        let files = [
+            "library/20261026-140309/transcript.txt",
+            "library/20261026-140309/audio.m4a",
+            "vocabulary.txt",
+            "learned.txt",
+            "mine/terms.txt",
+            "mine/learned.txt",
+            "mine/models/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            "models/whisper-large-v3-turbo-Q8_0.gguf",
+        ];
+        for path in files {
+            write(&dir, path, path.as_bytes());
+        }
+        let (engine, _rx) = Fakes::default().open(EngineConfig {
+            library: true,
+            ..managed_config(&dir)
+        });
+        let _reset = engine.reset_settings().unwrap();
+        let _report = engine.shutdown();
+        for path in files {
+            assert_eq!(
+                std::fs::read(dir.path().join(path)).ok(),
+                Some(path.as_bytes().to_vec()),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn the_editor_is_macos_open_by_default() {
         assert_eq!(
