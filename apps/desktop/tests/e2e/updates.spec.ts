@@ -290,7 +290,6 @@ test('every desktop state holds the same boxes and fits the longest copy', async
   await installSnapshotFrames(page, snapshotFor(STATES[0]));
   await openSettings(page);
   await expect(updateStatus(page)).toHaveText(STATES[0].message);
-  await page.evaluate(async () => { await document.fonts.ready; });
   await scrollToUpdates(page);
 
   const boxes = () => settings(page).locator('.update-facts, .update-status, .update-status + .switch, .update-action, .update-actions .quiet, .about').evaluateAll(
@@ -360,7 +359,6 @@ for (const viewport of [{ width: 960, height: 640 }, { width: 1024, height: 768 
     await expect(settings(page).locator('.settings-cols')).toHaveCSS('display', 'grid');
     await expect(settings(page).locator('.status-row .note')).toHaveText('Local AI needs Ollama. Install or start Ollama, then reopen Settings.');
     await expect(updateStatus(page)).toHaveText(STATES[0].message);
-    await page.evaluate(async () => { await document.fonts.ready; });
     await scrollToUpdates(page);
     await expectNoShift(page, settings(page).locator('.update-actions'), async () => {
       await expectNoShift(page, settings(page).locator('.about'), async () => {

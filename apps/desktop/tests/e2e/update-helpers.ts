@@ -110,6 +110,9 @@ export async function startUpdates(page: Page) {
 }
 
 export async function scrollToUpdates(page: Page): Promise<void> {
+  // Opening Settings loads a font for the first time, and the speech model list
+  // changes height when it arrives: measured before then, the panel still moves.
+  await page.evaluate(async () => { await document.fonts.ready; });
   await settings(page).locator('.settings-body').evaluate((body) => { body.scrollTop = body.scrollHeight; });
 }
 
