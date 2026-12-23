@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## v0.24.0 - 2026-12-23
+#### Features
+- SpeechRuntime::with_detected_language lets the model detect the spoken language - (c08c2d1) - Jason Weddington
+#### Documentation
+- log what stopped the first release from a new machine - (6cf1cc0) - Jason Weddington, *Claude Opus 5.6*
+#### Tests
+- Engine tests with two recorded parts wait for the first part's text - (9ff496e) - Jason Weddington, *Claude Opus 5.6*
+- Updates tests wait for fonts before measuring the Settings panel - (eabaf42) - Jason Weddington, *Claude Opus 5.6*
+
+- - -
+
 ## v0.23.0 - 2026-12-22
 #### Features
 - SpeechRuntime::with_language sets the spoken language an embedding app transcribes - (bca04d1) - Jason Weddington
