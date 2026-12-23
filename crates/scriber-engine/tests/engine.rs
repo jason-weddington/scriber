@@ -198,9 +198,12 @@ mod tests {
     fn pause_and_resume_join_the_segments() {
         let dir = TempDir::new().unwrap();
         let fakes = Fakes::with(FakeTranscriber::answering(&[Ok("one"), Ok("two")]));
-        let (engine, _rx) = fakes.open(config(&dir));
+        let (engine, rx) = fakes.open(config(&dir));
         assert_eq!(engine.record().unwrap().phase, Phase::Recording, "record");
         assert_eq!(engine.pause().unwrap().phase, Phase::Paused, "pause");
+        // The fake answers in call order, so the first part must be heard
+        // before the second can ask.
+        let _heard = until(&rx, |s| s.segments == 1 && s.pending == 0).unwrap();
         assert_eq!(engine.resume().unwrap().phase, Phase::Recording, "resume");
         assert_eq!(engine.stop().unwrap().phase, Phase::Transcribing, "stop");
         assert_eq!(
@@ -4291,6 +4294,9 @@ mod tests {
         let before = stream.dropped_samples();
         stream.push_pcm16(&second[..4_000]);
         assert_eq!(stream.dropped_samples() - before, 4_000, "paused drops");
+        // The fake answers in call order, so the first part must be heard
+        // before the second can ask.
+        let _heard = until(&rx, |s| s.segments == 1 && s.pending == 0).unwrap();
         assert_eq!(engine.resume().unwrap().phase, Phase::Recording, "resume");
         for chunk in second.chunks(4_000) {
             stream.push_pcm16(chunk);
@@ -4429,6 +4435,9 @@ mod tests {
             "the device was never stopped"
         );
         gate.send(()).unwrap();
+        // The fake answers in call order, so the first part must be heard
+        // before the second can ask.
+        let _heard = until(&rx, |s| s.segments == 1 && s.pending == 0).unwrap();
         gate.send(()).unwrap();
         assert_eq!(
             engine.stop_and_wait(PATIENCE),

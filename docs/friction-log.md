@@ -15,3 +15,10 @@ Times when building Scriber cost time or work it should not have. Each entry say
 - **Cost:** About 35 minutes, and a second full gate run.
 - **Evidence:** Repeated alone, the test failed 17 of 60 times. With the wait for fonts it passed 100 of 100.
 - **Workaround:** `scrollToUpdates` now waits for fonts, which fixes the cause for every test that uses it. The tagged commit was pushed by hand with this fix on top, as AGENTS.md says to do when a release fails at the push.
+
+## 2026-12-22: The first release from a new machine stopped twice, on an empty package cache and on tests that relied on thread order
+
+- **What happened:** Two tries at 0.24.0 on mbp16 failed in `gate.sh release`. First, `selftest-checks.sh` runs `cargo metadata --offline`, and the new checkout had never fetched the root workspace's crates, so it reported "could not plant" for four cases. Then `pause_and_resume_join_the_segments` got "two" before "one". Each recorded part is transcribed on its own thread, and the fake transcriber answers in call order, so on a busy machine the second part could take the first answer. The engine stores results by part number, so the app was never affected.
+- **Cost:** About 10 minutes and two restarts of the release.
+- **Evidence:** With the first transcription delayed by 100 ms, all three tests that queue two answers failed. With the fix, all three passed, and they passed 400 repeats without the delay.
+- **Workaround:** Run `cargo fetch --locked` in the root and in `apps/desktop` before the first gate on a new machine. The three tests now wait for the first part's text before the second part can ask. This is the third timing-dependent test found on 2026-12-22, after the one fixed in `bb343cf` and the font one above.
